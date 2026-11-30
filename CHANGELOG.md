@@ -7,6 +7,46 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- Glowline (macOS): with Settings > General > "Show agent status on
+  Glowline" on and the separate Glowline app running, GodTerm shows a
+  pill for every working tab and lights the screen edge when a tab needs
+  you, fails or finishes. A tab that needs approval or has a job waiting
+  for your answer says so until it is handled, a finished tab shows for
+  a few seconds, and a failed one for a minute. At most six pills are
+  shown, with a count of the rest. Only tab names and states are sent,
+  over a local socket on this Mac; prompts, folders and replies never
+  are. Off by default, not synced between machines, and GodTerm does
+  nothing when the Glowline app is not running (`[glowline] enabled =
+  true` in `config.toml`).
+- Cross-provider conversation move and duplicate: Move to and Duplicate to
+  now let you pick any CLI provider first and then an account under it
+  (for example Claude to Antigravity, Grok, Codex, Cursor or OpenCode).
+  Moving within the same provider resumes natively (Claude, Grok and
+  Antigravity); moving across providers saves a private Markdown handoff
+  transcript under `~/.godterm/handoffs/` and queues a continuation prompt
+  automatically once the new tab is ready. Automatic low-quota failover
+  still stays within the same provider.
+
+### Changed
+- Antigravity CLI (`agy`) permissions: Antigravity accounts now inherit
+  GodTerm's global `permission_mode = "bypass"` default (passing
+  `--dangerously-skip-permissions`) unless overridden per account, and
+  `permission_mode = "auto"` now passes `--mode auto` to `agy`.
+
+### Fixed
+- Web app empty tabs: untouched internal fallback tabs (`not started`) are
+  now marked as placeholders and hidden from the sidebar instead of
+  reappearing when you close the last tab of an account. Dead empty tabs
+  with no session can be removed with one click from the sidebar or tab
+  menu without confirmation or "nothing to resume" errors.
+- Windows: no crash or held prompts on a machine that booted less than an
+  hour ago, and portable unit tests and CI checks across Unix and Windows.
+
 ## [0.4.0] - 2026-11-27
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

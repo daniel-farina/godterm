@@ -141,6 +141,7 @@ impl Harness {
             },
             Harness::Antigravity => match mode {
                 "bypass" => vec!["--dangerously-skip-permissions".into()],
+                "auto" => vec!["--mode".into(), "auto".into()],
                 "accept-edits" | "acceptEdits" => vec!["--mode".into(), "accept-edits".into()],
                 "plan" => vec!["--mode".into(), "plan".into()],
                 _ => vec![],
@@ -272,15 +273,6 @@ impl Harness {
 
     pub fn has_model_picker(self) -> bool {
         self.integrated()
-    }
-
-    pub fn no_move_reason(self) -> Option<String> {
-        (!self.integrated()).then(|| {
-            format!(
-                "{} conversations cannot be moved or copied yet (GodTerm does not read that CLI's sessions)",
-                self.label()
-            )
-        })
     }
 
     pub fn installed(self, cfg: &crate::config::Config) -> bool {

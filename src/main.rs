@@ -127,6 +127,7 @@ mod grid_layout;
 mod grid_tests;
 mod grok_logins;
 mod guard;
+mod handoff;
 mod harness;
 #[cfg(test)]
 mod harness_tests;
@@ -205,6 +206,7 @@ mod app_git;
 mod app_gitcfg;
 mod app_gitpanel;
 mod app_relink;
+mod app_glowline;
 mod app_routes;
 #[cfg(test)]
 mod brainstorm_tests;
@@ -254,6 +256,9 @@ mod remote_keep_tests;
 #[cfg(test)]
 mod remote_tests;
 mod risk;
+mod glowline;
+#[cfg(test)]
+mod glowline_tests;
 mod routes;
 #[cfg(all(test, unix))]
 mod routes_tests;

@@ -1079,6 +1079,7 @@ body.hf #b-ptt[data-voice=muted]::before{animation:none}
 .hb-codex{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok)}
 .hb-cursor,.hb-antigravity{background:color-mix(in srgb,var(--info) 18%,transparent);color:var(--info)}
 .hb-opencode{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
+.li .hb{margin-right:0;width:18px;height:18px;vertical-align:0}
 .row.tc{background:color-mix(in srgb,var(--tc) 9%,transparent)}
 .row.tc:hover,.row.tc.on{background:color-mix(in srgb,var(--tc) 17%,transparent)}
 .row.tc .dot{box-shadow:0 0 0 2px color-mix(in srgb,var(--tc) 45%,transparent)}

@@ -2603,3 +2603,54 @@ fn websocket_file_upload_is_saved_under_uploads() {
     assert_eq!(bad["t"], "error");
     let _ = std::fs::remove_dir_all(&h);
 }
+
+#[test]
+fn empty_fallback_tabs_are_marked_placeholder_and_close_without_confirm() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::temp_dir().join(format!("gt-placeholder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    crate::config::testing::set_home(&home);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let cfg = crate::config::Config::default();
+    let mut app = crate::app::App::new(cfg, tx);
+
+    let state = app.web_state();
+    let tabs = state["tabs"].as_array().unwrap();
+    assert!(!tabs.is_empty());
+    assert!(
+        tabs.iter().all(|t| t["placeholder"] == serde_json::json!(true)),
+        "fresh untouched slots should be marked placeholder: {tabs:?}"
+    );
+
+    // An exited empty tab with no session closes immediately from the Web UI without confirmation
+    app.panes[0].tabs[0].state = crate::pane::PaneState::Exited(Some(1));
+    let uid = app.panes[0].tabs[0].uid;
+    let state2 = app.web_state();
+    let tab0 = state2["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["uid"] == serde_json::json!(uid))
+        .unwrap();
+    assert!(tab0.get("placeholder").is_none());
+
+    let res = app.control_call(
+        "close_tabs",
+        &serde_json::json!({"tab": format!("t{uid}"), "_client": "web"}),
+    );
+    assert_eq!(res["ok"], serde_json::json!(true), "{res}");
+    assert!(res.get("needs_confirmation").is_none(), "{res}");
+
+    // Its replacement fallback tab is marked placeholder so the Web UI hides it cleanly
+    let state3 = app.web_state();
+    let new_uid = app.panes[0].tabs[0].uid;
+    assert_ne!(new_uid, uid);
+    let repl = state3["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["uid"] == serde_json::json!(new_uid))
+        .unwrap();
+    assert_eq!(repl["placeholder"], serde_json::json!(true));
+    let _ = std::fs::remove_dir_all(&home);
+}

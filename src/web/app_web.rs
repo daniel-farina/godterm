@@ -254,6 +254,17 @@ impl App {
                 v["active"] = json!(self.panes[s].active == t);
                 v["running"] = json!(tab.is_running());
                 v["can_direct"] = json!(crate::app_direct::tab_can_direct(tab));
+                let placeholder = self.panes[s].tabs.len() == 1
+                    && tab.state == crate::pane::PaneState::Idle
+                    && tab.session_id.is_none()
+                    && tab.pending.is_none()
+                    && !tab.suspended
+                    && tab.custom_name.is_none()
+                    && !tab.pinned
+                    && self.loops_in(tab.uid) == 0;
+                if placeholder {
+                    v["placeholder"] = json!(true);
+                }
 
                 let idle = tab.last_activity().elapsed().as_secs();
                 let mut at = crate::app_assistant::now_ms() / 1000 - idle as i64;

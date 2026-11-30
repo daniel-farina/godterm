@@ -417,6 +417,7 @@ fn read_tab_returns_the_asked_tab_after_churn() {
         source_uid: src,
         target_uid: dst,
         copy: false,
+        handoff: false,
         since: Instant::now() - Duration::from_secs(2),
         name: "godterm".into(),
         target: 2,

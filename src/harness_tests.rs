@@ -30,6 +30,14 @@ fn native_flags_and_registry() {
     );
     assert_eq!(Harness::Cursor.permission_args("plan"), ["--mode", "plan"]);
     assert_eq!(
+        Harness::Antigravity.permission_args("bypass"),
+        ["--dangerously-skip-permissions"]
+    );
+    assert_eq!(
+        Harness::Antigravity.permission_args("auto"),
+        ["--mode", "auto"]
+    );
+    assert_eq!(
         Harness::Antigravity.permission_args("accept-edits"),
         ["--mode", "accept-edits"]
     );
@@ -509,7 +517,7 @@ fn the_bar_of_a_cli_without_a_model_picker_keeps_the_loops_and_browser_buttons()
 }
 
 #[test]
-fn native_tabs_are_not_moved_copied_or_archived_blind() {
+fn native_tabs_can_move_and_are_not_archived_without_session_id() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for h in NEW {
         let (mut app, t, home) = native_app(&format!("move-{}", h.name()), h);
@@ -518,18 +526,15 @@ fn native_tabs_are_not_moved_copied_or_archived_blind() {
         app.accounts[1].login = crate::app::snapshot_of(&app.cfg.accounts[1], false).login;
         let targets = app.move_targets(0);
         assert!(!targets.is_empty());
-        assert!(targets.iter().all(|m| m
-            .disabled
-            .as_deref()
-            .is_some_and(|w| w.contains("cannot be moved"))));
-        let before: usize = app.panes.iter().map(|p| p.tabs.len()).sum();
+        assert!(
+            targets.iter().any(|m| m.disabled.is_none()),
+            "native CLI tabs should have available move targets: {targets:?}"
+        );
         app.open_move_picker(0, t, false);
-        assert!(matches!(app.modal, crate::app::Modal::None));
-        app.move_tab_now(0, t, 1, false, true);
-        assert!(app.flash.as_ref().unwrap().0.contains("cannot be moved"));
-        let after: usize = app.panes.iter().map(|p| p.tabs.len()).sum();
-        assert_eq!(before, after, "no tab opened or closed");
+        assert!(matches!(app.modal, crate::app::Modal::MoveTab(_)));
+        app.modal = crate::app::Modal::None;
 
+        let before: usize = app.panes.iter().map(|p| p.tabs.len()).sum();
         app.panes[0].tabs[t].session_id = None;
         app.panes[0].tabs[t].state = PaneState::Running;
         let blocks = app.archive_blockers(0, t);
@@ -697,32 +702,58 @@ fn the_web_state_gives_a_tabs_repo_in_numbers_for_the_status_bar() {
 }
 
 #[test]
-fn the_move_tool_refuses_another_harness_and_the_native_clis() {
+fn the_move_tool_moves_across_providers_with_context_handoff() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let (mut app, t, home) = native_app("move-tool-claude", Harness::Claude);
-    app.cfg.accounts[1].harness = "grok".into();
+    // 1. Idle Claude tab moved to Antigravity: creates handoff file and queues delivery
+    let (mut app, t, home) = native_app("move-tool-claude-agy", Harness::Claude);
+    app.cfg.accounts[1].harness = "antigravity".into();
+    let cwd = app.panes[0].tabs[t].cwd.clone();
+    let proj = app.cfg.accounts[0]
+        .config_dir()
+        .join("projects")
+        .join(crate::state::encode_project_dir(&cwd));
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("claude-s1.jsonl"),
+        concat!(
+            r#"{"type":"user","message":{"content":"Migrate API routes to v2"}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Migrated users and billing routes."}]}}"#, "\n"
+        ),
+    )
+    .unwrap();
+    app.panes[0].tabs[t].session_id = Some("claude-s1".into());
+    app.panes[0].tabs[t].activity = Activity::Ready;
     let uid = app.panes[0].tabs[t].uid;
-    let before: usize = app.panes.iter().map(|p| p.tabs.len()).sum();
     let v = app.control_call("move_tab", &json!({"tab": format!("t{uid}"), "to": 2}));
-    assert_eq!(v["ok"], json!(false), "{v}");
-    assert!(v.to_string().contains("moves only to another"), "{v}");
-    assert!(app.queued_moves.is_empty());
-    assert_eq!(
-        before,
-        app.panes.iter().map(|p| p.tabs.len()).sum::<usize>()
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(app.pending_moves.len(), 1);
+    assert!(app.pending_moves[0].handoff, "cross-provider move uses handoff");
+    let target_uid = app.pending_moves[0].target_uid;
+    let delivery = app
+        .deliveries
+        .iter()
+        .find(|d| d.uid == target_uid)
+        .expect("handoff prompt queued on new tab");
+    assert!(delivery.text.contains("Migrate API routes to v2"), "{}", delivery.text);
+    assert!(
+        delivery.text.contains("Migrated users and billing routes."),
+        "{}",
+        delivery.text
     );
+    assert!(delivery.text.contains("Full handoff transcript saved at:"));
     let _ = std::fs::remove_dir_all(home);
 
+    // 2. Working native CLI tab queues the move until work finishes instead of refusing
     for h in NEW {
         let (mut app, t, home) = native_app(&format!("move-tool-{}", h.name()), h);
-        app.cfg.accounts[1].harness = h.name().into();
+        app.cfg.accounts[1].harness = "claude".into();
         app.panes[0].tabs[t].activity = Activity::Working;
         let uid = app.panes[0].tabs[t].uid;
         let v = app.control_call("move_tab", &json!({"tab": format!("t{uid}"), "to": 2}));
-        assert_eq!(v["ok"], json!(false), "{v}");
-        assert!(v.to_string().contains("cannot be moved"), "{v}");
-        assert!(app.queued_moves.is_empty(), "{}", h.name());
+        assert_eq!(v["ok"], json!(true), "{v}");
+        assert_eq!(app.queued_moves.len(), 1, "{}", h.name());
+        assert_eq!(app.queued_moves[0].uid, uid);
         let _ = std::fs::remove_dir_all(home);
     }
 }
@@ -735,8 +766,16 @@ fn native_clis_do_not_inherit_the_global_bypass() {
     for h in NEW {
         cfg.accounts[0].harness = h.name().into();
         cfg.accounts[0].permission_mode = None;
-        assert_eq!(cfg.mode_for(0), "default");
-        assert!(h.permission_args(&cfg.mode_for(0)).is_empty());
+        if h == Harness::Antigravity {
+            assert_eq!(cfg.mode_for(0), "bypass");
+            assert_eq!(
+                h.permission_args(&cfg.mode_for(0)),
+                ["--dangerously-skip-permissions"]
+            );
+        } else {
+            assert_eq!(cfg.mode_for(0), "default");
+            assert!(h.permission_args(&cfg.mode_for(0)).is_empty());
+        }
         cfg.accounts[0].permission_mode = Some("bypass".into());
         assert_eq!(cfg.mode_for(0), "bypass");
     }

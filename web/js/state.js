@@ -12,11 +12,16 @@ function merge(m) {
   if (Array.isArray(src.tabs_changed)) {
     for (const t of src.tabs_changed) {
       const i = S.tabs.findIndex((x) => x.id === t.id);
+      if (t.placeholder) {
+        if (i >= 0) S.tabs.splice(i, 1);
+        continue;
+      }
       if (i >= 0) S.tabs[i] = { ...S.tabs[i], ...t };
       else S.tabs.push(t);
     }
   }
   if (Array.isArray(src.tabs_removed)) S.tabs = S.tabs.filter((t) => !src.tabs_removed.includes(t.id));
+  if (Array.isArray(S.tabs)) S.tabs = S.tabs.filter((t) => !t.placeholder);
   if (!queued) {
     queued = true;
     requestAnimationFrame(() => { queued = false; emit('state', S); });

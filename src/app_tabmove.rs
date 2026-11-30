@@ -10,6 +10,7 @@ use crate::session_ops::{self, Conflict};
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoveTarget {
     pub account: usize,
+    pub same_harness: bool,
 
     pub disabled: Option<String>,
     pub five_left: Option<f64>,
@@ -68,6 +69,7 @@ pub struct PendingMove {
     pub source_uid: u64,
     pub target_uid: u64,
     pub copy: bool,
+    pub handoff: bool,
     pub since: Instant,
     pub name: String,
     pub target: usize,
@@ -87,14 +89,16 @@ pub fn sort_targets(v: &mut [MoveTarget]) {
         let key = |t: &MoveTarget| {
             (
                 u8::from(t.exhausted()) + 2 * u8::from(t.disabled.is_some()),
+                u8::from(!t.same_harness),
                 -(t.effective().unwrap_or(-1.0)),
                 -(t.five_left.unwrap_or(-1.0)),
             )
         };
         let (x, y) = (key(a), key(b));
         x.0.cmp(&y.0)
-            .then(x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then(x.1.cmp(&y.1))
             .then(x.2.partial_cmp(&y.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then(x.3.partial_cmp(&y.3).unwrap_or(std::cmp::Ordering::Equal))
     });
 }
 
@@ -117,21 +121,13 @@ impl App {
                 let same_harness = from.is_none_or(|f| {
                     self.cfg.accounts[f].harness() == self.cfg.accounts[a].harness()
                 });
-                let disabled = if let Some(why) =
-                    from.and_then(|f| self.cfg.accounts[f].harness().no_move_reason())
-                {
-                    Some(why)
-                } else if !same_harness {
-                    Some(format!(
-                        "a {} account (conversations move within one harness)",
-                        self.cfg.accounts[a].harness().name()
-                    ))
-                } else if !st.login.logged_in() {
+                let disabled = if !st.login.can_start() {
                     Some("not logged in".to_string())
-                } else if st
-                    .login
-                    .expires_at
-                    .is_some_and(|e| e < chrono::Utc::now().timestamp_millis())
+                } else if !st.login.cli_managed
+                    && st
+                        .login
+                        .expires_at
+                        .is_some_and(|e| e < chrono::Utc::now().timestamp_millis())
                     && !st.login.has_refresh
                 {
                     Some("token expired".to_string())
@@ -140,6 +136,7 @@ impl App {
                 };
                 MoveTarget {
                     account: a,
+                    same_harness,
                     disabled,
                     five_left: st.five_hour_left(),
                     week_left: self.week_left(a),
@@ -156,39 +153,19 @@ impl App {
         v
     }
 
-    pub fn move_refusal(&self, slot: usize, target: usize) -> Option<String> {
-        let src = self.panes.get(slot)?.account?;
-        let from = self.cfg.accounts.get(src)?.harness();
-        if let Some(why) = from.no_move_reason() {
-            return Some(why);
+    pub fn move_refusal(&self, _slot: usize, target: usize) -> Option<String> {
+        if self.cfg.accounts.get(target).is_none() {
+            return Some("no such account".into());
         }
-        let to = self.cfg.accounts.get(target)?;
-        (to.harness() != from).then(|| {
-            format!(
-                "{} is a {} account: a {} conversation moves only to another {} account",
-                to.display(),
-                to.harness().label(),
-                from.label(),
-                from.label()
-            )
-        })
+        None
     }
 
     pub fn open_move_picker(&mut self, slot: usize, tab: usize, copy: bool) {
         if self.panes.get(slot).and_then(|s| s.tabs.get(tab)).is_none() {
             return;
         }
-        if let Some(why) = self
-            .panes
-            .get(slot)
-            .and_then(|s| s.account)
-            .and_then(|a| self.cfg.accounts[a].harness().no_move_reason())
-        {
-            self.flash(why);
-            return;
-        }
         if self.move_targets(slot).iter().all(|t| t.disabled.is_some()) {
-            self.flash("No other logged in account to move this tab to");
+            self.flash("No other available account to move this tab to");
             return;
         }
         self.open_tab_panel(slot, tab);
@@ -255,21 +232,54 @@ impl App {
         let Some(src_acct) = self.panes[slot].account else {
             return Ok(None);
         };
-        let Some((jsonl, id)) = self.transcript_of(slot, tab) else {
+        let from_h = self.cfg.accounts[src_acct].harness();
+        let to_h = self.cfg.accounts[target].harness();
+        if from_h != to_h {
             return Ok(None);
-        };
+        }
         let sdir = self.cfg.accounts[src_acct].config_dir();
         let tdir = self.cfg.accounts[target].config_dir();
-
-        let there = jsonl.strip_prefix(&sdir).map(|r| tdir.join(r)).ok();
-        let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        let conflict = match there {
-            Some(t) if t.exists() && size(&jsonl) > size(&t) => Conflict::Overwrite,
-            _ => Conflict::Skip,
-        };
-        session_ops::copy_session(&sdir, &jsonl, &id, &tdir, conflict)
-            .map(|c| Some(c.id))
-            .map_err(|e| format!("{e:#}"))
+        match from_h {
+            crate::harness::Harness::Claude => {
+                let Some((jsonl, id)) = self.transcript_of(slot, tab) else {
+                    return Ok(None);
+                };
+                let there = jsonl.strip_prefix(&sdir).map(|r| tdir.join(r)).ok();
+                let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let conflict = match there {
+                    Some(t) if t.exists() && size(&jsonl) > size(&t) => Conflict::Overwrite,
+                    _ => Conflict::Skip,
+                };
+                session_ops::copy_session(&sdir, &jsonl, &id, &tdir, conflict)
+                    .map(|c| Some(c.id))
+                    .map_err(|e| format!("{e:#}"))
+            }
+            crate::harness::Harness::Grok => {
+                let Some(id) = self.panes[slot].tabs[tab].session_id.clone() else {
+                    return Ok(None);
+                };
+                let Some(dir) = crate::handoff::find_grok_session_dir(&sdir, &id) else {
+                    return Ok(None);
+                };
+                let trash = crate::config::app_home().join("trash");
+                crate::harness::grok::copy_session(&dir, &sdir, &tdir, false, &trash)
+                    .map(|(c, _)| Some(c.id))
+                    .map_err(|e| format!("{e:#}"))
+            }
+            crate::harness::Harness::Antigravity => {
+                let Some(id) = self.panes[slot].tabs[tab].session_id.clone() else {
+                    return Ok(None);
+                };
+                if !crate::antigravity::has_conversation(&sdir, &id) {
+                    return Ok(None);
+                }
+                if crate::antigravity::has_conversation(&tdir, &id) {
+                    return Ok(Some(id));
+                }
+                crate::antigravity::copy_conversation(&sdir, &tdir, &id).map(|_| Some(id))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn queue_move(&mut self, q: QueuedMove) {
@@ -479,18 +489,74 @@ impl App {
             src.group.clone(),
             src.avatar.clone(),
         );
-        let kind = match self.copy_transcript(slot, tab, target) {
-            Ok(Some(id)) => LaunchKind::Resume(id),
-            Err(e) => {
-                self.flash(format!("Could not copy the session: {e}"));
-                return;
+        let from_h = self.cfg.accounts[src_acct].harness();
+        let to_h = self.cfg.accounts[target].harness();
+        let src_dir = self.cfg.accounts[src_acct].config_dir();
+        let src_label = self.cfg.accounts[src_acct].display().to_string();
+        let src_session = src.session_id.clone();
+        let src_screen = self.tab_screen(slot, tab);
+        let (kind, handoff_prompt) = if from_h == to_h {
+            match self.copy_transcript(slot, tab, target) {
+                Ok(Some(id)) => (LaunchKind::Resume(id), None),
+                Err(e) => {
+                    self.flash(format!("Could not copy the session: {e}"));
+                    return;
+                }
+                Ok(None) => {
+                    if !from_h.integrated()
+                        && (src_session.is_some() || !src_screen.trim().is_empty())
+                    {
+                        match crate::handoff::create_handoff(
+                            &crate::handoff::SourceContext {
+                                harness: from_h,
+                                account_label: &src_label,
+                                config_dir: &src_dir,
+                                cwd: &cwd,
+                                tab_name: &label,
+                                session_id: src_session.as_deref(),
+                                screen: &src_screen,
+                            },
+                            to_h,
+                        ) {
+                            Ok(h) => (LaunchKind::Normal, Some(h)),
+                            Err(e) => {
+                                crate::log::error(&format!("handoff failed: {e:#}"));
+                                (LaunchKind::Normal, None)
+                            }
+                        }
+                    } else {
+                        (LaunchKind::Normal, None)
+                    }
+                }
             }
-
-            Ok(None) => LaunchKind::Normal,
+        } else {
+            let h = match crate::handoff::create_handoff(
+                &crate::handoff::SourceContext {
+                    harness: from_h,
+                    account_label: &src_label,
+                    config_dir: &src_dir,
+                    cwd: &cwd,
+                    tab_name: &label,
+                    session_id: src_session.as_deref(),
+                    screen: &src_screen,
+                },
+                to_h,
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    self.flash(format!("Could not prepare handoff context: {e:#}"));
+                    return;
+                }
+            };
+            (LaunchKind::Normal, h)
         };
+        let is_handoff = handoff_prompt.is_some();
         crate::log::info(&format!(
-            "move tab {label} from {} to {} ({kind:?}, copy {copy})",
-            self.cfg.accounts[src_acct].name, self.cfg.accounts[target].name
+            "move tab {label} from {} ({}) to {} ({}) ({kind:?}, copy {copy}, handoff {is_handoff})",
+            self.cfg.accounts[src_acct].name,
+            from_h.name(),
+            self.cfg.accounts[target].name,
+            to_h.name()
         ));
         let p = self.pane_for_account(target);
         if self.panes[p].account != Some(target) {
@@ -529,13 +595,25 @@ impl App {
         self.focus = p;
         self.view = View::Grid;
         let target_uid = self.panes[p].tabs[ti].uid;
+        if let Some(h) = handoff_prompt {
+            crate::log::info(&format!(
+                "move: queued cross-provider handoff for t{target_uid} ({} turns, {})",
+                h.turns,
+                h.file.display()
+            ));
+            self.deliver(target_uid, &h.prompt);
+        }
         let from = self.cfg.accounts[src_acct].display().to_string();
         self.tab_event(
             p,
             ti,
             if copy { "copy" } else { "move" },
             None,
-            Some(format!("from {from} (was t{uid})")),
+            Some(if is_handoff {
+                format!("handoff from {from} ({}) (was t{uid})", from_h.label())
+            } else {
+                format!("from {from} (was t{uid})")
+            }),
         );
         if !copy {
             self.moved_ids.insert(uid, target_uid);
@@ -547,6 +625,7 @@ impl App {
             source_uid: uid,
             target_uid,
             copy,
+            handoff: is_handoff,
             since: Instant::now(),
             name: label,
             target,
@@ -612,13 +691,15 @@ impl App {
                     source_account: sa,
                     at: Instant::now(),
                 });
+                let note = if m.handoff { " (context handed off)" } else { "" };
                 self.flash(format!(
-                    "Moved '{}' to {tname}{left}. Undo: Ctrl-a U (10 s)",
+                    "Moved '{}' to {tname}{left}{note}. Undo: Ctrl-a U (10 s)",
                     m.name
                 ));
             } else {
+                let note = if m.handoff { " (context handed off)" } else { "" };
                 self.flash(format!(
-                    "Copied '{}' to {tname}{left}; both tabs are open",
+                    "Copied '{}' to {tname}{left}{note}; both tabs are open",
                     m.name
                 ));
             }
@@ -659,7 +740,7 @@ impl App {
         let best = self
             .move_targets(slot)
             .into_iter()
-            .find(|t| t.disabled.is_none() && !t.exhausted())?;
+            .find(|t| t.same_harness && t.disabled.is_none() && !t.exhausted())?;
         let bl = best.effective()?;
         (bl > left + 20.0).then_some((best.account, bl))
     }
@@ -719,6 +800,7 @@ mod tests {
     fn t(a: usize, f: Option<f64>, w: Option<f64>, dis: bool) -> MoveTarget {
         MoveTarget {
             account: a,
+            same_harness: true,
             disabled: dis.then(|| "not logged in".into()),
             five_left: f,
             week_left: w,

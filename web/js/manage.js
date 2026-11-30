@@ -6,7 +6,7 @@ import { panes } from './term.js';
 import { acctOf } from './state.js';
 import { ownQuestion, openTabChat } from './chat.js';
 import { emailOf, emailsOn, emailToggle } from './emails.js';
-import { avatarHtml, avatarsOn, setAvatarsOn, pickImage } from './avatar.js';
+import { avatarHtml, avatarsOn, setAvatarsOn, pickImage, HARNESS, hbadge } from './avatar.js';
 import { ebvAvailable, ebvShown, ebvOpen, toggleEbv, stopEbv } from './ebv.js';
 
 const say = (r, fallback) => r?.result?.say || r?.say || fallback;
@@ -108,7 +108,9 @@ const LIVE = new Set(['root', 'usage', 'model', 'loops', 'color', 'avatar', 'gro
 let view = 'root';
 const ACCT_VIEWS = new Set(['move', 'dup', 'copy', 'usage']);
 let curKey = 'root';
-function go(key, t) {
+let moveProvider = null;
+function go(key, t, provider = null) {
+  if (key !== curKey || provider !== null) moveProvider = provider;
   curKey = key;
   if (host.panel) view = key;
   (SECTIONS[key] || SECTIONS.root)(t);
@@ -192,12 +194,16 @@ let liveNow = false;
   });
 }
 
+const acctUsable = (a) => a.available !== false && (a.logged_in !== false || a.login_state === 'cli');
+
 function menu(id) {
   const t = tabById(id);
   if (!t) return;
   const hs = harnessOf(t.account);
-  const others = S.accounts.filter((a) => a.account !== t.account && a.logged_in !== false && (a.harness || 'claude') === hs);
-  const noTarget = others.length ? '' : `no other ${hs} account`;
+  const others = S.accounts.filter((a) => a.account !== t.account && acctUsable(a));
+  const sameOthers = others.filter((a) => (a.harness || 'claude') === hs);
+  const noTarget = others.length ? '' : 'no other available account';
+  const noCopyTarget = sameOthers.length ? '' : `no other ${hs} account`;
   const working = t.state === 'working' || t.busy;
   const act = (fn) => async () => { leave(); await fn(); };
   const copy = (text, said) => act(async () => { try { await navigator.clipboard.writeText(text); toast(said, 'ok'); } catch { toast(text, 'info'); } });
@@ -219,9 +225,9 @@ function menu(id) {
   show(head, quick,
     ...group(host.pop ? '' : null, host.pop ? [li('edit', 'Rename', { fn: rename }), li('pin', t.pinned ? 'Unpin' : 'Pin', { fn: pin, tip: 'Pinned: first in the list, asks before closing' })] : []),
     ...group('Conversation', [
-      host.pop ? li('move', 'Move to', { fn: move, off: noTarget, chev: true, tip: 'Continue the conversation on another account' }) : null,
-      li('dup', 'Duplicate to', { fn: () => go('dup', t), off: noTarget, chev: true, tip: 'Open it on another account too; this tab stays' }),
-      li('copyto', 'Copy session to', { fn: () => go('copy', t), off: noTarget || (t.session_id ? '' : 'no conversation yet'), chev: true, tip: 'Copy the conversation to another account, no tab opened' }),
+      host.pop ? li('move', 'Move to', { fn: move, off: noTarget, chev: true, tip: 'Continue the conversation on another account or CLI provider' }) : null,
+      li('dup', 'Duplicate to', { fn: () => go('dup', t), off: noTarget, chev: true, tip: 'Open it on another account or CLI provider too; this tab stays' }),
+      li('copyto', 'Copy session to', { fn: () => go('copy', t), off: noCopyTarget || (t.session_id ? '' : 'no conversation yet'), chev: true, tip: 'Copy the native conversation file to another account of the same provider, no tab opened' }),
       li('model', 'Switch model', { fn: () => go('model', t), hint: [t.model, t.effort].filter(Boolean).join(' · '), chev: true }),
       li('usage', 'Usage', { fn: () => go('usage', t), hint: usageHint(t), chev: true, tip: 'This account\'s usage, and where to move the tab' }),
       t.session_id ? li('folderopen', 'Find project folder', { fn: () => { leave(); relinkSheet(id); }, hint: t.conversation_lost ? 'not found' : '', tip: 'The project moved or was renamed? Point this tab at its folder so the conversation resumes' }) : null,
@@ -267,11 +273,22 @@ function archiveAnyway(t, why) {
       h('button.btn', { onclick: closeSheet }, 'Cancel')));
 }
 
+const isEmptyTab = (t) => !!t && !t.running && !t.session_id && !busyNow(t);
+const NOTHING_TO_ARCHIVE = /nothing to resume|cannot see this cli's session id/i;
+
 async function archive(t) {
   leave();
+  if (isEmptyTab(t)) {
+    await run('close_tabs', { tab: t.id }, 'Removed empty tab');
+    return;
+  }
   const r = await tool('archive_tabs', { tab: t.id });
   const err = r.error || r.result?.error || '';
   if (r.ok !== false && !err) { toast(say(r, 'Archived'), 'ok'); return; }
+  if (!t.running && NOTHING_TO_ARCHIVE.test(err)) {
+    await run('close_tabs', { tab: t.id }, 'Removed empty tab');
+    return;
+  }
   if (!/force/.test(err)) { toast(err || 'It did not work', 'error'); return; }
   archiveAnyway(t);
 }
@@ -312,17 +329,29 @@ async function fireArchive(c) {
 export async function archiveSoon(id) {
   const t = tabById(id);
   if (!t || countdowns.has(id)) return;
+  if (isEmptyTab(t)) {
+    await run('close_tabs', { tab: id }, 'Removed empty tab');
+    return;
+  }
   const name = t.name;
   if (busyNow(t)) return archiveAnyway(t, t.state === 'approval' || t.state === 'waiting' ? 'is waiting for you' : 'is working');
   const pre = await tool('archive_tabs', { tab: id, dry_run: true });
   const err = pre.error || pre.result?.error || '';
   if (pre.ok === false || err) {
+    if (!t.running && NOTHING_TO_ARCHIVE.test(err)) {
+      await run('close_tabs', { tab: id }, 'Removed empty tab');
+      return;
+    }
     if (/force/.test(err)) return archiveAnyway(t);
     toast(err || 'It did not work', 'error');
     return;
   }
   const skip = pre.result?.skipped?.[0];
   if (skip) {
+    if (!t.running && NOTHING_TO_ARCHIVE.test(skip.reason || '')) {
+      await run('close_tabs', { tab: id }, 'Removed empty tab');
+      return;
+    }
     if (LOOSE.test(skip.reason || '')) return archiveAnyway(t, skip.reason);
     toast(name + ' cannot be archived: ' + (skip.reason || 'not now'), 'warn');
     return;
@@ -370,10 +399,19 @@ function moveNowSheet(t, to, why) {
       h('button.btn', { onclick: closeSheet }, 'Wait for them')));
 }
 
+const PROVIDER_ORDER = ['claude', 'antigravity', 'grok', 'codex', 'cursor', 'opencode'];
+const providerLabel = (k) => HARNESS[k] || (k ? k[0].toUpperCase() + k.slice(1) : 'Claude');
+
+function subWithBack(t, name, onBack, ...kids) {
+  const tog = ACCT_VIEWS.has(curKey) ? emailToggle(null, () => (SECTIONS[curKey] || SECTIONS.root)(t), 'sm.em-right') : null;
+  show(h('div.subhead', {}, h('button.ib.sm', { 'aria-label': 'Back', title: 'Back', onclick: onBack, html: icon('back') }), h('span', {}, name), tog), ...kids);
+}
+
 function moveSheet(t, kind) {
   const h0 = harnessOf(t.account);
   const verbs = { move: ['Move to', 'Moved'], dup: ['Duplicate to', 'Duplicated'], copy: ['Copy session to', 'Copied'] };
-  const go = (to) => async () => {
+  const goTo = (to) => async () => {
+    moveProvider = null;
     leave();
     if (kind === 'copy') await run('copy_session', { session: t.session_id, account: to }, verbs[kind][1]);
     else {
@@ -383,12 +421,84 @@ function moveSheet(t, kind) {
       if (w && kind === 'move') moveNowSheet(t, to, w.why);
     }
   };
-  const rows = S.accounts.filter((a) => a.account !== t.account && (a.harness || 'claude') === h0).map((a) => {
+  const renderAccountRow = (a) => {
     const left = a.effective_left_pct ?? a.five_hour_left_pct;
-    return li('move', a.label, { fn: go(a.account), sub: emailOf(a), hint: left != null ? left + '% left' : '', off: a.available === false || a.logged_in === false ? 'not available' : '' });
+    const usable = acctUsable(a);
+    const hint = left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
+    return li('move', a.label, { fn: goTo(a.account), sub: emailOf(a), hint, off: usable ? '' : 'not available' });
+  };
+
+  if (kind === 'copy') {
+    const rows = S.accounts.filter((a) => a.account !== t.account && (a.harness || 'claude') === h0).map(renderAccountRow);
+    if (!rows.length) { if (host.panel) sub(t, verbs[kind][0], h('div.mnote', {}, 'No other ' + providerLabel(h0) + ' account to use.')); else toast('No other ' + providerLabel(h0) + ' account to use', 'warn'); return; }
+    sub(t, verbs[kind][0], h('div.mnote', {}, `Copies the native ${providerLabel(h0)} session file without opening a tab.`), ...group('', rows));
+    return;
+  }
+
+  const allOther = S.accounts.filter((a) => a.account !== t.account);
+  if (!allOther.length) {
+    if (host.panel) sub(t, verbs[kind][0], h('div.mnote', {}, 'No other account to use.'));
+    else toast('No other account to use', 'warn');
+    return;
+  }
+
+  const byProv = new Map();
+  for (const a of allOther) {
+    const k = a.harness || 'claude';
+    if (!byProv.has(k)) byProv.set(k, []);
+    byProv.get(k).push(a);
+  }
+  const providers = [...byProv.keys()].sort((a, b) => {
+    if (a === h0 && b !== h0) return -1;
+    if (b === h0 && a !== h0) return 1;
+    const ia = PROVIDER_ORDER.indexOf(a), ib = PROVIDER_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
   });
-  if (!rows.length) { if (host.panel) sub(t, verbs[kind][0], h('div.mnote', {}, 'No other ' + h0 + ' account to use.')); else toast('No other ' + h0 + ' account to use', 'warn'); return; }
-  sub(t, verbs[kind][0], h('div.mnote', {}, `Only ${h0} accounts can continue a ${h0} conversation.`), ...group('', rows));
+
+  if (moveProvider && !byProv.has(moveProvider)) moveProvider = null;
+
+  // Level 1: Parent CLI Provider picker (when multiple providers are configured)
+  if (providers.length > 1 && !moveProvider) {
+    const rows = providers.map((p) => {
+      const list = byProv.get(p);
+      const usable = list.filter(acctUsable);
+      const bestLeft = usable.reduce((m, a) => {
+        const l = a.effective_left_pct ?? a.five_hour_left_pct;
+        return l != null && (m == null || l > m) ? l : m;
+      }, null);
+      const same = p === h0;
+      const countText = `${list.length} ${list.length === 1 ? 'account' : 'accounts'}`;
+      const modeText = same ? 'native resume' : 'context handoff';
+      const row = li('move', providerLabel(p), {
+        fn: () => { moveProvider = p; moveSheet(t, kind); },
+        sub: `${countText} · ${modeText}`,
+        hint: bestLeft != null ? bestLeft + '% left' : '',
+        chev: true,
+        off: usable.length ? '' : 'not available',
+      });
+      const ic = row.firstChild;
+      if (ic) ic.innerHTML = hbadge(p);
+      return row;
+    });
+    sub(t, verbs[kind][0],
+      h('div.mnote', {}, 'Choose a CLI provider, then an account. Moving across providers hands off your conversation context automatically.'),
+      ...group('CLI providers', rows));
+    return;
+  }
+
+  // Level 2: Accounts under the chosen provider (or the only provider)
+  const chosen = moveProvider || providers[0];
+  const list = byProv.get(chosen) || [];
+  const same = chosen === h0;
+  const note = same
+    ? `Continues this conversation directly on another ${providerLabel(chosen)} account.`
+    : `Starts a ${providerLabel(chosen)} tab in this folder and hands off your conversation context automatically.`;
+  const heading = providers.length > 1 ? `${verbs[kind][0]} · ${providerLabel(chosen)}` : verbs[kind][0];
+  const onBack = () => {
+    if (providers.length > 1) { moveProvider = null; moveSheet(t, kind); }
+    else go('root', t);
+  };
+  subWithBack(t, heading, onBack, h('div.mnote', {}, note), ...group(providerLabel(chosen) + ' accounts', list.map(renderAccountRow)));
 }
 
 function avatarSheet(t) {
@@ -466,12 +576,16 @@ function usageSheet(t) {
   const h0 = harnessOf(t.account);
   const others = S.accounts.filter((a) => a.account !== t.account && (a.harness || 'claude') === h0).map((a) => {
     const left = a.effective_left_pct ?? a.five_hour_left_pct;
-    const hint = a.logged_in === false ? 'logged out' : a.available === false ? 'not available' : left != null ? left + '% left' : '';
-    return li('move', a.label, { fn: () => go('move', t), sub: emailOf(a), hint, off: a.available === false || a.logged_in === false ? 'not available' : '', chev: true });
+    const usable = acctUsable(a);
+    const hint = !usable ? (a.logged_in === false ? 'logged out' : 'not available') : left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
+    return li('move', a.label, { fn: () => go('move', t, h0), sub: emailOf(a), hint, off: usable ? '' : 'not available', chev: true });
   });
+  const otherProviders = S.accounts.some((a) => a.account !== t.account && (a.harness || 'claude') !== h0 && acctUsable(a));
   sub(t, 'Usage', h('div.list', {}, usageCards((a) => a.account === t.account)),
-    ...group('Other ' + h0 + ' accounts', others),
-    h('div.list', {}, li('users', 'All accounts', { fn: () => { closeSheet(); manageSheet(); }, hint: 'Manage', chev: true })));
+    ...group('Other ' + providerLabel(h0) + ' accounts', others),
+    h('div.list', {},
+      otherProviders ? li('move', 'Move to another CLI provider', { fn: () => go('move', t, null), hint: 'Handoff', chev: true }) : null,
+      li('users', 'All accounts', { fn: () => { closeSheet(); manageSheet(); }, hint: 'Manage', chev: true })));
 }
 
 const card = (title, right, line, dot) => h('div.lrow', {},

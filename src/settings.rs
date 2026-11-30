@@ -149,6 +149,7 @@ pub fn settings_for(sec: Section, cfg: &Config) -> Vec<Setting> {
             g("restore_continue_working", "Continue working tabs after a restart", Kind::Toggle, "After a restart, update or crash, tabs that were in the middle of a turn (not idle, not waiting for approval) are resumed and told to continue where they left off, once. Marks older than 30 minutes are ignored."),
             g("auto_restart", "Auto restart crashed tabs", Kind::Toggle, "Restart a tab (resuming its session) when it exits with an error."),
             g("notifications", "Desktop notifications", Kind::Toggle, "Notify when a background tab needs approval or finishes, while the terminal is not in front."),
+            g("glowline.enabled", "Show agent status on Glowline", Kind::Toggle, "Needs the Glowline app for macOS. Shows a pill for every working tab and lights the screen edge when a tab needs you, fails or finishes. Only tab names and states are sent, to this Mac only."),
             g("autostart", "Start tabs at launch", Kind::Toggle, "Start sessions in logged in panes when godterm opens."),
             g("update.enabled", "Check for updates", Kind::Toggle, "Look for a new version on GitHub at start and every few hours (Settings > About shows it; Ctrl-a N restarts into it)."),
             g("update.channel", "Update channel", Kind::Choice(&["stable", "prerelease"]), "stable: releases only; prerelease: also release candidates."),

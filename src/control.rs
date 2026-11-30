@@ -2525,12 +2525,22 @@ impl App {
     }
 
     pub fn closes_without_a_yes(&self, (sl, t): (usize, usize)) -> bool {
-        if self.cfg.assistant.confirm == "always" || self.cfg.confirm_close == "always" {
-            return false;
-        }
         let Some(tab) = self.panes.get(sl).and_then(|p| p.tabs.get(t)) else {
             return false;
         };
+        if self.web_caller
+            && !tab.is_running()
+            && tab.session_id.is_none()
+            && !tab.pinned
+            && tab.pending.is_none()
+            && self.loops_in(tab.uid) == 0
+            && !self.deliveries.iter().any(|d| d.uid == tab.uid)
+        {
+            return true;
+        }
+        if self.cfg.assistant.confirm == "always" || self.cfg.confirm_close == "always" {
+            return false;
+        }
         let said = format!(" {} ", self.assistant.last_user.to_lowercase());
         let direct = [" close", " shut", " get rid of", " kill"]
             .iter()
@@ -4546,7 +4556,7 @@ impl App {
                         let from = tabs[0].0;
                         self.move_targets(from)
                             .into_iter()
-                            .find(|m| m.disabled.is_none() && !m.exhausted())
+                            .find(|m| m.same_harness && m.disabled.is_none() && !m.exhausted())
                             .map(|m| m.account)
                             .ok_or("no other account with usage left")?
                     }

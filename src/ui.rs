@@ -4505,6 +4505,16 @@ fn draw_target_row(
         &format!(" {} tabs ", t.tabs),
         Style::default().fg(DIM).bg(bg),
     );
+    if !t.same_harness {
+        x = crate::hits::text(
+            buf,
+            x,
+            y,
+            limit,
+            &format!("[{} · handoff] ", cfg.harness().short_label()),
+            Style::default().fg(theme::SAGE).bg(bg),
+        );
+    }
     let badge = crate::config::permission_badge(&app.cfg.mode_for(t.account));
     x = crate::hits::text(
         buf,

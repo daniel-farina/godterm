@@ -155,6 +155,7 @@ const LOCAL: &[&str] = &[
     "voice.speaker_model",
     "voice.local",
     "routes",
+    "glowline",
 ];
 
 fn path_valued(key: &str) -> bool {

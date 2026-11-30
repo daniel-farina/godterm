@@ -258,6 +258,9 @@ pub struct Config {
     pub routes: crate::routes::RoutesCfg,
 
     #[serde(default)]
+    pub glowline: GlowlineCfg,
+
+    #[serde(default)]
     pub ui: UiCfg,
 
     #[serde(default)]
@@ -277,6 +280,12 @@ pub struct Config {
 
     #[serde(default)]
     pub git: crate::git_map::GitCfg,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GlowlineCfg {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1039,6 +1048,7 @@ impl Default for Config {
             tabs: TabsCfg::default(),
             browser: BrowserCfg::default(),
             routes: Default::default(),
+            glowline: GlowlineCfg::default(),
             ui: UiCfg::default(),
         }
     }
@@ -1489,7 +1499,11 @@ impl Config {
         if let Some(m) = &a.permission_mode {
             return m.clone();
         }
-        if !a.harness().integrated() && self.permission_mode == "bypass" {
+        let h = a.harness();
+        if !h.integrated()
+            && h != crate::harness::Harness::Antigravity
+            && self.permission_mode == "bypass"
+        {
             return "default".into();
         }
         self.permission_mode.clone()
@@ -1607,13 +1621,15 @@ name = "home"
         let cfg = Config::parse(
             "[[account]]\nname = \"c\"\nharness = \"codex\"\n\
              [[account]]\nname = \"x\"\nharness = \"cursor\"\npermission_mode = \"bypass\"\n\
-             [[account]]\nname = \"g\"\nharness = \"grok\"\n",
+             [[account]]\nname = \"g\"\nharness = \"grok\"\n\
+             [[account]]\nname = \"a\"\nharness = \"antigravity\"\n",
         )
         .unwrap();
         assert_eq!(cfg.permission_mode, "bypass");
         assert_eq!(cfg.mode_for(0), "default");
         assert_eq!(cfg.mode_for(1), "bypass");
         assert_eq!(cfg.mode_for(2), "bypass");
+        assert_eq!(cfg.mode_for(3), "bypass");
         let plan = Config::parse(
             "permission_mode = \"plan\"\n[[account]]\nname = \"c\"\nharness = \"codex\"\n",
         )

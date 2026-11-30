@@ -47,7 +47,7 @@ impl App {
         let min = self.cfg.usage.failover_pct;
         self.move_targets(slot)
             .into_iter()
-            .filter(|m| m.disabled.is_none())
+            .filter(|m| m.same_harness && m.disabled.is_none())
             .filter_map(|m| {
                 let l = self.binding_left(m.account)?.left_pct;
                 (l > min.max(2.0)).then_some((m.account, l))

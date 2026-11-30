@@ -633,6 +633,7 @@ pub struct App {
     pub web_caller: bool,
 
     pub routes: crate::app_routes::RoutesRt,
+    pub glowline: crate::app_glowline::GlowlineRt,
 
     pub web_retry_at: Option<std::time::Instant>,
     pub pane_rects: Vec<Rect>,
@@ -883,6 +884,7 @@ impl App {
             web: None,
             web_caller: false,
             routes: Default::default(),
+            glowline: Default::default(),
             web_retry_at: None,
             pane_rects: vec![],
             term_rects: vec![],
@@ -1945,6 +1947,7 @@ impl App {
         self.selection_tick();
         self.embedded_tick();
         self.routes_tick();
+        self.glowline_tick();
         self.headphone_tap_tick();
         self.grok_screen_tick();
         self.takeover_tick();
@@ -3371,6 +3374,7 @@ impl App {
         crate::voice::kill_helpers();
         crate::embedded::shutdown_all();
         self.routes_shutdown();
+        self.glowline_stop();
         self.detect_sessions();
         self.save_state();
         crate::app_resume::mark_clean_exit();
