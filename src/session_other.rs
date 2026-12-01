@@ -1,6 +1,8 @@
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::sessions::{lossy_lines, snippet, SessionInfo};
 
@@ -27,18 +29,54 @@ pub fn list_codex(home: &Path) -> Vec<PathBuf> {
 
 pub fn list_cursor(home: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
-    let Ok(projects) = std::fs::read_dir(home.join("projects")) else {
-        return out;
-    };
-    for p in projects.flatten() {
-        let Ok(ids) = std::fs::read_dir(p.path().join("agent-transcripts")) else {
+    let mut seen_ids = HashSet::new();
+
+    // 1. Native cursor-agent CLI chats: <home>/chats or <home>/.cursor/chats
+    for chats_dir in [home.join("chats"), home.join(".cursor").join("chats")] {
+        let Ok(buckets) = std::fs::read_dir(chats_dir) else {
             continue;
         };
-        for d in ids.flatten() {
-            let id = d.file_name().to_string_lossy().into_owned();
-            let f = d.path().join(format!("{id}.jsonl"));
-            if f.is_file() {
-                out.push(f);
+        for b in buckets.flatten() {
+            let Ok(chats) = std::fs::read_dir(b.path()) else {
+                continue;
+            };
+            for d in chats.flatten() {
+                let dir = d.path();
+                let meta = dir.join("meta.json");
+                if !meta.is_file() {
+                    continue;
+                }
+                let id = d.file_name().to_string_lossy().into_owned();
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                if dir.join("store.db").is_file() || dir.join("prompt_history.json").is_file() {
+                    seen_ids.insert(id);
+                    out.push(meta);
+                }
+            }
+        }
+    }
+
+    // 2. Cursor Desktop IDE transcripts: <home>/projects or <home>/.cursor/projects
+    for proj_dir in [home.join("projects"), home.join(".cursor").join("projects")] {
+        let Ok(projects) = std::fs::read_dir(proj_dir) else {
+            continue;
+        };
+        for p in projects.flatten() {
+            let Ok(ids) = std::fs::read_dir(p.path().join("agent-transcripts")) else {
+                continue;
+            };
+            for d in ids.flatten() {
+                let id = d.file_name().to_string_lossy().into_owned();
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                let f = d.path().join(format!("{id}.jsonl"));
+                if f.is_file() {
+                    seen_ids.insert(id);
+                    out.push(f);
+                }
             }
         }
     }
@@ -52,20 +90,38 @@ pub fn is_codex(p: &Path) -> bool {
 }
 
 pub fn is_cursor(p: &Path) -> bool {
+    if p.file_name().is_some_and(|f| f == "meta.json") {
+        return p
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|f| f == "chats");
+    }
     p.parent()
         .and_then(Path::parent)
         .and_then(Path::file_name)
         .is_some_and(|f| f == "agent-transcripts")
 }
 
-fn prompt_text(t: &str) -> Option<String> {
+pub fn clean_cursor_prompt(t: &str) -> Option<String> {
     let t = t.trim();
-    let t = t
-        .strip_prefix("<user_query>")
-        .map(|r| r.trim_end().trim_end_matches("</user_query>"))
-        .unwrap_or(t)
-        .trim();
+    if let Some(start) = t.find("<user_query>") {
+        let rest = &t[start + "<user_query>".len()..];
+        let body = rest
+            .find("</user_query>")
+            .map(|end| &rest[..end])
+            .unwrap_or(rest)
+            .trim();
+        if !body.is_empty() {
+            return Some(body.to_string());
+        }
+    }
     (!t.is_empty() && !t.starts_with('<')).then(|| t.to_string())
+}
+
+fn prompt_text(t: &str) -> Option<String> {
+    clean_cursor_prompt(t)
 }
 
 fn texts(c: &Value) -> Vec<String> {
@@ -186,7 +242,53 @@ pub fn cursor_folder(slug: &str) -> String {
         .unwrap_or_else(|| format!("/{}", parts.join("/")))
 }
 
+fn parse_cursor_chat_meta(path: &Path) -> Option<SessionInfo> {
+    let dir = path.parent()?;
+    let id = dir.file_name()?.to_string_lossy().into_owned();
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let prompts: Vec<String> = std::fs::read(dir.join("prompt_history.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_conv = v["hasConversation"].as_bool().unwrap_or(false);
+    if !has_conv && prompts.is_empty() {
+        return None;
+    }
+    let mut info = base(path);
+    info.id = id;
+    info.cwd = v["cwd"].as_str().unwrap_or_default().to_string();
+    if let Some(ms) = v["createdAtMs"].as_u64() {
+        info.created = Some(UNIX_EPOCH + Duration::from_millis(ms));
+    }
+    if let Some(ms) = v["updatedAtMs"].as_u64() {
+        info.modified = Some(UNIX_EPOCH + Duration::from_millis(ms));
+    } else if let Ok(dbm) = std::fs::metadata(dir.join("store.db")).and_then(|m| m.modified()) {
+        info.modified = Some(dbm);
+    }
+    info.first_prompt = prompts.first().cloned();
+    info.last_prompt = prompts.last().cloned();
+    info.messages = if !prompts.is_empty() {
+        prompts.len() * 2
+    } else {
+        2
+    };
+    info.title = v["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| snippet(t, 80))
+        .or_else(|| info.first_prompt.as_deref().map(|t| snippet(t, 80)));
+    Some(info)
+}
+
 pub fn parse_cursor(path: &Path) -> Option<SessionInfo> {
+    if path.file_name().is_some_and(|f| f == "meta.json") {
+        return parse_cursor_chat_meta(path);
+    }
     let f = std::fs::File::open(path).ok()?;
     let mut info = base(path);
     info.id = path.file_stem()?.to_string_lossy().into_owned();
@@ -286,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_transcripts_and_folders() {
+    fn cursor_transcripts_chats_and_folders() {
         let t = scratch("cursor");
         let id = "5b1c0000-0000-4000-8000-0000000000aa";
         let tr = t.join(format!(
@@ -304,9 +406,35 @@ mod tests {
             &tr.with_file_name("sub-1.jsonl"),
             &[r#"{"role":"user","message":{"content":"x"}}"#],
         );
+
+        let cid = "7717a131-24d7-4d87-ab27-04290e07d013";
+        let chat_dir = t.join(format!(".cursor/chats/5dacc7e6af/{cid}"));
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(
+            chat_dir.join("meta.json"),
+            r#"{"schemaVersion":1,"createdAtMs":1792623264025,"hasConversation":true,"title":"Pineapple Skills","updatedAtMs":1792623308937,"cwd":"/work/pineapple"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            chat_dir.join("prompt_history.json"),
+            r#"["Which skills mention PINEAPPLE?"]"#,
+        )
+        .unwrap();
+        std::fs::write(chat_dir.join("store.db"), b"db").unwrap();
+
         let found = list_cursor(&t);
-        assert_eq!(found, vec![tr.clone()]);
+        assert_eq!(found.len(), 2);
         assert!(is_cursor(&tr) && !is_codex(&tr));
+        assert!(is_cursor(&chat_dir.join("meta.json")));
+        let ci = parse_cursor(&chat_dir.join("meta.json")).unwrap();
+        assert_eq!(ci.id, cid);
+        assert_eq!(ci.title.as_deref(), Some("Pineapple Skills"));
+        assert_eq!(ci.cwd, "/work/pineapple");
+        assert_eq!(
+            ci.first_prompt.as_deref(),
+            Some("Which skills mention PINEAPPLE?")
+        );
+
         let i = parse_cursor(&tr).unwrap();
         assert_eq!(i.id, id);
         assert_eq!(

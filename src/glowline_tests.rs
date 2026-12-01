@@ -8,6 +8,10 @@ fn tab(uid: u64, name: &str, phase: Phase) -> TabIn {
         uid,
         name: name.into(),
         phase,
+        harness: "claude".into(),
+        open: None,
+        detail: None,
+        actions: vec![],
     }
 }
 
@@ -189,11 +193,50 @@ fn glowline_lines_carry_only_names_and_states() {
         let keys: Vec<&str> = l.as_object().unwrap().keys().map(String::as_str).collect();
         for k in keys {
             assert!(
-                ["op", "source", "id", "kind", "text", "zone", "ttl", "effect"].contains(&k),
+                [
+                    "op",
+                    "source",
+                    "id",
+                    "kind",
+                    "text",
+                    "zone",
+                    "ttl",
+                    "effect",
+                    "label",
+                    "icon",
+                    "open",
+                    "detail",
+                    "ephemeral",
+                    "actions",
+                ]
+                .contains(&k),
                 "unexpected field {k}"
             );
         }
     }
+}
+
+#[test]
+fn glowline_pills_include_provider_icons_labels_and_actions() {
+    let mut t = Tracker::default();
+    let mut tb = tab(42, "hyper", Phase::Working);
+    tb.harness = "grok".into();
+    tb.open = Some("http://127.0.0.1:7878/?tab=t42".into());
+    tb.detail = Some("Checking Slack channels".into());
+    tb.actions = vec![PillAction {
+        title: "Open tab".into(),
+        open: Some("http://127.0.0.1:7878/?tab=t42".into()),
+        post: None,
+    }];
+    let a = t.observe(&[tb], 0);
+    let lines = parsed(&full(&a));
+    let pill = lines.iter().find(|l| l["op"] == "pill").unwrap();
+    assert_eq!(pill["label"], "hyper");
+    assert_eq!(pill["icon"], "bolt.fill");
+    assert_eq!(pill["ephemeral"], true);
+    assert_eq!(pill["open"], "http://127.0.0.1:7878/?tab=t42");
+    assert_eq!(pill["detail"], "Checking Slack channels");
+    assert_eq!(pill["actions"][0]["title"], "Open tab");
 }
 
 #[test]

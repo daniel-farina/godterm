@@ -48,8 +48,34 @@ impl App {
             None => providers::by_id(&cur),
         };
 
+        let eff_h = providers::effective_harness(p);
+        let is_best_arg = |v: &Value| {
+            v.as_str().is_some_and(|s| {
+                let s = s.trim();
+                s.eq_ignore_ascii_case("best") || s.eq_ignore_ascii_case("auto")
+            })
+        };
+
         if p.id == cur && model.is_none_or(|m| m.trim().is_empty()) {
-            if let (Some(h), Some(a)) = (p.harness, account.filter(|a| !a.is_null())) {
+            if let (Some(h), Some(a)) = (eff_h, account.filter(|a| !a.is_null())) {
+                if is_best_arg(a) {
+                    let _ = crate::settings::write(
+                        &crate::config::Config::path(),
+                        &crate::settings::Key::Global("assistant.account"),
+                        Some(toml_edit::value("best")),
+                    );
+                    self.cfg.assistant.account = "best".into();
+                    if !self.assistant.busy {
+                        self.assistant.brain = None;
+                    }
+                    let chosen = self
+                        .assistant_account_for(p)
+                        .map(|i| self.cfg.accounts[i].display().to_string())
+                        .unwrap_or_else(|| "the account with the most quota left".into());
+                    return Ok(format!(
+                        "Assistant set to automatic account selection ({chosen})."
+                    ));
+                }
                 let i = self.account_arg(a)?;
                 if self.cfg.accounts[i].harness() != h {
                     return Err(format!(
@@ -59,7 +85,14 @@ impl App {
                     ));
                 }
                 if self.brain_account() == Some(i) {
-                    return Ok(format!("Already on {}.", self.cfg.accounts[i].display()));
+                    let name = self.cfg.accounts[i].name.clone();
+                    let _ = crate::settings::write(
+                        &crate::config::Config::path(),
+                        &crate::settings::Key::Global("assistant.account"),
+                        Some(toml_edit::value(name.clone())),
+                    );
+                    self.cfg.assistant.account = name;
+                    return Ok(format!("Pinned to {}.", self.cfg.accounts[i].display()));
                 }
                 if self.assistant.busy {
                     self.assistant.account_after = Some(Some(i));
@@ -81,22 +114,41 @@ impl App {
         if p.id != cur {
             write("assistant.provider", p.id);
             self.cfg.assistant.provider = p.id.to_string();
+            if account.is_none_or(Value::is_null)
+                && !self.cfg.assistant.account.eq_ignore_ascii_case("best")
+            {
+                let old_want = self.cfg.assistant.account.trim();
+                let fits_new = eff_h.is_some_and(|h| {
+                    self.cfg
+                        .accounts
+                        .iter()
+                        .any(|ac| (ac.name == old_want || ac.display() == old_want) && ac.harness() == h)
+                });
+                if !fits_new {
+                    write("assistant.account", "best");
+                    self.cfg.assistant.account = "best".into();
+                }
+            }
         }
         if let Some(a) = account.filter(|a| !a.is_null()) {
-            let h = p
-                .harness
-                .ok_or_else(|| format!("{} uses its own login, not an account", p.name))?;
-            let i = self.account_arg(a)?;
-            if self.cfg.accounts[i].harness() != h {
-                return Err(format!(
-                    "{} is not a {} account",
-                    self.cfg.accounts[i].display(),
-                    p.name
-                ));
+            if is_best_arg(a) {
+                write("assistant.account", "best");
+                self.cfg.assistant.account = "best".into();
+            } else {
+                let h = eff_h
+                    .ok_or_else(|| format!("{} uses its own login, not an account", p.name))?;
+                let i = self.account_arg(a)?;
+                if self.cfg.accounts[i].harness() != h {
+                    return Err(format!(
+                        "{} is not a {} account",
+                        self.cfg.accounts[i].display(),
+                        p.name
+                    ));
+                }
+                let name = self.cfg.accounts[i].name.clone();
+                write("assistant.account", &name);
+                self.cfg.assistant.account = name;
             }
-            let name = self.cfg.accounts[i].name.clone();
-            write("assistant.account", &name);
-            self.cfg.assistant.account = name;
         }
         if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
             let m = p
@@ -112,13 +164,17 @@ impl App {
                 write("assistant.model", &m);
                 self.cfg.assistant.model = m;
             } else {
+                let mkey: &'static str = match p.id {
+                    "grok" => "assistant.models.grok",
+                    "antigravity" => "assistant.models.antigravity",
+                    "cursor" => "assistant.models.cursor",
+                    "codex" => "assistant.models.codex",
+                    "opencode" => "assistant.models.opencode",
+                    _ => "assistant.models.other",
+                };
                 let _ = crate::settings::write(
                     &crate::config::Config::path(),
-                    &crate::settings::Key::Global(if p.id == "grok" {
-                        "assistant.models.grok"
-                    } else {
-                        "assistant.models.other"
-                    }),
+                    &crate::settings::Key::Global(mkey),
                     Some(toml_edit::value(m.clone())),
                 );
                 self.cfg.assistant.models.insert(p.id.to_string(), m);
@@ -138,12 +194,13 @@ impl App {
         }
         self.assistant.account_after = None;
         let model = providers::model_for(p, &self.cfg.assistant);
-        let whom = match p.harness {
-            None => format!("its own {} login", p.name),
-            Some(_) => self
-                .assistant_account()
-                .map(|a| self.cfg.accounts[a].display().to_string())
-                .unwrap_or_else(|| "no logged in account".into()),
+        let picked_acct = self.assistant_account_for(p);
+        let whom = if let Some(a) = picked_acct {
+            self.cfg.accounts[a].display().to_string()
+        } else if p.own_home.is_some() {
+            format!("its own {} login", p.name)
+        } else {
+            "no logged in account".into()
         };
         crate::log::info(&format!(
             "assistant: switched to {} ({whom}, {model})",
@@ -161,12 +218,14 @@ impl App {
                 " Remote Control ended with the switch (it works only on Claude)."
             });
         }
-        if let Some(home) = p.own_home {
-            if !crate::harness::grok::logged_in(&home()) {
-                say.push_str(&format!(
-                    " Its {} login is missing: say log in the assistant's {}.",
-                    p.name, p.name
-                ));
+        if picked_acct.is_none() {
+            if let Some(home) = p.own_home {
+                if !crate::harness::grok::logged_in(&home()) {
+                    say.push_str(&format!(
+                        " Its {} login is missing: say log in the assistant's {}.",
+                        p.name, p.name
+                    ));
+                }
             }
         }
         Ok(say)
@@ -175,13 +234,16 @@ impl App {
     pub fn provider_state_line(&self) -> String {
         let p = providers::by_id(&self.cfg.assistant.provider);
         let model = providers::model_for(p, &self.cfg.assistant);
-        let on = match p.own_home {
-            Some(_) if providers::grok::logged_in() => "its own login".to_string(),
-            Some(_) => "its own login, NOT signed in (assistant_login)".to_string(),
-            None => self
-                .assistant_account()
-                .map(|a| format!("a{}{}", a + 1, self.self_left_words()))
-                .unwrap_or_else(|| "no logged in account".into()),
+        let on = if let Some(a) = self.assistant_account_for(p) {
+            format!("a{}{}", a + 1, self.self_left_words())
+        } else if p.own_home.is_some() {
+            if providers::grok::logged_in() {
+                "its own login".to_string()
+            } else {
+                "its own login, NOT signed in (assistant_login)".to_string()
+            }
+        } else {
+            "no logged in account".into()
         };
         format!(
             "you run on: {} ({on}, {model}); switch_assistant changes provider ({}), account or model\n",
@@ -194,13 +256,29 @@ impl App {
         json!(PROVIDERS
             .iter()
             .map(|p| {
-                let accounts: Vec<Value> = match p.harness {
+                let mut accounts: Vec<Value> = match providers::effective_harness(p) {
                     Some(h) => (0..self.cfg.accounts.len())
                         .filter(|&a| self.cfg.accounts[a].harness() == h)
-                        .map(|a| json!({"account": a + 1, "label": self.cfg.accounts[a].display(), "logged_in": self.accounts[a].login.logged_in()}))
+                        .map(|a| {
+                            let tok = h == crate::harness::Harness::Claude
+                                && crate::acct_tokens::env_for(&self.cfg.accounts[a].name).is_some();
+                            json!({
+                                "account": a + 1,
+                                "name": self.cfg.accounts[a].name,
+                                "label": self.cfg.accounts[a].display(),
+                                "logged_in": self.accounts[a].login.logged_in() || tok,
+                                "left_pct": self.accounts[a].effective_left().map(|l| l.round() as i64),
+                            })
+                        })
                         .collect(),
-                    None => vec![json!({"label": format!("{}'s own login", p.name), "logged_in": p.own_home.map(|h| crate::harness::grok::logged_in(&h())).unwrap_or(false)})],
+                    None => vec![],
                 };
+                if accounts.is_empty() && p.own_home.is_some() {
+                    accounts.push(json!({
+                        "label": format!("{}'s own login", p.name),
+                        "logged_in": p.own_home.map(|h| crate::harness::grok::logged_in(&h())).unwrap_or(false),
+                    }));
+                }
                 json!({
                     "provider": p.id,
                     "name": p.name,
@@ -288,23 +366,21 @@ impl App {
 
     pub fn assistant_buckets(&self) -> Option<Vec<providers::Bucket>> {
         let p = providers::by_id(&self.cfg.assistant.provider);
-        match p.own_home {
-            Some(_) => self.own_buckets(p),
-            None => {
-                let a = self
-                    .assistant
-                    .brain
-                    .as_ref()
-                    .and_then(|b| b.account)
-                    .or_else(|| self.assistant_account())?;
-                self.account_buckets(a)
-            }
+        if let Some(a) = self
+            .assistant
+            .brain
+            .as_ref()
+            .and_then(|b| b.account)
+            .or_else(|| self.assistant_account_for(p))
+        {
+            return self.account_buckets(a);
         }
+        p.own_home.and_then(|_| self.own_buckets(p))
     }
 
     pub fn account_unusable(&self, a: usize, p: &providers::Provider) -> Option<String> {
         let c = &self.cfg.accounts[a];
-        if p.harness != Some(c.harness()) {
+        if providers::effective_harness(p) != Some(c.harness()) {
             let h = c.harness().name();
             let mut n = h.chars();
             let name = n

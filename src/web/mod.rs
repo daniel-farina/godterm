@@ -135,7 +135,7 @@ pub struct Conn {
 
 pub struct Hub {
     pub port: u16,
-    token: String,
+    pub(crate) token: String,
     hosts: Vec<String>,
     tx: Sender<AppEvent>,
     next: AtomicU64,
@@ -494,6 +494,85 @@ impl Hub {
             return http::text(s, "404 Not Found", "not found");
         }
 
+        if req.method == "POST" && req.path == "/api/glowline/act" {
+            if via != Via::Loopback || !peer.ip().is_loopback() {
+                return http::text(s, "403 Forbidden", "loopback only");
+            }
+            if auth::from_inside(peer, self.local_peer(peer.ip())) {
+                return http::text(s, "403 Forbidden", "not from inside GodTerm");
+            }
+            let Some(tok) = req.param("t") else {
+                return http::text(s, "403 Forbidden", "missing token");
+            };
+            if !auth::same(tok.as_bytes(), self.token.as_bytes()) {
+                return http::text(s, "403 Forbidden", "wrong token");
+            }
+            let Some(op) = req.param("op") else {
+                return http::text(s, "400 Bad Request", "missing op");
+            };
+            let Some(tab) = req.param("tab") else {
+                return http::text(s, "400 Bad Request", "missing tab");
+            };
+            let uid = tab
+                .strip_prefix('t')
+                .unwrap_or(&tab)
+                .parse::<u64>()
+                .ok();
+            match op {
+                "approve" | "always" | "deny" => {
+                    let Some(uid) = uid else {
+                        return http::text(s, "400 Bad Request", "bad tab id");
+                    };
+                    let choice = match op {
+                        "always" => "always",
+                        "deny" => "no",
+                        _ => "yes",
+                    };
+                    self.send(ToApp::Answer {
+                        client: 0,
+                        id: format!("tab:{uid}"),
+                        choice: choice.into(),
+                    });
+                }
+                "interrupt" => {
+                    let (rtx, _) = std::sync::mpsc::channel();
+                    let _ = self.tx.send(AppEvent::Control(
+                        "press_key".into(),
+                        serde_json::json!({"tab": tab, "key": "escape"}),
+                        rtx,
+                    ));
+                }
+                "open" => {
+                    let (rtx, _) = std::sync::mpsc::channel();
+                    let _ = self.tx.send(AppEvent::Control(
+                        "web_show".into(),
+                        serde_json::json!({"tab": tab}),
+                        rtx,
+                    ));
+                    if cfg!(target_os = "macos") {
+                        let target_url = format!("godterm://tab/{tab}");
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .arg(&target_url)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    }
+                }
+                _ => return http::text(s, "400 Bad Request", "unknown op"),
+            }
+            return http::respond(
+                s,
+                "200 OK",
+                &[
+                    ("Content-Type", "application/json".into()),
+                    ("Cache-Control", "no-store".into()),
+                ],
+                br#"{"ok":true}"#,
+                false,
+            );
+        }
+
         if req.method == "POST" && req.path == "/share" {
             return http::respond(s, "303 See Other", &[("Location", "/".into())], &[], false);
         }
@@ -842,7 +921,29 @@ pub fn keep_ip_listener(
 }
 
 pub fn wanted(cfg: &crate::config::Config) -> bool {
-    cfg.web.enabled || std::env::args().any(|a| a == "--web")
+    cfg.web.enabled
+        || std::env::args().any(|a| a == "--web" || a == "--headless" || a == "serve" || a == "daemon")
+}
+
+pub fn resolved_app_mode(cfg: &crate::config::Config) -> &'static str {
+    match cfg.web.app_mode.trim().to_lowercase().as_str() {
+        "gui" | "web" => "gui",
+        "tui" | "cli" | "terminal" => "tui",
+        _ => {
+            if cfg.web.enabled {
+                "gui"
+            } else {
+                "tui"
+            }
+        }
+    }
+}
+
+pub fn local_url() -> anyhow::Result<String> {
+    let cfg = crate::config::Config::load_or_init().unwrap_or_default();
+    let p = port(&cfg);
+    let token = auth::load_or_create()?;
+    Ok(format!("http://127.0.0.1:{p}/?t={token}"))
 }
 
 pub fn port(cfg: &crate::config::Config) -> u16 {

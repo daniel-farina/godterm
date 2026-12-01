@@ -5,7 +5,7 @@ import { panes } from './term.js';
 import { attachFiles } from './chat.js';
 
 let prompt = null;
-export const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+export const standalone = () => !!window.__GODTERM_DESKTOP__ || matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 export const ios = () => /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 export const safari = () => /Safari\//.test(navigator.userAgent) && !/CriOS|FxiOS|EdgiOS|Chrome\//.test(navigator.userAgent);
 

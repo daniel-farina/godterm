@@ -91,7 +91,14 @@ pub fn locate(h: Harness, home: &Path, id: &str) -> Vec<Hit> {
             }
         }
         Harness::Cursor => {
-            for p in subdirs(&home.join("projects")) {
+            if let Some((_, chat_dir)) = crate::cursor::find_chat_dir(home, id) {
+                let meta = chat_dir.join("meta.json");
+                let cwd = crate::session_other::parse_cursor(&meta)
+                    .map(|i| i.cwd)
+                    .unwrap_or_default();
+                out.push(Hit { path: meta, cwd });
+            }
+            for p in subdirs(&crate::cursor::cursor_dir(home).join("projects")) {
                 let f = p
                     .join("agent-transcripts")
                     .join(id)

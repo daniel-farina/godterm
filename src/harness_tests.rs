@@ -50,9 +50,11 @@ fn native_flags_and_registry() {
     assert!(Harness::Antigravity.login_args().is_none());
     if cfg!(unix) {
         assert_eq!(Harness::Antigravity.home_env(), "HOME");
+        assert_eq!(Harness::Cursor.home_env(), "HOME");
     }
     assert!(Harness::Antigravity.permission_args("dont-ask").is_empty());
-    for h in [Harness::Cursor, Harness::OpenCode] {
+    assert!(Harness::Cursor.permission_args("dont-ask").is_empty());
+    for h in [Harness::OpenCode] {
         assert!(h.home_env().is_empty(), "no unsupported isolation variable");
         assert!(
             h.permission_args("dont-ask").is_empty(),
@@ -180,7 +182,7 @@ fn native_pty_launch_resume_login_and_autostart() {
             let actual_env = std::fs::read_to_string(&env).unwrap();
             assert!(!actual_env.contains("CLAUDE_CONFIG_DIR="));
             assert!(!actual_env.contains("GROK_HOME="));
-            if h == Harness::Antigravity && cfg!(unix) {
+            if matches!(h, Harness::Antigravity | Harness::Cursor) && cfg!(unix) {
                 assert!(actual_env.contains(&format!(
                     "HOME={}",
                     app.cfg.accounts[0].config_dir().display()

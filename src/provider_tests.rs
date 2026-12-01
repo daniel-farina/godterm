@@ -50,7 +50,17 @@ fn grok_turn(
 #[test]
 fn registry_lists_providers() {
     let ids: Vec<&str> = crate::providers::PROVIDERS.iter().map(|p| p.id).collect();
-    assert_eq!(ids, vec!["claude", "grok"]);
+    assert_eq!(
+        ids,
+        vec![
+            "claude",
+            "grok",
+            "antigravity",
+            "cursor",
+            "codex",
+            "opencode"
+        ]
+    );
     let g = crate::providers::by_id("grok");
     assert!(g.harness.is_none() && g.own_home.is_some() && !g.caps.persistent);
     assert_eq!(

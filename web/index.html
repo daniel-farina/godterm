@@ -39,8 +39,11 @@
  <header id="top">
   <div class="tr1">
    <button class="ib" id="b-menu" aria-label="Tabs" title="Tab list" data-i="menu"></button>
+   <span class="gt-brand desk">GodTerm</span>
    <button id="title" type="button" aria-label="Tab options"><span class="t1"><span class="tcm" id="t-tc"></span><span class="av-h" id="t-av" hidden></span><span class="dot" id="t-dot"></span><b id="t-name">GodTerm</b></span><span id="t-sub"></span></button>
    <button type="button" class="upd" id="b-upd" hidden data-i="reopen"><span class="lb">Update</span></button>
+   <span class="top-sep s1 desk"></span>
+   <span class="top-sep s2 desk"></span>
    <button class="ib" id="b-share" type="button" hidden data-i="shieldalert"></button>
    <button class="ib" id="b-login" type="button" hidden aria-label="Remote access and login" title="Remote access and login" data-i="key"></button>
    <button class="ib" id="b-mac" aria-label="Open GodTerm on the Mac" title="Bring the GodTerm app to the front on the Mac" data-i="desktop"><span id="conn" class="conn" title="connecting"></span></button>
@@ -52,6 +55,7 @@
    <button class="ib tb" id="b-ptt" aria-label="Voice off. Tap to change" title="Voice off. Tap to change" data-mode="off" data-i="micoff"><span class="ml-s">Off</span><span class="ml-l">Voice off</span></button>
    <button class="ib tb" id="b-route" type="button" aria-label="Route: Direct connection. Tap to change" title="Route: Direct connection. Tap to change" data-route="off" data-i="route"><span class="rt-l">Direct</span></button>
    <button class="ib tb" id="b-chat" aria-label="Assistant" title="Assistant" data-i="chat"><span class="lb">Assistant</span></button>
+   <button class="ib tb" id="b-reader" aria-label="Chat view" title="Switch active tab between Chat view and Live terminal" aria-pressed="false" data-i="reader"><span class="lb">Chat view</span></button>
    <button class="ib tb" id="b-find" aria-label="Find a tab" title="Find a tab" data-i="search"><span class="lb">Find</span></button>
    <button class="ib tb" id="b-sessions" aria-label="Sessions" title="Sessions" data-i="history"><span class="lb">Sessions</span></button>
    <button class="ib tb" id="b-apps" aria-label="Apps: everything built on this machine" title="Apps: everything built on this machine" data-i="apps"><span class="lb">Apps</span></button>
@@ -59,7 +63,6 @@
    <button class="ib tb" id="b-loops" aria-label="Loops" title="Loops" data-i="loops"><span class="lb">Loops</span><span class="cnt">0</span></button>
    <button class="ib tb" id="b-jobs" aria-label="Scheduled jobs" title="Scheduled jobs" data-i="sched"><span class="lb">Scheduled</span><span class="cnt">0</span></button>
    <button class="ib tb desk" id="b-split" aria-label="Split panes" title="Split panes" data-i="split"><span class="lb">Layout</span></button>
-   <button class="ib tb" id="b-more" aria-label="Manage: usage, jobs, loops" title="Manage: usage, jobs, loops" data-i="manage"><span class="lb">Manage</span><span class="cnt">0</span></button>
    <span class="tr2-gap"></span>
    <button class="ib tb" id="b-tabmenu" aria-label="This tab's options" title="This tab's options" data-i="more"><span class="lb">Tab</span></button>
   </div>
@@ -78,6 +81,7 @@
   </div>
   <div class="chips" id="chips"></div>
   <div id="list" role="list"></div>
+  <div id="side-dock" class="side-dock" role="toolbar" aria-label="Providers and quotas" hidden></div>
   <div class="side-foot">
    <button class="btn" id="b-new" data-i="plus">New tab</button>
    <button class="btn" id="b-sess2" data-i="history">Sessions</button>
@@ -96,6 +100,7 @@
  <section id="chat" aria-label="Assistant">
   <div class="chat-head">
    <b>Assistant</b>
+   <button type="button" class="ast-pill" id="b-amodel" aria-label="Switch assistant provider or account"></button>
    <span id="voice-note" class="dim"></span>
    <button class="tog" id="b-openmic" aria-pressed="false">Open mic</button>
    <button class="ib" id="b-agear" aria-label="Assistant settings" title="Assistant settings: model, account, how much is read aloud" data-i="gear"></button>

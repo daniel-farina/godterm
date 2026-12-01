@@ -191,20 +191,47 @@ impl Launch {
 }
 
 fn start(ctx: StartCtx) -> Result<Box<dyn Backend>> {
-    let home = ctx.home.clone();
-    if !crate::harness::grok::logged_in(&home) {
+    let src_home = ctx.home.clone();
+    if !crate::harness::grok::logged_in(&src_home) {
         anyhow::bail!("the assistant's Grok login is missing: say \"log in the assistant's Grok\"");
     }
+    let own = home();
+    let run_home = if src_home == own {
+        own
+    } else {
+        let slug = src_home
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "acct".into());
+        let d = crate::assistant::dir().join(format!("grok-acct-{slug}"));
+        std::fs::create_dir_all(&d)?;
+        let dst_auth = d.join("auth.json");
+        let src_auth = src_home.join("auth.json");
+        if dst_auth.exists() || dst_auth.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&dst_auth);
+        }
+        #[cfg(unix)]
+        {
+            if std::os::unix::fs::symlink(&src_auth, &dst_auth).is_err() {
+                std::fs::copy(&src_auth, &dst_auth)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::copy(&src_auth, &dst_auth)?;
+        }
+        d
+    };
     let exe = crate::install::real_exe()?;
-    write_config(&home, &exe)?;
+    write_config(&run_home, &exe)?;
     crate::log::info(&format!(
         "assistant: grok brain in {} (HOME and GROK_HOME isolated there; no ~/.claude or ~/.cursor imports; built in tools removed, shell denied)",
-        home.display()
+        run_home.display()
     ));
     Ok(Box::new(GrokBackend::new(
         Launch {
             bin: ctx.bin,
-            home,
+            home: run_home,
             pass_env: ctx.pass_env.to_vec(),
         },
         ctx.model,

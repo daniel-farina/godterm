@@ -282,10 +282,20 @@ pub struct Config {
     pub git: crate::git_map::GitCfg,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GlowlineCfg {
     pub enabled: bool,
+    pub voice_pill: bool,
+}
+
+impl Default for GlowlineCfg {
+    fn default() -> Self {
+        GlowlineCfg {
+            enabled: false,
+            voice_pill: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -293,6 +303,9 @@ pub struct GlowlineCfg {
 pub struct WebCfg {
     pub enabled: bool,
     pub port: u16,
+
+    /// How `GodTerm.app` launches: `"auto"` (GUI when web is enabled, else TUI), `"gui"` (headless backend + Web GUI window), or `"tui"` (terminal window).
+    pub app_mode: String,
 
     pub hosts: Vec<String>,
 
@@ -323,6 +336,7 @@ impl Default for WebCfg {
         WebCfg {
             enabled: false,
             port: 7878,
+            app_mode: String::new(),
             hosts: vec![],
             tailnet_sign_in: true,
             tailnet_users: vec![],

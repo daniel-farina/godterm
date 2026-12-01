@@ -21,10 +21,21 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PillAction {
+    pub title: String,
+    pub open: Option<String>,
+    pub post: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabIn {
     pub uid: u64,
     pub name: String,
     pub phase: Phase,
+    pub harness: String,
+    pub open: Option<String>,
+    pub detail: Option<String>,
+    pub actions: Vec<PillAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +43,14 @@ pub struct Pill {
     pub id: String,
     pub kind: &'static str,
     pub text: String,
+    pub zone: &'static str,
     pub ttl: u64,
+    pub label: Option<String>,
+    pub icon: Option<String>,
+    pub open: Option<String>,
+    pub detail: Option<String>,
+    pub ephemeral: bool,
+    pub actions: Vec<PillAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +91,23 @@ fn clean(name: &str) -> String {
     }
     let head: String = flat.chars().take(NAME_MAX - 3).collect();
     format!("{}...", head.trim_end())
+}
+
+fn harness_icon(harness: &str, kind: &str) -> &'static str {
+    match kind {
+        "needs" => "exclamationmark.bubble.fill",
+        "blocked" => "exclamationmark.triangle.fill",
+        "done" => "checkmark.circle.fill",
+        _ => match harness {
+            "claude" => "sparkles",
+            "grok" => "bolt.fill",
+            "antigravity" => "triangle.fill",
+            "codex" => "terminal.fill",
+            "cursor" => "cube.fill",
+            "opencode" => "curlybraces",
+            _ => "terminal.fill",
+        },
+    }
 }
 
 impl Tracker {
@@ -127,14 +162,30 @@ impl Tracker {
                 Phase::Failed if recent(s.failed_at, FAIL_MS) => {
                     Some((1, "blocked", format!("{name} failed"), FAIL_MS / 1000))
                 }
-                Phase::Working => Some((2, "working", name, 0)),
+                Phase::Working => Some((2, "working", name.clone(), 0)),
                 Phase::Rest if recent(s.done_at, DONE_MS) => {
                     Some((3, "done", format!("{name} finished"), DONE_MS / 1000))
                 }
                 _ => None,
             };
             if let Some((rank, kind, text, ttl)) = made {
-                ranked.push((rank, Pill { id, kind, text, ttl }));
+                let icon = harness_icon(&t.harness, kind);
+                ranked.push((
+                    rank,
+                    Pill {
+                        id,
+                        kind,
+                        text,
+                        zone: "center",
+                        ttl,
+                        label: Some(name),
+                        icon: Some(icon.into()),
+                        open: t.open.clone(),
+                        detail: t.detail.clone(),
+                        ephemeral: true,
+                        actions: t.actions.clone(),
+                    },
+                ));
             }
         }
         ranked.sort_by_key(|(r, _)| *r);
@@ -157,7 +208,14 @@ impl Tracker {
                 id: "more".into(),
                 kind: "info",
                 text: format!("+{extra}"),
+                zone: "center",
                 ttl: 0,
+                label: Some("More tabs".into()),
+                icon: Some("square.grid.2x2.fill".into()),
+                open: None,
+                detail: Some(format!("{extra} more active GodTerm tabs")),
+                ephemeral: true,
+                actions: vec![],
             });
         }
         Desired { strip, pills }
@@ -165,16 +223,48 @@ impl Tracker {
 }
 
 fn pill_line(p: &Pill) -> String {
-    json!({
-        "op": "pill",
-        "source": SOURCE,
-        "id": p.id,
-        "kind": p.kind,
-        "text": p.text,
-        "zone": "center",
-        "ttl": p.ttl,
-    })
-    .to_string()
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("pill"));
+    obj.insert("source".into(), json!(SOURCE));
+    obj.insert("id".into(), json!(p.id));
+    obj.insert("kind".into(), json!(p.kind));
+    obj.insert("text".into(), json!(p.text));
+    obj.insert("zone".into(), json!(p.zone));
+    obj.insert("ttl".into(), json!(p.ttl));
+    if let Some(l) = &p.label {
+        obj.insert("label".into(), json!(l));
+    }
+    if let Some(ic) = &p.icon {
+        obj.insert("icon".into(), json!(ic));
+    }
+    if let Some(u) = &p.open {
+        obj.insert("open".into(), json!(u));
+    }
+    if let Some(d) = &p.detail {
+        obj.insert("detail".into(), json!(d));
+    }
+    if p.ephemeral {
+        obj.insert("ephemeral".into(), json!(true));
+    }
+    if !p.actions.is_empty() {
+        let acts: Vec<serde_json::Value> = p
+            .actions
+            .iter()
+            .map(|a| {
+                let mut m = serde_json::Map::new();
+                m.insert("title".into(), json!(a.title));
+                if let Some(o) = &a.open {
+                    m.insert("open".into(), json!(o));
+                }
+                if let Some(po) = &a.post {
+                    m.insert("post".into(), json!(po));
+                }
+                serde_json::Value::Object(m)
+            })
+            .collect();
+        obj.insert("actions".into(), serde_json::Value::Array(acts));
+    }
+    serde_json::Value::Object(obj).to_string()
 }
 
 pub fn clear_line() -> String {

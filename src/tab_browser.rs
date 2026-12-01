@@ -1613,6 +1613,46 @@ impl App {
         let tab = self.panes[s].tabs[t].name();
         let say = match op.as_str() {
             "view" => return Ok(json!({"ok": true, "result": self.tab_browser_view(uid)})),
+            "refresh" => {
+                self.browser_quick(true);
+                self.browser_refresh(true);
+                "Checked Chrome profiles and BrowserSkill".to_string()
+            }
+            "privacy_settings" => {
+                if cfg!(target_os = "macos") && std::env::var_os("GODTERM_NO_OPEN").is_none() {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                "Opened macOS Privacy & Security settings".to_string()
+            }
+            "allow_access" => {
+                if cfg!(target_os = "macos") && std::env::var_os("GODTERM_NO_OPEN").is_none() {
+                    if let Some(app) = crate::install::ensure_macos_app() {
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .args(["-a"])
+                            .arg(&app)
+                            .args(["--args", "--request-chrome-access"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    } else {
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    }
+                }
+                self.browser_quick(true);
+                self.browser_refresh(true);
+                "Check your Mac to click Allow (or enable GodTerm in Privacy & Security)".to_string()
+            }
             "open" => {
                 let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
                     Some(d) => clean(d).ok_or("not a Chrome profile folder name")?,
@@ -1769,6 +1809,9 @@ impl App {
         v["tab"] = json!(crate::control::tab_id(uid));
         v["bound"] = json!(bound);
         v["chrome_profiles"] = json!(profiles_json);
+        if !profiles_json.is_empty() {
+            v["chrome_profiles_error"] = Value::Null;
+        }
         v["browsers"] = json!(browsers);
         v["unmatched"] = json!(unmatched);
         v["links"] = json!(links);

@@ -284,6 +284,27 @@ impl App {
                 if let Some(id) = &tab.session_id {
                     v["session_id"] = json!(id);
                 }
+                let harness = self.panes[s]
+                    .account
+                    .map(|a| self.cfg.accounts[a].harness())
+                    .unwrap_or(crate::harness::Harness::Claude);
+                let tpath = self.transcript_path(s, t).or_else(|| {
+                    let a = self.panes[s].account?;
+                    let sid = tab.session_id.as_deref()?;
+                    let cdir = self.cfg.accounts[a].config_dir();
+                    crate::handoff::source_transcript(
+                        harness,
+                        &cdir,
+                        &tab.cwd,
+                        sid,
+                    )
+                });
+                if let Some(prev) = tpath
+                    .as_deref()
+                    .and_then(|p| crate::handoff::cached_preview(harness, p))
+                {
+                    v["preview"] = json!(prev);
+                }
                 if let Some(c) = self.web.as_ref().and_then(|w| w.taken.get(&tab.uid)) {
                     v["size_taken_by"] = json!(c);
                     if let Some(d) = self.web.as_ref().and_then(|w| w.taken_by.get(&tab.uid)) {
@@ -450,7 +471,13 @@ impl App {
                 "busy": self.assistant.busy,
                 "tab_conv": self.tab_conv_json(),
                 "provider": self.cfg.assistant.provider,
+                "account_pref": self.cfg.assistant.account,
+                "model": crate::providers::model_for(
+                    crate::providers::by_id(&self.cfg.assistant.provider),
+                    &self.cfg.assistant,
+                ),
                 "account": pick("assistant_account"),
+                "providers": self.providers_json(),
             },
             "voice": {
                 "mode": self.voice_mode_now(),

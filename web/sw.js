@@ -15,8 +15,11 @@ FILES.push('js/debughooks.js?v=' + BUILD);
 FILES.push('js/icons.js?v=' + BUILD);
 FILES.push('js/remoteui.js?v=' + BUILD);
 FILES.push('js/apps.js?v=' + BUILD);
+FILES.push('js/qr.js?v=' + BUILD);
+FILES.push('js/reader.js?v=' + BUILD, 'js/themes_ui.js?v=' + BUILD, 'js/assistant_ui.js?v=' + BUILD);
 
 self.addEventListener('install', (e) => {
+  self.skipWaiting();
   e.waitUntil(caches.open(CACHE).then((c) => Promise.all(FILES.map((f) => c.add(f).catch(() => {})))));
 });
 

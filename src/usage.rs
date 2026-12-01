@@ -35,6 +35,32 @@ impl Window {
             self.left()
         }
     }
+
+    pub fn window_secs(&self) -> Option<i64> {
+        let k = self.key.to_lowercase();
+        let l = self.label.to_lowercase();
+        if k.starts_with("five_hour") || l.contains("5 hour") || l.contains("5h") {
+            Some(5 * 3600)
+        } else if k.starts_with("seven_day") || l.contains("week") || l.contains("7 day") {
+            Some(7 * 86_400)
+        } else if k.contains("daily") || k.contains("24h") || l.contains("day") {
+            Some(86_400)
+        } else if k.contains("month") || k.contains("30d") || l.contains("month") {
+            Some(30 * 86_400)
+        } else {
+            None
+        }
+    }
+
+    pub fn elapsed_pct(&self, now: DateTime<Utc>) -> Option<f64> {
+        let dur = self.window_secs()? as f64;
+        let reset = self.resets_at?;
+        let remaining = (reset - now).num_seconds() as f64;
+        if remaining <= 0.0 {
+            return Some(100.0);
+        }
+        Some((((dur - remaining) / dur) * 100.0).clamp(0.0, 100.0))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

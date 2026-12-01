@@ -12045,20 +12045,12 @@ mod tests {
         app.accounts[1].login.source = Some(crate::creds::CredSource::Keychain);
 
         let t = app.move_targets(0);
-        assert!(t
-            .iter()
-            .find(|m| m.account == 2)
-            .unwrap()
-            .disabled
-            .as_deref()
-            .unwrap()
-            .contains("grok account"));
-        assert!(t
-            .iter()
-            .find(|m| m.account == 1)
-            .unwrap()
-            .disabled
-            .is_none());
+        let grok_m = t.iter().find(|m| m.account == 2).unwrap();
+        assert!(grok_m.disabled.is_none());
+        assert!(!grok_m.same_harness);
+        let claude_m = t.iter().find(|m| m.account == 1).unwrap();
+        assert!(claude_m.disabled.is_none());
+        assert!(claude_m.same_harness);
 
         app.sess_op = Some(crate::app_sessions::SessOp {
             items: vec![(

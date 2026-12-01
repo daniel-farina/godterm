@@ -420,7 +420,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "tab_browser",
         description: "The web app's Browser section of a tab: the user's own buttons (op view, set, add, remove, primary, clear, open; profile: a Chrome profile folder). Only the user's own press in the web app, refused for anyone else: never call it to choose a tab's browser; ask the user to choose in the tab's Browser section or dialog.",
-        schema: || props(json!({"tab": {"type": "string"}, "op": {"type": "string", "enum": ["view", "set", "add", "remove", "primary", "clear", "open"]}, "profile": {"type": "string"}}), &["tab"]),
+        schema: || props(json!({"tab": {"type": "string"}, "op": {"type": "string", "enum": ["view", "set", "add", "remove", "primary", "clear", "open", "allow_access", "privacy_settings", "refresh"]}, "profile": {"type": "string"}}), &["tab"]),
     },
     Tool {
         name: "open_desktop",
@@ -2335,6 +2335,21 @@ impl App {
         if q > 0 {
             v["queued_prompts"] = json!(q);
         }
+        let qitems: Vec<Value> = self
+            .deliveries
+            .iter()
+            .filter(|d| d.uid == tab.uid && matches!(d.stage, Stage::Queued))
+            .map(|d| {
+                json!({
+                    "id": d.id,
+                    "text": d.text,
+                    "age_s": d.created.elapsed().as_secs(),
+                })
+            })
+            .collect();
+        if !qitems.is_empty() {
+            v["queue"] = json!(qitems);
+        }
 
         if let Some((to, why)) = self.move_pending(tab.uid) {
             v["move_pending"] = json!({"to": to, "waiting_for": why});
@@ -3918,6 +3933,73 @@ impl App {
                     ok(extra(
                         json!({"tab": id, "screen": lines[lines.len().saturating_sub(n)..].join("\n")}),
                     ))
+                } else if s("what").as_deref() == Some("transcript") {
+                    let max_turns = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30)
+                        .clamp(1, 80) as usize;
+                    let tab = &self.panes[sl].tabs[t];
+                    let harness = self.panes[sl]
+                        .account
+                        .map(|a| self.cfg.accounts[a].harness())
+                        .unwrap_or(crate::harness::Harness::Claude);
+                    let path = self.transcript_path(sl, t).or_else(|| {
+                        let a = self.panes[sl].account?;
+                        let sid = tab.session_id.as_deref()?;
+                        let cdir = self.cfg.accounts[a].config_dir();
+                        crate::handoff::source_transcript(
+                            harness,
+                            &cdir,
+                            &tab.cwd,
+                            sid,
+                        )
+                    });
+                    let turns: Vec<Value> = path
+                        .as_deref()
+                        .map(|p| crate::handoff::read_rich_turns(harness, p, max_turns))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|rt| {
+                            json!({
+                                "user": rt.user,
+                                "assistant": rt.assistant,
+                                "tools": rt.tools,
+                            })
+                        })
+                        .collect();
+                    let screen_raw = tab
+                        .parser
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .screen()
+                        .contents();
+                    let slines: Vec<&str> = screen_raw
+                        .lines()
+                        .map(str::trim_end)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let screen_tail = slines[slines.len().saturating_sub(35)..].join("\n");
+                    let queue: Vec<Value> = self
+                        .deliveries
+                        .iter()
+                        .filter(|d| d.uid == tab.uid && matches!(d.stage, Stage::Queued))
+                        .map(|d| {
+                            json!({
+                                "id": d.id,
+                                "text": d.text,
+                                "age_s": d.created.elapsed().as_secs(),
+                            })
+                        })
+                        .collect();
+                    ok(extra(json!({
+                        "tab": id,
+                        "state": self.state_word(sl, t),
+                        "harness": harness.name(),
+                        "turns": turns,
+                        "queue": queue,
+                        "screen_tail": screen_tail,
+                    })))
                 } else {
                     let path = self.transcript_path(sl, t).ok_or(
                         "no transcript for that tab yet (nothing was asked there); try what=screen",
@@ -3927,6 +4009,72 @@ impl App {
                     ok(extra(
                         json!({"tab": id, "state": self.state_word(sl, t), "reply": crate::sessions::first_sentences(&text, 4000)}),
                     ))
+                }
+            }
+            "manage_queue" => {
+                let op = s("op").ok_or("manage_queue needs op: edit, remove, move or send_now")?;
+                let did = args
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or("manage_queue needs id")?;
+                let pos = self
+                    .deliveries
+                    .iter()
+                    .position(|d| d.id == did && matches!(d.stage, Stage::Queued))
+                    .ok_or("that queued prompt is no longer waiting")?;
+                match op.as_str() {
+                    "remove" => {
+                        self.deliveries.remove(pos);
+                        self.state_dirty = true;
+                        ok(json!({"say": "Removed from queue"}))
+                    }
+                    "edit" => {
+                        let text = s("text")
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                            .ok_or("edit needs non-empty text")?;
+                        self.deliveries[pos].text = text;
+                        self.state_dirty = true;
+                        ok(json!({"say": "Updated queued prompt"}))
+                    }
+                    "move" => {
+                        let delta = args.get("delta").and_then(Value::as_i64).unwrap_or(0);
+                        let uid = self.deliveries[pos].uid;
+                        let same: Vec<usize> = self
+                            .deliveries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, d)| d.uid == uid && matches!(d.stage, Stage::Queued))
+                            .map(|(i, _)| i)
+                            .collect();
+                        if let Some(k) = same.iter().position(|&i| i == pos) {
+                            let target = if delta < 0 {
+                                k.checked_sub(1).map(|j| same[j])
+                            } else if delta > 0 {
+                                same.get(k + 1).copied()
+                            } else {
+                                None
+                            };
+                            if let Some(j) = target {
+                                self.deliveries.swap(pos, j);
+                                self.state_dirty = true;
+                            }
+                        }
+                        ok(json!({"say": "Reordered queue"}))
+                    }
+                    "send_now" => {
+                        let uid = self.deliveries[pos].uid;
+                        let text = self.deliveries[pos].text.clone();
+                        let (sl, t) = self.find_tab(uid).ok_or("that tab is gone")?;
+                        self.paste_prompt(sl, t, &text);
+                        self.deliveries[pos].stage = Stage::Pasted(Instant::now());
+                        self.deliveries[pos].rc.sent_ms =
+                            Some(chrono::Utc::now().timestamp_millis());
+                        self.deliveries[pos].rc.sent_at = Some(Instant::now());
+                        self.state_dirty = true;
+                        ok(json!({"say": "Sending now"}))
+                    }
+                    _ => return Err(format!("unknown manage_queue op {op:?}")),
                 }
             }
             "list_dir" => {
@@ -5026,7 +5174,25 @@ impl App {
                     crate::harness::Harness::Grok => {
                         crate::session_index::detail_grok(&r.info.path)
                     }
-
+                    crate::harness::Harness::Cursor
+                    | crate::harness::Harness::Antigravity
+                    | crate::harness::Harness::Codex => {
+                        let rich = crate::handoff::read_rich_turns(r.harness, &r.info.path, 8);
+                        let exchanges: Vec<Value> = rich
+                            .iter()
+                            .map(|t| {
+                                json!({
+                                    "user": t.user,
+                                    "assistant": t.assistant,
+                                    "tools": t.tools,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "first_prompt": r.info.first_prompt,
+                            "exchanges": exchanges,
+                        })
+                    }
                     _ => return Err("No transcript adapter for this CLI".into()),
                 };
                 d["session"] = crate::session_index::row_json(&r, None, false);
@@ -5073,6 +5239,15 @@ impl App {
                                 self.cfg.accounts[w].display()
                             ));
                         }
+                        if r.harness == crate::harness::Harness::Cursor
+                            && !crate::cursor::has_chat_db(
+                                &self.cfg.accounts[a].config_dir(),
+                                &r.info.id,
+                            )
+                        {
+                            let dir = self.cfg.accounts[a].config_dir();
+                            return self.open_cursor_ide_handoff(a, &dir, &r, s("name"));
+                        }
                         a
                     }
                     _ => {
@@ -5106,8 +5281,35 @@ impl App {
                                 r.harness.name()
                             ));
                         }
-                        let from = self.src_dir(r.src);
+                        let from = match r.src {
+                            Src::Account(a) => self.cfg.accounts[a].config_dir(),
+                            Src::Main if r.harness == crate::harness::Harness::Cursor => {
+                                crate::harness::Harness::Cursor.main_home()
+                            }
+                            Src::Main if r.harness == crate::harness::Harness::Codex => {
+                                crate::harness::Harness::Codex.main_home()
+                            }
+                            _ => self.src_dir(r.src),
+                        };
                         let to = self.cfg.accounts[want].config_dir();
+                        if r.harness == crate::harness::Harness::Cursor {
+                            let shown = self.cfg.accounts[want].display().to_string();
+                            let native = crate::cursor::copy_session(&from, &to, &r.info.id)?;
+                            self.kick_index(true);
+                            if native {
+                                note = Some(format!(
+                                    "Copied into {shown} and resumed natively; the original in {} is untouched.",
+                                    r.source
+                                ));
+                                if let Some(st) = self.accounts.get_mut(want) {
+                                    if !st.sessions.iter().any(|x| x.id == r.info.id) {
+                                        st.sessions.insert(0, r.info.clone());
+                                    }
+                                }
+                                return self.open_resumed(want, &r, note, s("name"));
+                            }
+                            return self.open_cursor_ide_handoff(want, &from, &r, s("name"));
+                        }
                         if r.harness == crate::harness::Harness::Antigravity {
                             let shown = self.cfg.accounts[want].display().to_string();
                             if crate::antigravity::has_conversation(&to, &r.info.id) {
@@ -5185,6 +5387,29 @@ impl App {
                                 )
                                 .map_err(|e| format!("{e:#}"))?;
                             }
+                            crate::harness::Harness::Codex => {
+                                let rel = r
+                                    .info
+                                    .path
+                                    .strip_prefix(&from)
+                                    .unwrap_or(r.info.path.as_path());
+                                let dst = if rel.starts_with("sessions") {
+                                    to.join(rel)
+                                } else {
+                                    to.join("sessions").join(
+                                        r.info
+                                            .path
+                                            .file_name()
+                                            .unwrap_or_else(|| std::ffi::OsStr::new("rollout.jsonl")),
+                                    )
+                                };
+                                if let Some(parent) = dst.parent() {
+                                    std::fs::create_dir_all(parent)
+                                        .map_err(|e| format!("{}: {e}", parent.display()))?;
+                                }
+                                std::fs::copy(&r.info.path, &dst)
+                                    .map_err(|e| format!("{}: {e}", dst.display()))?;
+                            }
 
                             _ => return Err("No transcript adapter for this CLI".into()),
                         }
@@ -5259,6 +5484,80 @@ impl App {
         ))
     }
 
+    fn open_cursor_ide_handoff(
+        &mut self,
+        acct: usize,
+        from_dir: &std::path::Path,
+        r: &crate::session_index::Row,
+        name: Option<String>,
+    ) -> Result<Value, String> {
+        let cwd = {
+            let p = std::path::PathBuf::from(&r.info.cwd);
+            if p.is_dir() {
+                p
+            } else {
+                self.cfg.accounts[acct].work_dir()
+            }
+        };
+        let label = name
+            .clone()
+            .or_else(|| r.info.title.clone())
+            .unwrap_or_else(|| "cursor-session".to_string());
+        let handoff = crate::handoff::create_handoff(
+            &crate::handoff::SourceContext {
+                harness: crate::harness::Harness::Cursor,
+                account_label: &r.source,
+                config_dir: from_dir,
+                cwd: &cwd,
+                tab_name: &label,
+                session_id: Some(&r.info.id),
+                screen: "",
+            },
+            crate::harness::Harness::Cursor,
+        )
+        .ok();
+
+        let pane = self.pane_for_account(acct);
+        self.assign(pane, acct);
+        let cur = self.panes[pane].cur();
+        if cur.is_running() || cur.session_id.is_some() {
+            self.panes[pane].add_tab(cwd.clone());
+        } else {
+            self.panes[pane].cur_mut().cwd = cwd.clone();
+        }
+        self.launch(pane, crate::pane::LaunchKind::Normal);
+        self.focus = pane;
+        self.view = crate::app::View::Grid;
+        let ti = self.panes[pane].active;
+        if let Some(n) = name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| r.info.title.clone())
+        {
+            self.rename_tab(pane, ti, &n);
+        }
+        let uid = self.panes[pane].tabs[ti].uid;
+        self.last_target = Some(uid);
+        if let Some(h) = &handoff {
+            if h.turns > 0 {
+                self.deliver(uid, &h.prompt);
+            }
+        }
+        let tab = tab_id(uid);
+        let folder = crate::config::tilde(&cwd);
+        let shown = self.cfg.accounts[acct].display().to_string();
+        let say = format!(
+            "Opened Cursor Desktop transcript in {shown} as {tab} with prior conversation context."
+        );
+        Ok(ok(json!({
+            "opened": r.info.id,
+            "account": shown,
+            "from": r.source,
+            "tab": tab,
+            "folder": folder,
+            "say": say,
+        })))
+    }
+
     pub fn index_sources(&self) -> Vec<crate::session_index::Source> {
         use crate::app_sessions::Src;
         use crate::harness::Harness;
@@ -5275,19 +5574,22 @@ impl App {
 
         let mains = crate::config::dirs().mains;
 
-        let mut cursor_seen = false;
-        v.retain_mut(|(_, h, home, label)| {
+        v.retain(|(_, h, home, _)| {
             if *h != Harness::Cursor {
                 return true;
             }
-            if cursor_seen || !mains {
-                return false;
-            }
-            cursor_seen = true;
-            *home = Harness::Cursor.main_home();
-            *label = "~/.cursor".into();
-            true
+            crate::cursor::isolated(home)
         });
+        if mains {
+            let ch = Harness::Cursor.main_home();
+            if ch.join("projects").is_dir() || ch.join("chats").is_dir() {
+                v.push((Src::Main, Harness::Cursor, ch, "main ~/.cursor".into()));
+            }
+            let cx = Harness::Codex.main_home();
+            if cx.join("sessions").is_dir() {
+                v.push((Src::Main, Harness::Codex, cx, "main ~/.codex".into()));
+            }
+        }
         if mains {
             v.push((
                 Src::Main,
@@ -5716,13 +6018,22 @@ impl App {
             .iter()
             .filter(|r| r.src == crate::app_sessions::Src::MainAgy && r.info.parent.is_none())
             .count();
+        let plain_cursor = ix
+            .rows
+            .iter()
+            .filter(|r| {
+                r.harness == Harness::Cursor
+                    && r.source == "main ~/.cursor"
+                    && r.info.parent.is_none()
+            })
+            .count();
         let hidden = hidden.get();
         let say = if hidden > 0 {
             format!("{say} ({hidden} headless hidden.)")
         } else {
             say
         };
-        let mut out = json!({"sessions": rows, "matched": total, "shown": rows.len(), "headless_hidden": hidden, "indexing": building, "indexed": ix.rows.len(), "say": say, "harnesses": harnesses, "plain_antigravity": plain_agy});
+        let mut out = json!({"sessions": rows, "matched": total, "shown": rows.len(), "headless_hidden": hidden, "indexing": building, "indexed": ix.rows.len(), "say": say, "harnesses": harnesses, "plain_antigravity": plain_agy, "plain_cursor": plain_cursor});
         if web {
             out["offset"] = json!(offset);
         }
@@ -5783,7 +6094,15 @@ impl App {
                 "five_hour_reset_passed": self.accounts[a].five_hour_reset_passed(),
                 "week_left_pct": self.week_left(a).map(|x| x.round()),
                 "buckets": self.accounts[a].usage.as_ref().map(|u| u.windows.iter().map(|w| json!({
-                    "bucket": w.label, "left_pct": w.left_now().round(), "reset_passed": w.reset_passed(), "resets_at": w.resets_at.map(|t| t.with_timezone(&chrono::Local).format("%a %b %-d %H:%M").to_string()),
+                    "key": w.key,
+                    "bucket": w.label,
+                    "left_pct": w.left_now().round(),
+                    "used_pct": (100.0 - w.left_now()).clamp(0.0, 100.0).round(),
+                    "reset_passed": w.reset_passed(),
+                    "resets_at": w.resets_at.map(|t| t.with_timezone(&chrono::Local).format("%a %b %-d %H:%M").to_string()),
+                    "resets_at_unix": w.resets_at.map(|t| t.timestamp()),
+                    "window_secs": w.window_secs(),
+                    "elapsed_pct": w.elapsed_pct(now).map(|x| x.round()),
                 })).collect::<Vec<_>>()),
                 "extra_usage": self.accounts[a].usage.as_ref().and_then(|u| u.extra.as_ref()).map(|e| json!({"enabled": e.enabled, "used": e.used, "limit": e.limit})),
                 "effective_left_pct": self.accounts[a].effective_left().map(|x| x.round()),

@@ -3,7 +3,7 @@ import { tool } from './conn.js';
 import { S } from './state.js';
 import { openSheet, closeSheet } from './sheet.js';
 import { panes } from './term.js';
-import { run, li, openSession } from './manage.js';
+import { run, li, openSession, closedCards, archivedCards } from './manage.js';
 import { HARNESS_NAMES, plainConfirm } from './lost.js';
 
 const SORTS = [['modified', 'Modified'], ['created', 'Created'], ['messages', 'Messages'], ['tokens', 'Tokens'], ['context', 'Context'], ['project', 'Project'], ['source', 'Account'], ['title', 'Title'], ['oldest', 'Oldest']];
@@ -82,6 +82,10 @@ async function query() {
       box.append(h('div.empty.plain-hint', {},
         h('div.eh', {}, `${acct.label} has no session that matches, but ${v.plain_antigravity} ${v.plain_antigravity === 1 ? 'conversation was' : 'conversations were'} made with agy in a plain terminal.`),
         h('button.btn.sm', { type: 'button', onclick: () => { f.source = 'main'; f.harness = 'antigravity'; store.set('sessf', f); limit = PAGE; sessionsSheet(); } }, 'Show them')));
+    } else if (acct?.harness === 'cursor' && v.plain_cursor > 0) {
+      box.append(h('div.empty.plain-hint', {},
+        h('div.eh', {}, `${acct.label} has no isolated session yet, but ${v.plain_cursor} Cursor ${v.plain_cursor === 1 ? 'session was' : 'sessions were'} found in ~/.cursor.`),
+        h('button.btn.sm', { type: 'button', onclick: () => { f.source = 'main'; f.harness = 'cursor'; store.set('sessf', f); limit = PAGE; sessionsSheet(); } }, 'Show them')));
     }
     box.append(emptyState('No sessions match', active.length ? `Filters on: ${active.join(' · ')}. Fewer filters, or another word, may find it.` : 'Sessions appear here once an agent has run in a tab.',
       active.length ? { label: 'Clear filters', fn: () => { f = { text: '', harness: 'all', source: '', state: 'all', since: '', project: '', sort: f.sort, reverse: f.reverse }; store.set('sessf', f); limit = PAGE; sessionsSheet(); } } : null));
@@ -144,8 +148,14 @@ export function sessionsSheet(preset) {
   const tog = li('filter', 'Filters', { hint: '', chev: true, fn: () => { filters.hidden = !filters.hidden; tog.classList.toggle('open', !filters.hidden); store.set('sessf-open', !filters.hidden); } });
   tog.querySelector('.ll').after(sum);
   tog.classList.toggle('open', !filters.hidden);
+  const closed = closedCards(), archived = archivedCards();
+  const recentTotal = closed.length + archived.length;
+  const recentBox = recentTotal ? h('details.st-adv', { style: 'margin:2px 0' },
+    h('summary', {}, `Recently closed & archived tabs (${recentTotal})`),
+    h('div.list', {}, ...closed, ...archived)) : null;
+
   openSheet({ kind: 'sessions', tall: true },
     h('div.sh-title', {}, h('span', {}, 'Sessions'), h('button.ib', { 'aria-label': 'Close', title: 'Close', onclick: closeSheet, html: icon('x') })),
-    q, h('div.list', {}, tog, filters), info, warn, box);
+    q, h('div.list', {}, tog, filters), recentBox, info, warn, box);
   query();
 }

@@ -37,7 +37,6 @@ const initVoice = () => {
 const manage = () => import('./manage.js');
 const tabActions = (id, at) => manage().then((m) => m.tabActions(id, at));
 const newTabSheet = () => manage().then((m) => m.newTabSheet());
-const manageSheet = () => manage().then((m) => m.manageSheet());
 const loopsAllSheet = () => manage().then((m) => m.loopsAllSheet());
 const jobsAllSheet = () => manage().then((m) => m.jobsAllSheet());
 const sessionsSheet = () => import('./sessions.js').then((m) => m.sessionsSheet());
@@ -48,7 +47,23 @@ import { closeSheet, sheetOpen, sheetKind } from './sheet.js';
 const root = document.documentElement;
 paintIcons();
 if (isTouch()) document.body.classList.add('touch');
-if (location.search.includes('t=')) history.replaceState(null, '', location.pathname);
+window.__gtShowTab = (id) => {
+  const tid = String(id).startsWith('t') ? String(id) : 't' + id;
+  if (tabById(tid)) panes.show(tid);
+};
+
+let wantTab = new URLSearchParams(location.search).get('tab') || '';
+if (location.search.includes('t=') || wantTab) history.replaceState(null, '', location.pathname);
+if (wantTab) {
+  const off = on('state', () => {
+    const id = wantTab.startsWith('t') ? wantTab : 't' + wantTab;
+    if (tabById(id)) {
+      wantTab = '';
+      off();
+      panes.show(id);
+    }
+  });
+}
 
 const vv = window.visualViewport;
 
@@ -326,7 +341,7 @@ let squeeze = () => {};
 {
   let g = null, tipT = 0;
 
-  const top = $('#top .tr1');
+  const top = $('#top');
   const tip = h('div', { id: 'swtip', 'aria-live': 'polite', hidden: true });
   document.body.append(tip);
   top.addEventListener('touchstart', (e) => {
@@ -396,11 +411,25 @@ $('#b-split').onclick = () => {
   panes.setN(n);
   if (panes.n < n) toast(`Room for ${panes.n === 1 ? 'one pane' : panes.n + ' panes'} at this size`, 'info');
 };
+const syncReaderBtn = () => {
+  const b = $('#b-reader');
+  if (!b) return;
+  const on = !!panes.focused()?.reader?.open;
+  b.setAttribute('aria-pressed', String(on));
+  b.classList.toggle('on', on);
+};
+$('#b-reader').onclick = () => {
+  const p = panes.focused();
+  if (!p?.id) { toast('Pick a tab first', 'info'); return; }
+  p.toggleReader();
+  syncReaderBtn();
+};
+on('reader-mode', syncReaderBtn);
+on('focus', syncReaderBtn);
 $('#b-sessions').onclick = sessionsSheet;
 $('#b-apps').onclick = appsSheet;
 $('#b-sess2').onclick = () => { drawer(false); sessionsSheet(); };
 $('#b-new').onclick = () => { drawer(false); newTabSheet(); };
-$('#b-more').onclick = manageSheet;
 $('#b-loops').onclick = loopsAllSheet;
 $('#b-jobs').onclick = jobsAllSheet;
 
@@ -409,8 +438,6 @@ on('state', () => {
     const b = document.getElementById(id), c = b.querySelector('.cnt');
     if (c.textContent !== String(n)) { c.textContent = n; b.classList.toggle('has', n > 0); }
   }
-  const total = (S.loops || []).length + (S.jobs?.jobs || []).length, more = document.getElementById('b-more'), mc = more.querySelector('.cnt');
-  if (mc.textContent !== String(total)) { mc.textContent = total; more.classList.toggle('has', total > 0); }
 });
 $('#b-newtab').onclick = newTabSheet;
 $('#b-gear').onclick = () => settingsSheet();
@@ -440,7 +467,25 @@ for (const ev of ['touchmove', 'touchend', 'touchcancel']) addEventListener(ev, 
 $('#list').addEventListener('click', (e) => { if (lpFired) { e.stopPropagation(); e.preventDefault(); lpFired = false; } }, true);
 on('tabmenu', (id, at) => tabActions(id, at));
 
+if (window.__GODTERM_DESKTOP__) {
+  document.documentElement.classList.add('gt-desktop');
+  const macBtn = $('#b-mac');
+  if (macBtn) {
+    macBtn.title = 'Open web app in browser';
+    macBtn.setAttribute('aria-label', 'Open web app in browser');
+  }
+  $('#top')?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.target.closest('button,a,input,select,textarea,label,[role="button"]')) return;
+    window.webkit?.messageHandlers?.gtHost?.postMessage(e.detail === 2 ? 'zoom' : 'drag');
+  });
+}
+
 $('#b-mac')?.addEventListener('click', async () => {
+  if (window.__GODTERM_DESKTOP__) {
+    window.webkit?.messageHandlers?.gtHost?.postMessage('openBrowser');
+    toast('Opened web app in your browser', 'ok');
+    return;
+  }
   const r = await tool('open_desktop', {});
   if (r.ok === false || r.error) toast(r.error || 'Could not open GodTerm on the Mac', 'warn');
   else toast(r.result?.say || 'GodTerm is at the front on the Mac', 'ok');
@@ -522,7 +567,7 @@ on('msg:ui', (m) => {
     if (v === 'terminal') { closeSheet(); setChat(false); }
     else if (v === 'chat') { closeSheet(); setChat(true); }
     else if (v === 'sessions') sessionsSheet();
-    else if (v === 'manage') manageSheet();
+    else if (v === 'manage') settingsSheet('accounts');
     else if (v === 'settings') settingsSheet();
     else if (v === 'accounts') import('./accounts.js').then((x) => x.accountsSheet());
     else if (v === 'approvals') approvalsSheet();

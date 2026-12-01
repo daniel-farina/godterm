@@ -1838,14 +1838,21 @@ impl App {
         let acfg = self.cfg.accounts[a].clone();
         let dir = acfg.config_dir();
         let h = acfg.harness();
-        if h == crate::harness::Harness::Antigravity && crate::antigravity::isolated(&dir) {
+        if (h == crate::harness::Harness::Antigravity && crate::antigravity::isolated(&dir))
+            || (h == crate::harness::Harness::Cursor && crate::cursor::isolated(&dir))
+        {
             let label = acfg.display().to_string();
             for s in self.panes.iter_mut() {
                 if s.account == Some(a) {
                     s.kill_all();
                 }
             }
-            if crate::antigravity::logout(&dir) {
+            let ok = if h == crate::harness::Harness::Antigravity {
+                crate::antigravity::logout(&dir)
+            } else {
+                crate::cursor::logout(&dir)
+            };
+            if ok {
                 crate::log::info(&format!("logout {label}"));
                 self.flash(format!("Logged out {label}"));
             } else {

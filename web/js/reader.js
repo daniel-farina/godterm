@@ -1,0 +1,309 @@
+import { h, esc, icon, on, toast } from './util.js';
+import { send, tool } from './conn.js';
+import { S, tabById } from './state.js';
+import { md } from './md.js';
+import { HARNESS, harnessOf, hbadge } from './avatar.js';
+
+function summarizeTools(tools) {
+  if (!tools?.length) return '';
+  const counts = new Map();
+  for (const t of tools) counts.set(t, (counts.get(t) || 0) + 1);
+  const top = [...counts.entries()].slice(0, 4).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k));
+  const extra = counts.size > 4 ? ` +${counts.size - 4} more` : '';
+  return `${tools.length} tool ${tools.length === 1 ? 'call' : 'calls'} · ${top.join(', ')}${extra}`;
+}
+
+export class Reader {
+  constructor(pane) {
+    this.pane = pane;
+    this.open = false;
+    this.tabId = '';
+    this.loading = false;
+    this.lastSig = '';
+    this.turns = [];
+    this.screenTail = '';
+    this.pollT = 0;
+
+    this.stream = h('div.rdr-stream', { role: 'log', 'aria-label': 'Conversation transcript' });
+    this.askBox = h('div.rdr-asks', { hidden: true });
+    this.queueBox = h('div.rdr-queue', { hidden: true });
+
+    this.ta = h('textarea.rdr-ta', {
+      rows: 1,
+      placeholder: 'Message this tab…',
+      'aria-label': 'Message this tab',
+      enterkeyhint: 'send',
+    });
+    this.fileIn = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
+    this.imgBtn = h('button.ib.sm', {
+      type: 'button',
+      title: 'Attach screenshot or image',
+      'aria-label': 'Attach image',
+      html: icon('image'),
+      onclick: () => this.fileIn.click(),
+    });
+    this.stopBtn = h('button.ib.sm.rdr-stop', {
+      type: 'button',
+      hidden: true,
+      title: 'Interrupt (Esc)',
+      'aria-label': 'Interrupt',
+      html: icon('stop'),
+      onclick: () => this.interrupt(),
+    });
+    this.sendBtn = h('button.ib.sm.rdr-send', {
+      type: 'submit',
+      title: 'Send (Enter)',
+      'aria-label': 'Send',
+      html: icon('send'),
+      disabled: true,
+    });
+    this.modeHint = h('span.rdr-hint', { hidden: true });
+    this.comp = h('form.rdr-comp', { onsubmit: (e) => { e.preventDefault(); this.submit(); } },
+      this.fileIn,
+      h('div.rdr-comp-row', {}, this.imgBtn, this.ta, this.stopBtn, this.sendBtn),
+      this.modeHint);
+
+    this.el = h('div.rdr', { hidden: true }, this.stream, this.askBox, this.queueBox, this.comp);
+
+    this.stream.addEventListener('click', (e) => {
+      const b = e.target.closest('.cb-copy');
+      if (!b) return;
+      const code = b.closest('.cb')?.querySelector('code')?.textContent || '';
+      navigator.clipboard?.writeText(code).then(() => {
+        const prev = b.textContent;
+        b.textContent = 'Copied';
+        setTimeout(() => { b.textContent = prev; }, 1200);
+      }).catch(() => {});
+    });
+
+    this.ta.addEventListener('input', () => this.syncComposer());
+    this.ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        this.submit();
+      }
+    });
+    this.ta.addEventListener('paste', (e) => {
+      const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+      if (!files.length || !this.pane.id) return;
+      e.preventDefault();
+      import('./images.js').then((m) => m.sendImages(files, this.pane));
+    });
+    this.fileIn.addEventListener('change', () => {
+      const files = [...(this.fileIn.files || [])];
+      this.fileIn.value = '';
+      if (files.length && this.pane.id) {
+        import('./images.js').then((m) => m.sendImages(files, this.pane));
+      }
+    });
+
+    on('state', () => {
+      if (!this.open) return;
+      this.paintAux();
+      if (this.pane.id && this.pane.id !== this.tabId) this.refresh(true);
+      else this.schedulePoll();
+    });
+  }
+
+  setOpen(v) {
+    v = !!v;
+    if (this.open === v) return;
+    this.open = v;
+    this.el.hidden = !v;
+    if (this.pane.host) this.pane.host.style.visibility = v ? 'hidden' : '';
+    if (v) {
+      this.refresh(true);
+      this.paintAux();
+      this.schedulePoll();
+    } else {
+      clearTimeout(this.pollT);
+      this.pollT = 0;
+    }
+  }
+
+  onTabChange() {
+    if (!this.open) return;
+    this.lastSig = '';
+    this.turns = [];
+    this.screenTail = '';
+    this.refresh(true);
+    this.paintAux();
+  }
+
+  schedulePoll() {
+    clearTimeout(this.pollT);
+    if (!this.open || !this.pane.id) return;
+    const t = tabById(this.pane.id);
+    const fast = t && (t.state === 'working' || t.busy || t.state === 'approval' || t.state === 'waiting');
+    this.pollT = setTimeout(() => {
+      if (this.open && !document.hidden) this.refresh(false);
+    }, fast ? 2200 : 6000);
+  }
+
+  async refresh(force = false) {
+    const id = this.pane.id;
+    this.tabId = id;
+    if (!id) {
+      this.stream.innerHTML = '<div class="rdr-empty">Pick a tab to read its conversation.</div>';
+      return;
+    }
+    if (this.loading && !force) return;
+    this.loading = true;
+    const wasBottom = this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 64;
+    try {
+      const r = await tool('read_tab', { tab: id, what: 'transcript', limit: 35 }, 12000);
+      if (!this.open || this.pane.id !== id) return;
+      const res = r?.result || r;
+      if (r?.ok === false || res?.error) {
+        if (!this.turns.length) {
+          this.stream.innerHTML = `<div class="rdr-empty">${esc(res?.error || r?.error || 'Could not load transcript yet.')}</div>`;
+        }
+        return;
+      }
+      this.turns = Array.isArray(res.turns) ? res.turns : [];
+      this.screenTail = res.screen_tail || '';
+      const sig = JSON.stringify([id, this.turns.length, this.turns.at(-1), !this.turns.length ? this.screenTail : '']);
+      if (sig !== this.lastSig || force) {
+        this.lastSig = sig;
+        this.paintStream();
+        if (wasBottom || force) {
+          requestAnimationFrame(() => { this.stream.scrollTop = this.stream.scrollHeight; });
+        }
+      }
+      this.paintAux();
+    } finally {
+      this.loading = false;
+      this.schedulePoll();
+    }
+  }
+
+  paintStream() {
+    const t = tabById(this.pane.id);
+    const hs = t ? harnessOf(t) : 'claude';
+    const busy = t && (t.state === 'working' || t.busy);
+    let html = '';
+    if (!this.turns.length) {
+      if (this.screenTail) {
+        html = `<div class="rdr-note">Live terminal output (structured transcript starts after the first turn):</div><pre class="rdr-screen">${esc(this.screenTail)}</pre>`;
+      } else {
+        html = `<div class="rdr-empty">${hbadge(hs)} No messages yet — send a prompt below to start ${esc(HARNESS[hs] || hs)}.</div>`;
+      }
+    } else {
+      for (const turn of this.turns) {
+        if (turn.user) {
+          html += `<div class="rdr-u"><div class="rdr-ub">${md(turn.user)}</div></div>`;
+        }
+        if (turn.tools?.length) {
+          const uniq = [...new Set(turn.tools)];
+          html += `<details class="rdr-trace"><summary><span class="rdr-tic">⚡</span><span>${esc(summarizeTools(turn.tools))}</span></summary><div class="rdr-tlist">${uniq.map((x) => `<code>${esc(x)}</code>`).join('')}</div></details>`;
+        }
+        if (turn.assistant) {
+          html += `<div class="rdr-a">${md(turn.assistant)}</div>`;
+        }
+      }
+    }
+    if (busy) {
+      html += `<div class="rdr-live"><i></i><span>${esc(HARNESS[hs] || hs)} is working…</span></div>`;
+    }
+    this.stream.innerHTML = html;
+  }
+
+  paintAux() {
+    const t = tabById(this.pane.id);
+    const busy = !!(t && (t.state === 'working' || t.busy));
+    const hs = t ? harnessOf(t) : 'claude';
+    this.ta.placeholder = busy
+      ? `Queue a follow-up for ${HARNESS[hs] || hs}…`
+      : `Message ${t?.name || HARNESS[hs] || 'tab'}…`;
+    this.stopBtn.hidden = !busy;
+    this.modeHint.hidden = !busy;
+    if (busy) this.modeHint.textContent = 'Tab is working — Enter queues your follow-up behind current work';
+    this.syncComposer();
+
+    // Tappable Input Requested card for any open approval on this tab
+    const myAsks = (S.approvals || []).filter((a) => a.tab === this.pane.id || (Array.isArray(a.tabs) && a.tabs.includes(this.pane.id)));
+    if (myAsks.length) {
+      this.askBox.hidden = false;
+      this.askBox.replaceChildren(...myAsks.map((a) => {
+        const choices = Array.isArray(a.choices) && a.choices.length ? a.choices : ['yes', 'no'];
+        return h('div.rdr-ask-card', {},
+          h('div.rdr-ask-h', {}, h('span.rdr-ask-ic', {}, '?'), h('b', {}, 'Input Requested')),
+          h('div.rdr-ask-q', {}, a.question || a.summary || 'This tab needs your confirmation.'),
+          h('div.rdr-ask-btns', {}, choices.map((ch) => {
+            const label = ch === 'yes' ? 'Approve' : ch === 'always' ? 'Always allow' : ch === 'no' ? 'Deny' : ch;
+            const cls = ch === 'yes' ? '.pri' : ch === 'no' ? '.danger' : '';
+            return h('button.btn.sm' + cls, {
+              type: 'button',
+              onclick: () => {
+                send({ t: 'answer', id: a.id, choice: ch });
+                toast(`Sent "${label}"`, 'ok');
+              },
+            }, label);
+          })));
+      }));
+    } else {
+      this.askBox.hidden = true;
+      this.askBox.replaceChildren();
+    }
+
+    // Visible, editable Queued Messages Tray
+    const q = t?.queue || [];
+    if (q.length) {
+      this.queueBox.hidden = false;
+      this.queueBox.replaceChildren(
+        h('div.rdr-qh', {}, h('span', {}, `Queued follow-ups (${q.length})`)),
+        ...q.map((item, idx) => h('div.rdr-qi', {},
+          h('span.rdr-qt', { title: item.text }, item.text),
+          h('div.rdr-qa', {},
+            idx > 0 ? h('button.ib.xs', { type: 'button', title: 'Move up', 'aria-label': 'Move up', html: icon('up'), onclick: () => this.queueOp('move', item.id, { delta: -1 }) }) : null,
+            h('button.ib.xs', { type: 'button', title: 'Edit queued prompt', 'aria-label': 'Edit', html: icon('edit'), onclick: () => this.editQueued(item) }),
+            h('button.btn.xs', { type: 'button', title: 'Paste into tab immediately', onclick: () => this.queueOp('send_now', item.id) }, 'Send now'),
+            h('button.ib.xs', { type: 'button', title: 'Remove from queue', 'aria-label': 'Remove', html: icon('trash'), onclick: () => this.queueOp('remove', item.id) })))));
+    } else {
+      this.queueBox.hidden = true;
+      this.queueBox.replaceChildren();
+    }
+  }
+
+  syncComposer() {
+    this.ta.style.height = 'auto';
+    this.ta.style.height = Math.min(140, Math.max(36, this.ta.scrollHeight)) + 'px';
+    this.sendBtn.disabled = !this.ta.value.trim() || !this.pane.id;
+  }
+
+  async editQueued(item) {
+    const next = prompt('Edit queued prompt', item.text);
+    if (next == null || !next.trim() || next.trim() === item.text) return;
+    await this.queueOp('edit', item.id, { text: next.trim() });
+  }
+
+  async queueOp(op, id, extra = {}) {
+    const r = await tool('manage_queue', { op, id, ...extra });
+    if (r?.ok === false || r?.error) toast(r?.error || 'Could not update queue', 'error');
+    else toast(r?.result?.say || 'Updated queue', 'ok');
+  }
+
+  async interrupt() {
+    if (!this.pane.id) return;
+    await tool('press_key', { tab: this.pane.id, key: 'escape' });
+    toast('Sent Esc to interrupt', 'info');
+  }
+
+  async submit() {
+    const text = this.ta.value.trim();
+    if (!text || !this.pane.id) return;
+    const t = tabById(this.pane.id);
+    const busy = !!(t && (t.state === 'working' || t.busy));
+    this.ta.value = '';
+    this.syncComposer();
+    const r = await tool('send_prompt', { tab: this.pane.id, text, mode: busy ? 'queue' : 'auto' }, 30000);
+    if (r?.ok === false || r?.error || r?.result?.error) {
+      toast(r?.error || r?.result?.error || 'Could not send message', 'error');
+      this.ta.value = text;
+      this.syncComposer();
+      return;
+    }
+    if (busy) toast('Queued behind current work', 'ok');
+    setTimeout(() => this.refresh(true), 450);
+  }
+}

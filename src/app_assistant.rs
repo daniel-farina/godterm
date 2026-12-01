@@ -306,30 +306,56 @@ impl App {
         self.cfg.assistant.mode != "off"
     }
 
-    pub fn assistant_account(&self) -> Option<usize> {
-        let h = crate::providers::by_id(&self.cfg.assistant.provider).harness?;
-        let claude = |a: usize| self.cfg.accounts[a].harness() == h;
+    pub fn assistant_account_for(&self, provider: &crate::providers::Provider) -> Option<usize> {
+        let h = crate::providers::effective_harness(provider)?;
+        let same = |a: usize| self.cfg.accounts[a].harness() == h;
+        let usable = |a: usize| {
+            let tok = h == crate::harness::Harness::Claude
+                && crate::acct_tokens::env_for(&self.cfg.accounts[a].name).is_some();
+            same(a) && (self.accounts[a].login.logged_in() || tok)
+        };
+        let best_usable = || {
+            let best = self
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| usable(*i))
+                .filter_map(|(i, st)| st.effective_left().map(|l| (i, l)))
+                .filter(|(_, l)| *l >= 2.0)
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i);
+            best.or_else(|| (0..self.cfg.accounts.len()).find(|&a| usable(a)))
+        };
+
         let want = self.cfg.assistant.account.trim();
-        if !want.is_empty() && want != "best" {
-            return self
+        if !want.is_empty()
+            && !want.eq_ignore_ascii_case("best")
+            && !want.eq_ignore_ascii_case("auto")
+        {
+            if let Some(pinned) = self
                 .cfg
                 .accounts
                 .iter()
                 .position(|a| a.name == want || a.display() == want)
-                .filter(|a| claude(*a));
+                .filter(|&a| same(a))
+            {
+                if usable(pinned) {
+                    return Some(pinned);
+                }
+                if let Some(live) = best_usable() {
+                    return Some(live);
+                }
+                if provider.own_home.is_none() {
+                    return Some(pinned);
+                }
+                return None;
+            }
         }
-        let best = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(i, st)| claude(*i) && st.login.logged_in())
-            .filter_map(|(i, st)| st.effective_left().map(|l| (i, l)))
-            .filter(|(_, l)| *l >= 2.0)
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i);
-        best.or_else(|| {
-            (0..self.cfg.accounts.len()).find(|&a| claude(a) && self.accounts[a].login.logged_in())
-        })
+        best_usable()
+    }
+
+    pub fn assistant_account(&self) -> Option<usize> {
+        self.assistant_account_for(crate::providers::by_id(&self.cfg.assistant.provider))
     }
 
     pub fn assistant_note(&mut self, text: impl Into<String>) {
@@ -387,15 +413,17 @@ impl App {
 
             self.assistant.fresh_session = true;
         }
-        let provider = crate::providers::by_id(&self.cfg.assistant.provider);
-        let best = self.cfg.assistant.account == "best";
-        let want = self.assistant_account();
+        let mut provider = crate::providers::by_id(&self.cfg.assistant.provider);
+        let best = self.cfg.assistant.account.eq_ignore_ascii_case("best")
+            || self.cfg.assistant.account.eq_ignore_ascii_case("auto")
+            || self.cfg.assistant.account.trim().is_empty();
+        let want = self.assistant_account_for(provider);
         let model = crate::providers::model_for(provider, &self.cfg.assistant);
         if let Some(b) = self.assistant.brain.as_mut() {
             if b.running()
                 && b.provider == provider.id
                 && b.model == model
-                && (provider.harness.is_none() || best || b.account == want)
+                && ((provider.own_home.is_some() && want.is_none()) || best || b.account == want)
             {
                 return Ok(());
             }
@@ -403,22 +431,50 @@ impl App {
         self.assistant.brain = None;
         self.remote_lost("the assistant restarted");
         let mut extra_env = vec![];
-        let (account, home, label) = match provider.own_home {
-            Some(home) => (None, home(), format!("{}'s own login", provider.name)),
-            None => {
-                let a = self
-                    .assistant_account()
-                    .ok_or("no logged in account for the assistant")?;
-
-                let token = (self.cfg.accounts[a].harness() == crate::harness::Harness::Claude
-                    && provider.harness == Some(crate::harness::Harness::Claude))
-                .then(|| crate::acct_tokens::env_for(&self.cfg.accounts[a].name))
-                .flatten();
-                if !self.accounts[a].login.logged_in() && token.is_none() {
+        let (account, home, label) = if let Some(a) = want {
+            let h = crate::providers::effective_harness(provider);
+            let token = (self.cfg.accounts[a].harness() == crate::harness::Harness::Claude
+                && h == Some(crate::harness::Harness::Claude))
+            .then(|| crate::acct_tokens::env_for(&self.cfg.accounts[a].name))
+            .flatten();
+            if !self.accounts[a].login.logged_in() && token.is_none() {
+                if let Some((alt_p, alt_a)) = crate::providers::PROVIDERS.iter().find_map(|alt| {
+                    self.assistant_account_for(alt)
+                        .filter(|&i| self.accounts[i].login.logged_in())
+                        .map(|i| (alt, i))
+                }) {
+                    let old_label = self.cfg.accounts[a].display().to_string();
+                    provider = alt_p;
+                    let dir = self.cfg.accounts[alt_a].config_dir();
+                    let _ = crate::trust::seed_trust(&dir, &crate::assistant::dir());
+                    let new_label = self.cfg.accounts[alt_a].display().to_string();
+                    self.note(format!(
+                        "{old_label} is signed out — running on {} ({new_label}).",
+                        provider.name
+                    ));
+                    (Some(alt_a), dir, new_label)
+                } else {
                     return Err(format!(
                         "{} is not logged in",
                         self.cfg.accounts[a].display()
                     ));
+                }
+            } else {
+                let pinned_name = self.cfg.assistant.account.trim();
+                if !best {
+                    if let Some(dead) = self
+                        .cfg
+                        .accounts
+                        .iter()
+                        .position(|ac| ac.name == pinned_name || ac.display() == pinned_name)
+                        .filter(|&d| d != a && Some(self.cfg.accounts[d].harness()) == h)
+                    {
+                        self.note(format!(
+                            "{} is signed out — switched to {}.",
+                            self.cfg.accounts[dead].display(),
+                            self.cfg.accounts[a].display()
+                        ));
+                    }
                 }
                 if token.is_some() {
                     crate::log::info(&format!(
@@ -431,6 +487,25 @@ impl App {
                 let _ = crate::trust::seed_trust(&dir, &crate::assistant::dir());
                 (Some(a), dir, self.cfg.accounts[a].display().to_string())
             }
+        } else if let Some(home) = provider.own_home {
+            (None, home(), format!("{}'s own login", provider.name))
+        } else if let Some((alt_p, alt_a)) = crate::providers::PROVIDERS.iter().find_map(|alt| {
+            self.assistant_account_for(alt)
+                .filter(|&i| self.accounts[i].login.logged_in())
+                .map(|i| (alt, i))
+        }) {
+            let prev_name = provider.name;
+            provider = alt_p;
+            let dir = self.cfg.accounts[alt_a].config_dir();
+            let _ = crate::trust::seed_trust(&dir, &crate::assistant::dir());
+            let new_label = self.cfg.accounts[alt_a].display().to_string();
+            self.note(format!(
+                "No signed-in {prev_name} account — running on {} ({new_label}).",
+                provider.name
+            ));
+            (Some(alt_a), dir, new_label)
+        } else {
+            return Err("no logged in account for the assistant".into());
         };
         let mut acfg = self.cfg.assistant.clone();
         if let Some(c) = self.assistant.token_cap {
@@ -1097,7 +1172,9 @@ impl App {
     }
 
     pub fn set_assistant_account(&mut self, a: Option<usize>) {
-        let h = crate::providers::by_id(&self.cfg.assistant.provider).harness;
+        let h = crate::providers::effective_harness(crate::providers::by_id(
+            &self.cfg.assistant.provider,
+        ));
         if let Some(i) = a.filter(|&i| {
             h == Some(self.cfg.accounts[i].harness()) && self.brain_account() != Some(i)
         }) {

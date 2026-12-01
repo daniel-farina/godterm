@@ -1,4 +1,5 @@
 import { h, toast, icon } from './util.js';
+import { qrSvg } from './qr.js';
 
 const enc = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const dec = (s) => {
@@ -42,7 +43,12 @@ function style() {
 .rm .rm-item .rm-t small{font-size:12px;color:var(--dim)}
 .rm .rm-item .rm-b{display:flex;gap:6px;flex:none;flex-wrap:wrap;justify-content:flex-end}
 .rm .rm-code{font:600 17px ui-monospace,Menlo,monospace;letter-spacing:.04em;overflow-wrap:anywhere;text-align:center;padding:12px 8px;border:1px dashed var(--accent);border-radius:8px;background:var(--bg);user-select:all}
-@media (max-width:480px){.rm .rm-item{flex-wrap:wrap}.rm .rm-item .rm-b{width:100%;justify-content:flex-start}}
+.rm .rm-qr{display:flex;gap:14px;align-items:center;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.rm .rm-qr-img{width:156px;height:156px;flex:none;border-radius:10px;overflow:hidden;box-shadow:0 4px 16px rgba(0,0,0,.35)}
+.rm .rm-qr-img svg{display:block;width:100%;height:100%}
+.rm .rm-qr-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.rm .rm-qr-meta b{font-size:14px;font-weight:600;color:var(--text)}
+@media (max-width:480px){.rm .rm-item{flex-wrap:wrap}.rm .rm-item .rm-b{width:100%;justify-content:flex-start}.rm .rm-qr{flex-direction:column;text-align:center}.rm .rm-qr .rm-acts{justify-content:center}}
 `));
 }
 
@@ -70,6 +76,7 @@ export function remoteSection() {
   style();
   const root = h('div.rm');
   let recovery = '';
+  let pairQr = null;
   let data = null;
   let remote = null;
   let failed = '';
@@ -120,6 +127,13 @@ export function remoteSection() {
     await copy(p.url);
   };
 
+  const showQr = async () => {
+    const p = await api('/auth/pair', {});
+    pairQr = { url: p.url, svg: qrSvg(p.url), at: Date.now() };
+    paint();
+    toast('Scan with your phone camera — link works once for 10 minutes', 'info');
+  };
+
   const remoteCard = () => {
     const c = h('div.rm-card', {}, h('h3', {}, h('span', { html: icon('globe') }), 'Remote address'));
     if (!remote) { c.append(h('p', {}, 'Could not ask Tailscale.')); return c; }
@@ -144,6 +158,7 @@ export function remoteSection() {
       : 'Only devices signed in to your tailnet can open it. With login on, they still need a passkey.'));
     const acts = h('div.rm-acts', {}, btn('Copy', () => copy(remote.url)));
     acts.append(btn('Open', openRemote));
+    acts.append(btn('Pair phone (QR)', showQr, '.pri'));
     if (remote.public) acts.append(btn('Make private', () => act(() => api('/auth/remote', { action: 'private' }))));
     else {
       acts.append(btn('Make public (Funnel)', () => act(async () => {
@@ -154,6 +169,17 @@ export function remoteSection() {
     }
     if (!data?.login.enabled) acts.append(btn('Remove address', () => act(() => api('/auth/remote', { action: 'off' }))));
     c.append(acts);
+    if (pairQr) {
+      c.append(h('div.rm-qr', {},
+        h('div.rm-qr-img', { html: pairQr.svg }),
+        h('div.rm-qr-meta', {},
+          h('b', {}, 'Scan to pair your phone'),
+          h('p', {}, 'Point your iPhone or Android camera at this code to open GodTerm Web and sign in automatically. Works once for 10 minutes; generated 100% locally.'),
+          h('div.rm-acts', {},
+            btn('Copy link', () => copy(pairQr.url)),
+            btn('New code', showQr),
+            btn('Hide', () => { pairQr = null; paint(); })))));
+    }
     return c;
   };
 

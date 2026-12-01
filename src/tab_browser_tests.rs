@@ -370,6 +370,7 @@ pub(crate) fn snapshot(app: &App, browsers: Vec<Browser>) -> Snapshot {
         doctor: None,
         harnesses: vec![],
         profiles: app.browser_profiles(),
+        profiles_error: None,
         accounts: vec![],
     }
 }

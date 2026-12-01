@@ -278,6 +278,15 @@ impl App {
                 }
                 crate::antigravity::copy_conversation(&sdir, &tdir, &id).map(|_| Some(id))
             }
+            crate::harness::Harness::Cursor => {
+                let Some(id) = self.panes[slot].tabs[tab].session_id.clone() else {
+                    return Ok(None);
+                };
+                if !crate::cursor::has_chat_db(&sdir, &id) {
+                    return Ok(None);
+                }
+                crate::cursor::copy_session(&sdir, &tdir, &id).map(|native| native.then_some(id))
+            }
             _ => Ok(None),
         }
     }

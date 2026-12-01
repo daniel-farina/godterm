@@ -1506,13 +1506,25 @@ impl App {
         if h == crate::harness::Harness::Antigravity {
             let uid = self.panes[pane].cur().uid;
             extra_env.extend(crate::antigravity::launch(&dir, uid, &mut args));
+        } else if h == crate::harness::Harness::Cursor {
+            let is_login = matches!(kind, LaunchKind::Login);
+            extra_env.extend(crate::cursor::launch(&dir, is_login));
+            if !is_login && self.cfg.trust_for(acct) {
+                if !args.iter().any(|x| x == "--trust") {
+                    args.push("--trust".into());
+                }
+                if !args.iter().any(|x| x == "--approve-mcps") {
+                    args.push("--approve-mcps".into());
+                }
+            }
         }
         extra_env.extend(tab_env);
         extra_env.extend(route_env);
         let spec = LaunchSpec {
             program: self.cfg.harness_bin(h),
-            home_env: if h == crate::harness::Harness::Antigravity
-                && !crate::antigravity::isolated(&dir)
+            home_env: if (h == crate::harness::Harness::Antigravity
+                && !crate::antigravity::isolated(&dir))
+                || (h == crate::harness::Harness::Cursor && !crate::cursor::isolated(&dir))
             {
                 ""
             } else {
@@ -1840,13 +1852,51 @@ impl App {
                 st.usage_note = None;
             }
         }
-        let just_logged_in = !was_logged_in && st.login.logged_in();
+        let now_logged_in = st.login.logged_in();
+        let just_logged_in = !was_logged_in && now_logged_in;
         let token_renewed = was_logged_in
             && st.login.expires_at != old_expiry
             && st.usage_err == Some(UsageError::Unauthorized);
         if just_logged_in || token_renewed {
             st.next_fetch = None;
             st.backoff = 0;
+        }
+        if now_logged_in
+            && self
+                .cfg
+                .accounts
+                .get(idx)
+                .is_some_and(|a| a.harness() == crate::harness::Harness::Cursor)
+        {
+            let mut stuck = vec![];
+            for (si, p) in self.panes.iter().enumerate() {
+                if p.account != Some(idx) {
+                    continue;
+                }
+                for (ti, t) in p.tabs.iter().enumerate() {
+                    if !t.is_running() || matches!(t.kind, LaunchKind::Login) {
+                        continue;
+                    }
+                    let scr = t
+                        .parser
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .screen()
+                        .contents();
+                    if scr.contains("Signing in with the browser")
+                        && scr.contains("cursor.com/loginDeepControl")
+                    {
+                        stuck.push((si, ti));
+                    }
+                }
+            }
+            for (si, ti) in stuck {
+                crate::log::info(&format!(
+                    "relaunching pre-login Cursor tab t{} now that {} is signed in",
+                    self.panes[si].tabs[ti].uid, self.cfg.accounts[idx].name
+                ));
+                self.launch_tab(si, ti, LaunchKind::Normal);
+            }
         }
     }
 
@@ -1856,20 +1906,41 @@ impl App {
         };
         if st.sessions_loading {
             return;
-        }
+        };
         st.sessions_loading = true;
         let dir = self.cfg.accounts[idx].config_dir();
         let h = self.cfg.accounts[idx].harness();
         let cache = Arc::clone(&st.cache);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let list = match h {
+            let mut list = match h {
                 crate::harness::Harness::Grok => crate::harness::grok::scan_sessions(&dir),
                 crate::harness::Harness::Claude => {
                     cache.lock().unwrap_or_else(|e| e.into_inner()).scan(&dir)
                 }
+                crate::harness::Harness::Cursor => {
+                    let mut out: Vec<crate::sessions::SessionInfo> =
+                        crate::session_other::list_cursor(&dir)
+                            .iter()
+                            .filter_map(|p| crate::session_other::parse_cursor(p))
+                            .collect();
+                    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+                    out
+                }
+                crate::harness::Harness::Codex => {
+                    let mut out: Vec<crate::sessions::SessionInfo> =
+                        crate::session_other::list_codex(&dir)
+                            .iter()
+                            .filter_map(|p| crate::session_other::parse_codex(p))
+                            .collect();
+                    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+                    out
+                }
                 _ => vec![],
             };
+            if list.len() > 200 {
+                list.truncate(200);
+            }
             let _ = tx.send(AppEvent::Sessions(idx, list));
         });
     }
@@ -2141,6 +2212,7 @@ impl App {
         if self.last_agy_scan.elapsed() >= Duration::from_millis(700) {
             self.last_agy_scan = Instant::now();
             self.antigravity_tick();
+            self.cursor_tick();
         }
         self.direct_tick();
         self.voice_tick();
@@ -4238,6 +4310,25 @@ pub fn snapshot_of(a: &AccountCfg, with_usage: bool) -> StatusSnapshot {
                 usage: with_usage
                     .then(|| crate::antigravity::usage(&rec.quota).map(Ok))
                     .flatten(),
+            }
+        }
+        crate::harness::Harness::Cursor if crate::cursor::isolated(&dir) => {
+            let logged = crate::cursor::logged_in(&dir);
+            let email = logged.then(|| crate::cursor::email(&dir)).flatten();
+            let sub = crate::cursor::plan_label(&dir);
+            StatusSnapshot {
+                profile: creds::Profile {
+                    email,
+                    onboarded: logged,
+                    ..Default::default()
+                },
+                login: LoginInfo {
+                    cli_managed: true,
+                    source: logged.then_some(creds::CredSource::File),
+                    subscription: sub,
+                    ..Default::default()
+                },
+                usage: None,
             }
         }
         _ => StatusSnapshot {

@@ -460,27 +460,85 @@ impl ProfileExt {
 }
 
 pub fn chrome_extensions(root: &Path) -> Vec<ProfileExt> {
-    let text = std::fs::read_to_string(root.join("Local State")).unwrap_or_default();
-    parse_local_state(&text)
-        .into_iter()
-        .map(|p| {
-            let d = root.join(&p.dir);
-            let installed = d.join("Extensions").join(EXTENSION_ID).is_dir();
-            let enabled = match std::fs::read_to_string(d.join("Secure Preferences")) {
-                Ok(t) => match parse_ext_pref(&t, EXTENSION_ID) {
-                    ExtPref::Missing => None,
-                    ExtPref::Enabled => Some(true),
-                    ExtPref::Disabled => Some(false),
-                },
-                Err(_) => None,
-            };
-            ProfileExt {
-                profile: p,
-                installed,
-                enabled,
+    chrome_extensions_checked(root).0
+}
+
+fn profiles_cache_path() -> PathBuf {
+    crate::config::app_home()
+        .join("cache")
+        .join("chrome-profiles.json")
+}
+
+pub fn chrome_extensions_checked(root: &Path) -> (Vec<ProfileExt>, Option<String>) {
+    let ls = root.join("Local State");
+    let use_cache = !cfg!(test) && !crate::demo::active() && root == chrome_root();
+    match std::fs::read_to_string(&ls) {
+        Ok(text) => {
+            let list: Vec<ProfileExt> = parse_local_state(&text)
+                .into_iter()
+                .map(|p| {
+                    let d = root.join(&p.dir);
+                    let installed = d.join("Extensions").join(EXTENSION_ID).is_dir();
+                    let enabled = match std::fs::read_to_string(d.join("Secure Preferences")) {
+                        Ok(t) => match parse_ext_pref(&t, EXTENSION_ID) {
+                            ExtPref::Missing => None,
+                            ExtPref::Enabled => Some(true),
+                            ExtPref::Disabled => Some(false),
+                        },
+                        Err(_) => None,
+                    };
+                    ProfileExt {
+                        profile: p,
+                        installed,
+                        enabled,
+                    }
+                })
+                .collect();
+            if use_cache && !list.is_empty() {
+                let cp = profiles_cache_path();
+                if let Some(parent) = cp.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let raw: Vec<Value> = list.iter().map(ProfileExt::to_json).collect();
+                let _ = std::fs::write(&cp, serde_json::to_string(&raw).unwrap_or_default());
             }
-        })
-        .collect()
+            (list, None)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let cached: Vec<ProfileExt> = if use_cache {
+                std::fs::read_to_string(profiles_cache_path())
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| {
+                        Some(ProfileExt {
+                            profile: ChromeProfile {
+                                dir: v.get("profile_dir")?.as_str()?.to_string(),
+                                name: v.get("name").and_then(Value::as_str).unwrap_or("").into(),
+                                user_name: v
+                                    .get("email")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .into(),
+                                gaia_name: String::new(),
+                            },
+                            installed: v
+                                .get("installed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            enabled: v.get("enabled").and_then(Value::as_bool),
+                        })
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let msg = "macOS blocked access to Chrome's profile list (~/Library/Application Support/Google/Chrome). Launch GodTerm via GodTerm.app or iTerm/Terminal, or allow GodTerm under System Settings → Privacy & Security → App Management / Full Disk Access.".to_string();
+            (cached, Some(msg))
+        }
+        Err(_) => (vec![], None),
+    }
 }
 
 pub fn skill_dir(home: &Path) -> PathBuf {
@@ -538,6 +596,7 @@ pub struct Snapshot {
     pub doctor: Option<Doctor>,
     pub harnesses: Vec<HarnessSkill>,
     pub profiles: Vec<ProfileExt>,
+    pub profiles_error: Option<String>,
     pub accounts: Vec<AccountSkill>,
 }
 
@@ -585,6 +644,7 @@ impl Snapshot {
                 "harness": a.account.harness, "skill_installed": a.installed,
             })).collect::<Vec<_>>(),
             "chrome_profiles": self.profiles.iter().map(ProfileExt::to_json).collect::<Vec<_>>(),
+            "chrome_profiles_error": self.profiles_error,
             "extension_id": EXTENSION_ID,
             "checked_secs_ago": self.age_secs(),
         })
@@ -593,6 +653,7 @@ impl Snapshot {
 
 pub fn collect(env: &Env, accounts: &[AccountRef]) -> Snapshot {
     let bsk_path = find_bsk(&env.bin_dirs);
+    let (profiles, profiles_error) = chrome_extensions_checked(&env.chrome_root);
     let mut snap = Snapshot {
         at: std::time::SystemTime::now(),
         bsk_path: bsk_path.clone(),
@@ -601,7 +662,8 @@ pub fn collect(env: &Env, accounts: &[AccountRef]) -> Snapshot {
         browsers: vec![],
         doctor: None,
         harnesses: vec![],
-        profiles: chrome_extensions(&env.chrome_root),
+        profiles,
+        profiles_error,
         accounts: accounts
             .iter()
             .map(|a| AccountSkill {

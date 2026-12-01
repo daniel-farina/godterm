@@ -6,6 +6,7 @@ use anyhow::Result;
 use crate::app::AppEvent;
 use crate::harness::Harness;
 
+pub mod agents;
 pub mod claude;
 pub mod grok;
 
@@ -86,7 +87,30 @@ pub struct Provider {
     pub start: fn(StartCtx) -> Result<Box<dyn Backend>>,
 }
 
-pub const PROVIDERS: &[Provider] = &[claude::PROVIDER, grok::PROVIDER];
+pub const PROVIDERS: &[Provider] = &[
+    claude::PROVIDER,
+    grok::PROVIDER,
+    agents::ANTIGRAVITY,
+    agents::CURSOR,
+    agents::CODEX,
+    agents::OPENCODE,
+];
+
+pub const PROVIDER_IDS: &[&str] = &[
+    "claude",
+    "grok",
+    "antigravity",
+    "cursor",
+    "codex",
+    "opencode",
+];
+
+pub fn effective_harness(p: &Provider) -> Option<Harness> {
+    p.harness.or_else(|| match p.id {
+        "grok" => Some(Harness::Grok),
+        _ => None,
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct TabModel {

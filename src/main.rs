@@ -4,6 +4,7 @@ mod add_account;
 mod admin;
 mod antigravity;
 mod app;
+mod cursor;
 mod app_accounts;
 mod app_admin;
 mod app_archive;
@@ -447,6 +448,7 @@ struct TuiOpts {
     setup: bool,
     voice: bool,
     wake: bool,
+    headless: bool,
     voice_file: Option<String>,
 }
 
@@ -468,9 +470,10 @@ fn main() -> Result<()> {
         return demo_agent::run(flavor);
     }
 
+    let headless_flag = std::env::args().any(|a| a == "--headless");
     let mut args: Vec<String> = std::env::args()
         .skip(1)
-        .filter(|a| a != "--test-control" && a != "--control-rw" && a != "--web")
+        .filter(|a| a != "--test-control" && a != "--control-rw" && a != "--web" && a != "--headless")
         .collect();
     if let Some(i) = args.iter().position(|a| a == "--web-port") {
         args.drain(i..(i + 2).min(args.len()));
@@ -495,7 +498,10 @@ fn main() -> Result<()> {
 
     if args.iter().any(|a| a == "--demo") {
         demo::enter(&args)?;
-        let r = run_tui(TuiOpts::default());
+        let r = run_tui(TuiOpts {
+            headless: headless_flag,
+            ..Default::default()
+        });
         demo::leave();
         return r;
     }
@@ -530,21 +536,51 @@ fn main() -> Result<()> {
     }
 
     let launches = match arg.as_deref() {
-        None | Some("setup") => true,
+        None | Some("setup" | "serve" | "daemon" | "tui") => true,
         Some(a) => a.starts_with("--voice") || a == "--wake",
     };
     if launches {
         migrate::auto();
-    } else if migrate::pending() && !matches!(arg.as_deref(), Some("migrate" | "mcp" | "window")) {
+    } else if migrate::pending() && !matches!(arg.as_deref(), Some("migrate" | "mcp" | "window" | "app-mode" | "gui-url" | "refresh-chrome-profiles")) {
         eprintln!("godterm: migration pending, run godterm");
     }
     match arg.as_deref() {
+        Some("refresh-chrome-profiles") => {
+            let (profiles, err) =
+                browser::chrome_extensions_checked(&browser::chrome_root());
+            if err.is_some() && profiles.is_empty() {
+                std::process::exit(2);
+            }
+            println!("{} Chrome profiles cached", profiles.len());
+            Ok(())
+        }
         Some("__demo-say") => demo::say_command(&args[1..]),
         Some("__local-voice-test") => voice::local_tts::bench_command(&args[1..]),
-        None => run_tui(TuiOpts::default()),
+        Some("gui-url") => {
+            println!("{}", web::local_url()?);
+            Ok(())
+        }
+        Some("app-mode") => {
+            let cfg = Config::load_or_init().unwrap_or_default();
+            println!("{}", web::resolved_app_mode(&cfg));
+            Ok(())
+        }
+        Some("serve" | "daemon") => run_tui(TuiOpts {
+            headless: true,
+            ..Default::default()
+        }),
+        Some("tui") => run_tui(TuiOpts {
+            headless: false,
+            ..Default::default()
+        }),
+        None => run_tui(TuiOpts {
+            headless: headless_flag,
+            ..Default::default()
+        }),
         Some(a) if a.starts_with("--voice") || a == "--wake" => run_tui(TuiOpts {
             voice: true,
             wake: args.iter().any(|a| a == "--wake"),
+            headless: headless_flag,
             voice_file: flag_value(&args, "--voice-file"),
             ..Default::default()
         }),
@@ -1123,7 +1159,11 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
         }
     }
 
-    if !opts.setup {
+    if opts.headless {
+        cfg.web.enabled = true;
+    }
+
+    if !opts.setup && !opts.headless {
         splash::at_start(&cfg);
     }
     let mut onboarding = false;
@@ -1136,97 +1176,107 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
     let (tx, rx) = mpsc::channel::<AppEvent>();
     theme::detect_truecolor();
 
-    enable_raw_mode()?;
+    let (mut screen, enhanced, restore): (
+        Option<tty_out::Screen>,
+        bool,
+        Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) = if opts.headless {
+        (None, false, None)
+    } else {
+        enable_raw_mode()?;
 
-    let out = tty_out::Out::spawn("tty-out", io::stdout())?;
-    tty_out::install(out.clone());
-    let mut setup_bytes = Vec::new();
-    let _ = crossterm::queue!(
-        setup_bytes,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste,
-        crossterm::event::EnableFocusChange
-    );
-
-    if std::env::var("TERM_PROGRAM").is_ok_and(|v| v == "iTerm.app")
-        || std::env::var("LC_TERMINAL").is_ok_and(|v| v == "iTerm2")
-    {
-        setup_bytes.extend_from_slice(b"\x1b]1337;HighlightCursorLine=false\x07");
-    }
-    out.send(setup_bytes);
-
-    let enhanced = out.wait_idle(Duration::from_secs(2))
-        && matches!(supports_keyboard_enhancement(), Ok(true));
-    if enhanced {
-        let mut v = Vec::new();
+        let out = tty_out::Out::spawn("tty-out", io::stdout())?;
+        tty_out::install(out.clone());
+        let mut setup_bytes = Vec::new();
         let _ = crossterm::queue!(
-            v,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-            )
+            setup_bytes,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            crossterm::event::EnableFocusChange
         );
-        out.send(v);
-    }
 
-    const RESTORE_BOUND: Duration = Duration::from_millis(1500);
-    let restore_out = out.clone();
-    let restore = move || -> bool {
-        let mut v = Vec::new();
+        if std::env::var("TERM_PROGRAM").is_ok_and(|v| v == "iTerm.app")
+            || std::env::var("LC_TERMINAL").is_ok_and(|v| v == "iTerm2")
+        {
+            setup_bytes.extend_from_slice(b"\x1b]1337;HighlightCursorLine=false\x07");
+        }
+        out.send(setup_bytes);
+
+        let enhanced = out.wait_idle(Duration::from_secs(2))
+            && matches!(supports_keyboard_enhancement(), Ok(true));
         if enhanced {
-            let _ = crossterm::queue!(v, PopKeyboardEnhancementFlags);
+            let mut v = Vec::new();
+            let _ = crossterm::queue!(
+                v,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
+            );
+            out.send(v);
         }
-        let _ = crossterm::queue!(
-            v,
-            crossterm::terminal::EndSynchronizedUpdate,
-            crossterm::event::DisableFocusChange,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
-        let done = restore_out.finish(v, RESTORE_BOUND);
-        let _ = disable_raw_mode();
-        if !done {
-            log::error("terminal output still stuck at exit; left without restoring it");
-        }
-        done
-    };
-    let restore = std::sync::Arc::new(restore);
-    let panic_restore = std::sync::Arc::clone(&restore);
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let me = std::thread::current();
-        if me.name() != Some("main") {
-            log::error(&format!(
-                "panic in thread '{}': {info}",
-                me.name().unwrap_or("unnamed")
-            ));
-            return;
-        }
-        let restored = (*panic_restore)();
-        voice::kill_helpers();
-        log::error(&format!("panic: {info}"));
-        if !restored {
-            std::process::exit(101);
-        }
-        default_hook(info);
-    }));
 
-    let mut screen = tty_out::Screen::new(out.clone())?;
-
-    let itx = tx.clone();
-    std::thread::Builder::new()
-        .name("input".into())
-        .spawn(move || {
-            let read = std::panic::AssertUnwindSafe(|| read_input(&itx));
-            if std::panic::catch_unwind(read).is_err() {
-                log::error("the input thread panicked; shutting down");
+        const RESTORE_BOUND: Duration = Duration::from_millis(1500);
+        let restore_out = out.clone();
+        let restore_fn: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || -> bool {
+                let mut v = Vec::new();
+                if enhanced {
+                    let _ = crossterm::queue!(v, PopKeyboardEnhancementFlags);
+                }
+                let _ = crossterm::queue!(
+                    v,
+                    crossterm::terminal::EndSynchronizedUpdate,
+                    crossterm::event::DisableFocusChange,
+                    DisableBracketedPaste,
+                    DisableMouseCapture,
+                    LeaveAlternateScreen,
+                    crossterm::cursor::Show
+                );
+                let done = restore_out.finish(v, RESTORE_BOUND);
+                let _ = disable_raw_mode();
+                if !done {
+                    log::error("terminal output still stuck at exit; left without restoring it");
+                }
+                done
+            });
+        let panic_restore = std::sync::Arc::clone(&restore_fn);
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let me = std::thread::current();
+            if me.name() != Some("main") {
+                log::error(&format!(
+                    "panic in thread '{}': {info}",
+                    me.name().unwrap_or("unnamed")
+                ));
+                return;
             }
+            let restored = (*panic_restore)();
+            voice::kill_helpers();
+            log::error(&format!("panic: {info}"));
+            if !restored {
+                std::process::exit(101);
+            }
+            default_hook(info);
+        }));
 
-            let _ = itx.send(AppEvent::InputClosed);
-        })?;
+        let screen = tty_out::Screen::new(out.clone())?;
+
+        let itx = tx.clone();
+        std::thread::Builder::new()
+            .name("input".into())
+            .spawn(move || {
+                let read = std::panic::AssertUnwindSafe(|| read_input(&itx));
+                if std::panic::catch_unwind(read).is_err() {
+                    log::error("the input thread panicked; shutting down");
+                }
+
+                let _ = itx.send(AppEvent::InputClosed);
+            })?;
+
+        (Some(screen), enhanced, Some(restore_fn))
+    };
 
     fn read_input(itx: &mpsc::Sender<AppEvent>) {
         {
@@ -1291,7 +1341,9 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
 
     app.start_web();
 
-    screen.draw(|f| ui::draw(f, &mut app), |_| ())?;
+    if let Some(scr) = screen.as_mut() {
+        scr.draw(|f| ui::draw(f, &mut app), |_| ())?;
+    }
 
     if std::env::var_os(update::EAGER_ENV).is_some() {
         std::env::remove_var(update::EAGER_ENV);
@@ -1355,7 +1407,11 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
     } else {
         log::info("voice: the mic starts off (it was off when GodTerm last quit)");
     }
-    log::info("godterm started");
+    log::info(if opts.headless {
+        "godterm started (headless backend)"
+    } else {
+        "godterm started"
+    });
 
     let frame_budget = Duration::from_millis(16);
     let mut last_draw = clock::ago(frame_budget);
@@ -1364,10 +1420,12 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
     let mut mouse_on = true;
     let result = loop {
         let anim = app.anim_interval();
-        if anim.is_some_and(|d| last_draw.elapsed() >= d) {
+        if screen.is_some() && anim.is_some_and(|d| last_draw.elapsed() >= d) {
             dirty = true;
         }
-        let mut timeout = if dirty {
+        let mut timeout = if screen.is_none() {
+            Duration::from_millis(100)
+        } else if dirty {
             frame_budget.saturating_sub(last_draw.elapsed())
         } else if let Some(d) = anim {
             d.saturating_sub(last_draw.elapsed())
@@ -1375,9 +1433,11 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
             Duration::from_millis(200)
         };
 
-        if dirty && !screen.ready() {
-            let wait = if screen.stalled() { 50 } else { 4 };
-            timeout = timeout.max(Duration::from_millis(wait));
+        if let Some(scr) = screen.as_ref() {
+            if dirty && !scr.ready() {
+                let wait = if scr.stalled() { 50 } else { 4 };
+                timeout = timeout.max(Duration::from_millis(wait));
+            }
         }
 
         if app.media.claimed() {
@@ -1427,57 +1487,61 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
             break Ok(());
         }
 
-        if app.mouse_capture != mouse_on {
-            mouse_on = app.mouse_capture;
-            if mouse_on {
-                screen.command(EnableMouseCapture);
-            } else {
-                screen.command(DisableMouseCapture);
-            }
+        if let Some(scr) = screen.as_mut() {
+            if app.mouse_capture != mouse_on {
+                mouse_on = app.mouse_capture;
+                if mouse_on {
+                    scr.command(EnableMouseCapture);
+                } else {
+                    scr.command(DisableMouseCapture);
+                }
 
-            if mouse_on {
-                screen.clear_next();
-            }
-            dirty = true;
-        }
-
-        let budget = if app.streaming() {
-            Duration::from_millis(33)
-        } else {
-            frame_budget
-        };
-        match screen.check() {
-            Some(tty_out::Health::Stalled) => log::error(&format!(
-                "terminal output stalled: nothing written for {} s (the terminal is not reading); frames wait",
-                tty_out::STALL.as_secs()
-            )),
-            Some(tty_out::Health::Recovered(d)) => {
-                log::info(&format!(
-                    "terminal output resumed after {:.1} s; redrawing in full",
-                    d.as_secs_f32()
-                ));
+                if mouse_on {
+                    scr.clear_next();
+                }
                 dirty = true;
             }
-            None => {}
-        }
 
-        if dirty && last_draw.elapsed() >= budget && screen.ready() {
-            let drawn = screen.draw(
-                |f| ui::draw(f, &mut app),
-                |b| {
-                    if demo::active() {
-                        demo::capture(b);
-                    }
-                },
-            );
-            match drawn {
-                Ok(()) => {
-                    last_draw = Instant::now();
-                    dirty = false;
+            let budget = if app.streaming() {
+                Duration::from_millis(33)
+            } else {
+                frame_budget
+            };
+            match scr.check() {
+                Some(tty_out::Health::Stalled) => log::error(&format!(
+                    "terminal output stalled: nothing written for {} s (the terminal is not reading); frames wait",
+                    tty_out::STALL.as_secs()
+                )),
+                Some(tty_out::Health::Recovered(d)) => {
+                    log::info(&format!(
+                        "terminal output resumed after {:.1} s; redrawing in full",
+                        d.as_secs_f32()
+                    ));
+                    dirty = true;
                 }
-                Err(e) if tty_out::transient(&e) => last_draw = Instant::now(),
-                Err(e) => break Err(e.into()),
+                None => {}
             }
+
+            if dirty && last_draw.elapsed() >= budget && scr.ready() {
+                let drawn = scr.draw(
+                    |f| ui::draw(f, &mut app),
+                    |b| {
+                        if demo::active() {
+                            demo::capture(b);
+                        }
+                    },
+                );
+                match drawn {
+                    Ok(()) => {
+                        last_draw = Instant::now();
+                        dirty = false;
+                    }
+                    Err(e) if tty_out::transient(&e) => last_draw = Instant::now(),
+                    Err(e) => break Err(e.into()),
+                }
+            }
+        } else {
+            dirty = false;
         }
     };
 
@@ -1488,8 +1552,10 @@ fn run_tui_inner(opts: TuiOpts) -> Result<()> {
     if let Some(t) = &ctl_token {
         control::cleanup(t);
     }
-    if !(*restore)() {
-        TTY_STUCK.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(ref r) = restore {
+        if !r() {
+            TTY_STUCK.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     result
 }

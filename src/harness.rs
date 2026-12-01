@@ -60,7 +60,7 @@ impl Harness {
             Harness::Claude => "CLAUDE_CONFIG_DIR",
             Harness::Grok => "GROK_HOME",
             Harness::Codex => "CODEX_HOME",
-            Harness::Antigravity if cfg!(unix) => "HOME",
+            Harness::Antigravity | Harness::Cursor if cfg!(unix) => "HOME",
 
             Harness::Cursor | Harness::Antigravity | Harness::OpenCode => "",
         }
@@ -93,16 +93,40 @@ impl Harness {
                     "grok".into()
                 }
             }
-            Harness::Codex => "codex".into(),
+            Harness::Codex => {
+                let local = crate::config::home_dir().join(".local/bin/codex");
+                if crate::deps::which("codex").is_none() && local.exists() {
+                    local.to_string_lossy().into_owned()
+                } else {
+                    "codex".into()
+                }
+            }
             Harness::Cursor => {
+                let local = crate::config::home_dir().join(".local/bin/cursor-agent");
                 if crate::deps::which("cursor-agent").is_some() {
                     "cursor-agent".into()
+                } else if local.exists() {
+                    local.to_string_lossy().into_owned()
                 } else {
                     "agent".into()
                 }
             }
-            Harness::Antigravity => "agy".into(),
-            Harness::OpenCode => "opencode".into(),
+            Harness::Antigravity => {
+                let local = crate::config::home_dir().join(".local/bin/agy");
+                if crate::deps::which("agy").is_none() && local.exists() {
+                    local.to_string_lossy().into_owned()
+                } else {
+                    "agy".into()
+                }
+            }
+            Harness::OpenCode => {
+                let local = crate::config::home_dir().join(".local/bin/opencode");
+                if crate::deps::which("opencode").is_none() && local.exists() {
+                    local.to_string_lossy().into_owned()
+                } else {
+                    "opencode".into()
+                }
+            }
         }
     }
 

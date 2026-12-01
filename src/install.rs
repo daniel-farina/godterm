@@ -113,6 +113,14 @@ fn plist(version: &str) -> String {
   <key>NSMicrophoneUsageDescription</key><string>GodTerm listens for voice commands to control your Claude Code sessions. Audio is transcribed locally and never leaves this Mac.</string>
   <key>NSAppleEventsUsageDescription</key><string>GodTerm opens a terminal window to run godterm.</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.godterm.url</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>godterm</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 "#
@@ -140,14 +148,71 @@ read -r _
 }
 
 const LAUNCHER: &str = r#"#!/bin/sh
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 res="$(cd "$(dirname "$0")/../Resources" && pwd)"
 run="$res/run.sh"
 bin="$(cat "$res/bin.path")"
-# Already running: bring its window forward instead of starting another.
-if env -u CLAUDECODE "$bin" window focus >/dev/null 2>&1; then
+# Strip Claude Code nested-session markers.
+for v in $(env | sed -nE 's/^(CLAUDECODE|CLAUDE_CODE_[A-Za-z0-9_]*|CLAUDE_PID|CLAUDE_EFFORT)=.*/\1/p'); do
+  unset "$v"
+done
+
+if [ "${1:-}" = "--backend-only" ]; then
+  nohup "$bin" --headless --web >/dev/null 2>&1 </dev/null &
   exit 0
 fi
-bounds="$(env -u CLAUDECODE "$bin" window place 2>/dev/null | head -1)"
+
+if [ "${1:-}" = "--ensure-backend" ]; then
+  mode="$("$bin" app-mode 2>/dev/null || echo tui)"
+  if [ "$mode" != "gui" ]; then
+    printf 'tui\n'
+    exit 0
+  fi
+  url="$("$bin" gui-url 2>/dev/null || true)"
+  port="$(printf '%s' "$url" | sed -nE 's|^http://127\.0\.0\.1:([0-9]+)/.*|\1|p')"
+  [ -n "$port" ] || port=7878
+  if ! /usr/bin/nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
+    nohup "$bin" --headless --web >/dev/null 2>&1 </dev/null &
+    i=0
+    while [ "$i" -lt 50 ]; do
+      /usr/bin/nc -z 127.0.0.1 "$port" >/dev/null 2>&1 && break
+      sleep 0.1
+      i=$((i + 1))
+    done
+  fi
+  printf '%s\n' "$url"
+  exit 0
+fi
+
+if [ "${1:-}" != "--tui" ]; then
+  mode="$("$bin" app-mode 2>/dev/null || echo tui)"
+  if [ "$mode" = "gui" ]; then
+    url="$("$bin" gui-url 2>/dev/null || true)"
+    port="$(printf '%s' "$url" | sed -nE 's|^http://127\.0\.0\.1:([0-9]+)/.*|\1|p')"
+    [ -n "$port" ] || port=7878
+    if ! /usr/bin/nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
+      nohup "$bin" --headless --web >/dev/null 2>&1 </dev/null &
+      i=0
+      while [ "$i" -lt 50 ]; do
+        /usr/bin/nc -z 127.0.0.1 "$port" >/dev/null 2>&1 && break
+        sleep 0.1
+        i=$((i + 1))
+      done
+    fi
+    if [ -n "$url" ]; then
+      if [ -d "/Applications/Google Chrome.app" ]; then
+        open -na "Google Chrome" --args --user-data-dir="$HOME/.godterm/chrome-app" --disable-extensions --no-first-run --no-default-browser-check --app="$url" >/dev/null 2>&1 && exit 0
+      fi
+      open "$url" >/dev/null 2>&1 && exit 0
+    fi
+  fi
+fi
+
+# TUI mode (or fallback): focus existing terminal window, else open one.
+if "$bin" window focus >/dev/null 2>&1; then
+  exit 0
+fi
+bounds="$("$bin" window place 2>/dev/null | head -1)"
 set -- $bounds
 if [ -d "/Applications/iTerm.app" ] || [ -d "$HOME/Applications/iTerm.app" ]; then
   osascript - "$run" "${1:-}" "${2:-}" "${3:-}" "${4:-}" <<'OSA'
@@ -183,11 +248,9 @@ fn chmod_x(p: &Path) -> Result<()> {
     Ok(())
 }
 
+const MACOS_APP_M: &str = include_str!("mac_app.m");
+
 pub fn write_app(app: &Path, bin: &Path) -> Result<()> {
-    if app.exists() {
-        std::fs::remove_dir_all(app)
-            .with_context(|| format!("removing the old {}", app.display()))?;
-    }
     let contents = app.join("Contents");
     std::fs::create_dir_all(contents.join("MacOS"))?;
     std::fs::create_dir_all(contents.join("Resources"))?;
@@ -199,14 +262,63 @@ pub fn write_app(app: &Path, bin: &Path) -> Result<()> {
     let run = contents.join("Resources/run.sh");
     std::fs::write(&run, run_sh(bin))?;
     chmod_x(&run)?;
+    let launcher_sh = contents.join("Resources/launcher.sh");
+    std::fs::write(&launcher_sh, LAUNCHER)?;
+    chmod_x(&launcher_sh)?;
     std::fs::write(
         contents.join("Resources/bin.path"),
         format!("{}\n", bin.display()),
     )?;
     let exe = contents.join("MacOS/GodTerm");
-    std::fs::write(&exe, LAUNCHER)?;
-    chmod_x(&exe)?;
+    let mut built_macho = false;
+    if cfg!(target_os = "macos") && !cfg!(test) {
+        let tmp_m = std::env::temp_dir().join(format!("godterm-shell-{}.m", std::process::id()));
+        if std::fs::write(&tmp_m, MACOS_APP_M).is_ok() {
+            let ok = Command::new("/usr/bin/cc")
+                .args(["-x", "objective-c", "-fobjc-arc", "-O2", "-Wall"])
+                .arg(&tmp_m)
+                .args(["-framework", "Cocoa", "-framework", "WebKit", "-o"])
+                .arg(&exe)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            let _ = std::fs::remove_file(&tmp_m);
+            if ok {
+                let _ = chmod_x(&exe);
+                let _ = Command::new("/usr/bin/codesign")
+                    .args([
+                        "--force",
+                        "--deep",
+                        "-s",
+                        "-",
+                        "--identifier",
+                        "dev.godterm.launcher",
+                    ])
+                    .arg(app)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                built_macho = true;
+            }
+        }
+    }
+    if !built_macho {
+        std::fs::write(&exe, LAUNCHER)?;
+        chmod_x(&exe)?;
+    }
     Ok(())
+}
+
+pub fn ensure_macos_app() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let app = app_path();
+    if let Ok(bin) = real_exe() {
+        let _ = write_app(&app, &bin);
+    }
+    app.is_dir().then_some(app)
 }
 
 pub fn link_cli(link: &Path, bin: &Path) -> Result<bool> {

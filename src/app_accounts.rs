@@ -198,6 +198,7 @@ impl App {
         let brain = self.assistant.brain.as_ref().and_then(|b| b.account);
         let want = self.assistant_account();
         let prefs = acct_tokens::prefs();
+        let now = chrono::Utc::now();
         let mut list = vec![];
         for a in 0..self.cfg.accounts.len() {
             let c = self.cfg.accounts[a].clone();
@@ -211,8 +212,19 @@ impl App {
                 .map(|u| {
                     u.windows
                         .iter()
-                        .map(|w| json!({"bucket": w.label, "left_pct": w.left_now().round(),
-                            "resets_at": w.resets_at.map(|t| t.with_timezone(&chrono::Local).format("%a %H:%M").to_string())}))
+                        .map(|w| {
+                            json!({
+                                "key": w.key,
+                                "bucket": w.label,
+                                "left_pct": w.left_now().round(),
+                                "used_pct": (100.0 - w.left_now()).clamp(0.0, 100.0).round(),
+                                "reset_passed": w.reset_passed(),
+                                "resets_at": w.resets_at.map(|t| t.with_timezone(&chrono::Local).format("%a %b %-d %H:%M").to_string()),
+                                "resets_at_unix": w.resets_at.map(|t| t.timestamp()),
+                                "window_secs": w.window_secs(),
+                                "elapsed_pct": w.elapsed_pct(now).map(|x| x.round()),
+                            })
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -236,6 +248,16 @@ impl App {
             let org = (!self.privacy())
                 .then(|| st.profile.org_name.clone())
                 .flatten();
+            let effective_left = st.effective_left().map(|x| x.round());
+            let next_reset = st
+                .binding()
+                .filter(|b| b.0 < 2.0)
+                .and_then(|b| b.2)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%a %b %-d %H:%M")
+                        .to_string()
+                });
             let tabs: usize = self
                 .panes
                 .iter()
@@ -276,11 +298,15 @@ impl App {
                 "assistant": brain == Some(a),
                 "assistant_next": brain.is_none() && want == Some(a),
                 "buckets": buckets,
+                "effective_left_pct": effective_left,
+                "next_reset_that_unblocks": next_reset,
                 "usage_error": usage_error,
                 "integrated": h.integrated(),
                 "can_logout": h.integrated()
                     || (h == crate::harness::Harness::Antigravity
-                        && crate::antigravity::isolated(&c.config_dir())),
+                        && crate::antigravity::isolated(&c.config_dir()))
+                    || (h == crate::harness::Harness::Cursor
+                        && crate::cursor::isolated(&c.config_dir())),
                 "installed": installed,
                 "can_token": claude,
                 "token": token,
@@ -541,8 +567,10 @@ impl App {
         let mut args = json!({"account": a + 1, "name": name});
         let (question, danger) = match op {
             "logout" => {
-                let own = c.harness() == crate::harness::Harness::Antigravity
-                    && crate::antigravity::isolated(&c.config_dir());
+                let own = (c.harness() == crate::harness::Harness::Antigravity
+                    && crate::antigravity::isolated(&c.config_dir()))
+                    || (c.harness() == crate::harness::Harness::Cursor
+                        && crate::cursor::isolated(&c.config_dir()));
                 if !c.harness().integrated() && !own {
                     return Err(format!(
                         "{} keeps its own login; log out in its CLI",

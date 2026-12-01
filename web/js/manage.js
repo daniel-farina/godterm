@@ -6,7 +6,7 @@ import { panes } from './term.js';
 import { acctOf } from './state.js';
 import { ownQuestion, openTabChat } from './chat.js';
 import { emailOf, emailsOn, emailToggle } from './emails.js';
-import { avatarHtml, avatarsOn, setAvatarsOn, pickImage, HARNESS, hbadge } from './avatar.js';
+import { avatarHtml, avatarsOn, setAvatarsOn, pickImage, HARNESS, HCOLOR, hbadge, hlogo } from './avatar.js';
 import { ebvAvailable, ebvShown, ebvOpen, toggleEbv, stopEbv } from './ebv.js';
 
 const say = (r, fallback) => r?.result?.say || r?.say || fallback;
@@ -585,7 +585,7 @@ function usageSheet(t) {
     ...group('Other ' + providerLabel(h0) + ' accounts', others),
     h('div.list', {},
       otherProviders ? li('move', 'Move to another CLI provider', { fn: () => go('move', t, null), hint: 'Handoff', chev: true }) : null,
-      li('users', 'All accounts', { fn: () => { closeSheet(); manageSheet(); }, hint: 'Manage', chev: true })));
+      li('users', 'All accounts & quotas', { fn: () => { closeSheet(); import('./accounts.js').then((m) => m.accountsSheet('quotas')); }, hint: 'Accounts', chev: true })));
 }
 
 const card = (title, right, line, dot) => h('div.lrow', {},
@@ -709,9 +709,27 @@ function browserBody(t, v, paint) {
   const d = v.daemon || {};
   const up = d.state === 'running';
   const doc = v.doctor?.problems || [];
+  const permCard = !profiles.length && v.chrome_profiles_error ? [
+    h('div.lrow', {},
+      h('div.ct', {}, h('span.dot.approval'), h('b', {}, 'Allow Chrome profile access')),
+      h('div.cs', {}, 'Let GodTerm read your Chrome profile names on this Mac so you can pick a profile per tab.'),
+      h('div.acts', {},
+        btn('Allow access', async () => {
+          await act('allow_access', null, 'Check your Mac for the permission prompt')();
+          for (const ms of [1800, 4500]) {
+            setTimeout(async () => {
+              const n = await tool('tab_browser', { tab: t.id, op: 'view' });
+              if (n.ok !== false) paint(n.result || n);
+            }, ms);
+          }
+        }, '.pri'),
+        btn('Privacy Settings', act('privacy_settings', null, 'Opened Privacy & Security')),
+        btn('Check again', act('refresh', null, 'Checked')))),
+  ] : [];
+
   return [[h('div.gl', {}, 'This tab'), h('div.list', {}, mine), note].filter(Boolean), [
-    ...group('Chrome profiles', profRows),
-    profiles.length ? null : h('div.mnote', {}, 'No Chrome profiles found. Is Chrome installed and used once?'),
+    ...group('Chrome profiles', profRows.length ? profRows : permCard),
+    !profiles.length && !v.chrome_profiles_error ? h('div.mnote', {}, 'No Chrome profiles found. Is Chrome installed and used once?') : null,
     ...group('Not matched to a profile', unmatched.map(browserRow)),
     unmatched.length ? h('div.mnote', {}, 'The extension\'s Browser name is free text, so GodTerm cannot always tell which profile a browser is. Pick This is… to tell it.') : null,
     ...group('Connected browsers', matched.map(browserRow)),
@@ -783,7 +801,7 @@ async function jobEditSheet(j) {
   const prompt = h('textarea.f', { rows: 6, placeholder: 'Prompt to send', disabled: cut }, text);
   const sched = full.cron || (full.every_min ? full.every_min + ' minutes' : '');
   const every = h('input', { type: 'text', value: sched, placeholder: 'every: 30 minutes, or cron: 0 9 * * 1-5' });
-  const back = () => (sheetKind === 'manage' ? manageSheet() : closeSheet());
+  const back = () => closeSheet();
   const save = async () => {
     const args = { job: j.id, name: name.value.trim() || j.name };
     if (!cut && prompt.value.trim()) args.prompt = prompt.value.trim();
@@ -824,37 +842,182 @@ function jobsSheet(t) {
     h('div.acts', {}, h('button.btn', { onclick: () => menu(t.id) }, 'Back'), h('button.btn.pri', { onclick: create }, 'Create')));
 }
 
-export function newTabSheet() {
-  const last = store.get('newtab.acct', null);
-  const acct = acctSelect(S.accounts.some((a) => a.account === last) ? last : S.accounts.find((a) => a.available !== false)?.account);
+let ntStyled = false;
+function ensureNtStyle() {
+  if (ntStyled) return;
+  ntStyled = true;
+  document.head.append(h('style', {}, `
+.nt-wrap{display:flex;flex-direction:column;gap:14px}
+.nt-sec{display:flex;flex-direction:column;gap:8px}
+.nt-shead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.nt-slbl{font-size:11.5px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--dim)}
+.nt-link{border:0;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);font-size:12px;font-weight:600;padding:5px 10px;border-radius:999px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:background .14s}
+.nt-link:hover{background:color-mix(in srgb,var(--accent) 20%,transparent)}
+.nt-pstrip{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:7px}
+.nt-pcard{display:flex;align-items:center;gap:9px;padding:9px 11px;border-radius:11px;border:1px solid color-mix(in srgb,var(--line) 65%,transparent);background:color-mix(in srgb,var(--bg) 68%,var(--panel));color:var(--text);text-align:left;cursor:pointer;transition:background .14s,border-color .14s}
+.nt-pcard:hover{background:color-mix(in srgb,var(--hc) 8%,var(--panel2))}
+.nt-pcard.on{background:color-mix(in srgb,var(--hc) 16%,var(--panel2));border-color:color-mix(in srgb,var(--hc) 52%,var(--line))}
+.nt-pcard.empty{opacity:.68}
+.nt-pic{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:color-mix(in srgb,var(--hc) 16%,var(--panel2));color:var(--hc);flex:none}
+.nt-pic svg{width:15px;height:15px;fill:currentColor;stroke:none}
+.nt-ptxt{display:flex;flex-direction:column;min-width:0;gap:1px}
+.nt-ptxt b{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nt-ptxt small{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nt-alist{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr));gap:7px}
+.nt-acard{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:11px;border:1px solid color-mix(in srgb,var(--line) 60%,transparent);background:color-mix(in srgb,var(--bg) 65%,var(--panel));color:var(--text);text-align:left;cursor:pointer;transition:background .14s,border-color .14s}
+.nt-acard:hover:not(.off){background:var(--panel2)}
+.nt-acard.on{background:color-mix(in srgb,var(--accent) 13%,var(--panel2));border-color:color-mix(in srgb,var(--accent) 52%,var(--line))}
+.nt-acard.off{opacity:.58;cursor:default}
+.nt-amain{display:flex;flex-direction:column;min-width:0;gap:2px}
+.nt-amain b{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nt-amain small{font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nt-art{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none}
+.nt-apct{font-size:11.5px;font-variant-numeric:tabular-nums;color:var(--dim);font-weight:600}
+.nt-acard.on .nt-apct{color:var(--accent)}
+.nt-grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+`));
+}
+
+export function newTabSheet(presetHarness = null) {
+  ensureNtStyle();
+  const PROV_ORDER = ['claude', 'grok', 'antigravity', 'cursor', 'codex', 'opencode'];
+  const usable = (a) => a.available !== false && a.logged_in !== false;
+  const lastAcctId = store.get('newtab.acct', null);
+  const initialAcct = (presetHarness ? S.accounts.find((a) => (a.harness || 'claude') === presetHarness && usable(a)) : null)
+    || S.accounts.find((a) => a.account === lastAcctId && usable(a))
+    || S.accounts.find(usable)
+    || S.accounts[0];
+
+  let curProv = presetHarness || initialAcct?.harness || 'claude';
+  let selAcct = initialAcct?.account ?? null;
+
+  const pickBestForProv = (prov) => {
+    const list = S.accounts.filter((a) => (a.harness || 'claude') === prov);
+    const live = list.filter(usable).sort((a, b) => ((b.effective_left_pct ?? b.five_hour_left_pct ?? 50) - (a.effective_left_pct ?? a.five_hour_left_pct ?? 50)));
+    return (live[0] || list[0])?.account ?? null;
+  };
+  if (selAcct == null || (S.accounts.find((a) => a.account === selAcct)?.harness || 'claude') !== curProv) {
+    selAcct = pickBestForProv(curProv);
+  }
+
+  const openManageProviders = (prov = null) => {
+    closeSheet();
+    import('./accounts.js').then((m) => m.accountsSheet(prov));
+  };
+
+  const provBox = h('div.nt-pstrip');
+  const acctBox = h('div.nt-alist');
+  const addProvBtn = h('button.nt-link', { type: 'button', style: 'background:transparent;padding:2px 6px', onclick: () => openManageProviders(curProv) });
+  let submitBtn = null;
+
+  const paintPicker = () => {
+    addProvBtn.textContent = `+ Add ${HARNESS[curProv] || curProv} account`;
+    const sortedProvs = [...PROV_ORDER].sort((a, b) => {
+      const ca = S.accounts.some((x) => (x.harness || 'claude') === a) ? 0 : 1;
+      const cb = S.accounts.some((x) => (x.harness || 'claude') === b) ? 0 : 1;
+      return ca - cb || PROV_ORDER.indexOf(a) - PROV_ORDER.indexOf(b);
+    });
+    provBox.replaceChildren(...sortedProvs.map((id) => {
+      const list = S.accounts.filter((a) => (a.harness || 'claude') === id);
+      const rdy = list.filter(usable).length;
+      const hc = HCOLOR[id] || '#9d9a92';
+      const sub = !list.length ? '+ Set up' : rdy ? `${rdy} ready` : `${list.length} signed out`;
+      return h('button.nt-pcard' + (id === curProv ? '.on' : '') + (!list.length ? '.empty' : ''), {
+        type: 'button',
+        style: `--hc:${hc}`,
+        onclick: () => {
+          if (!list.length) return openManageProviders(id);
+          curProv = id;
+          selAcct = pickBestForProv(id);
+          paintPicker();
+        },
+      },
+      h('span.nt-pic', { html: hlogo(id) }),
+      h('span.nt-ptxt', {}, h('b', {}, HARNESS[id] || id), h('small', {}, sub)));
+    }));
+
+    const list = S.accounts.filter((a) => (a.harness || 'claude') === curProv);
+    if (!list.length) {
+      acctBox.replaceChildren(h('div.lrow', {},
+        h('div.cs', {}, `No ${HARNESS[curProv] || curProv} accounts configured yet.`),
+        h('div.acts', {}, h('button.btn.sm.pri', { type: 'button', onclick: () => openManageProviders(curProv) }, `+ Add ${HARNESS[curProv] || curProv} account`))));
+    } else {
+      acctBox.replaceChildren(...list.map((a) => {
+        const ok = usable(a);
+        const on = ok && a.account === selAcct;
+        const left = a.effective_left_pct ?? a.five_hour_left_pct;
+        const sub = emailOf(a) || (a.logged_in === false ? 'Signed out' : a.available === false ? 'Out of quota' : 'Ready');
+        return h('div.nt-acard' + (on ? '.on' : '') + (!ok ? '.off' : ''), {
+          role: ok ? 'button' : undefined,
+          tabindex: ok ? 0 : -1,
+          onclick: () => { if (!ok) return; selAcct = a.account; paintPicker(); },
+          onkeydown: (e) => { if (ok && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selAcct = a.account; paintPicker(); } },
+        },
+        h('div.nt-amain', {}, h('b', {}, a.label), h('small', {}, sub)),
+        h('div.nt-art', {},
+          !ok
+            ? h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); openManageProviders(curProv); } }, a.logged_in === false ? 'Sign in' : 'Manage')
+            : h('span.nt-apct', {}, left != null ? `${left}% left` : 'Ready')));
+      }));
+    }
+    if (submitBtn) submitBtn.disabled = selAcct == null || !usable(S.accounts.find((a) => a.account === selAcct) || {});
+  };
+
   const dl = h('datalist', { id: 'folders' }, [...new Set(S.tabs.map((t) => t.folder).filter(Boolean))].map((f) => h('option', { value: f })));
-  const dir = h('input', { type: 'text', placeholder: '~/project or a recent project name', list: 'folders', autocapitalize: 'off', spellcheck: 'false' });
-  const name = h('input', { type: 'text', placeholder: 'Or a task name: makes a new folder' });
-  const prompt = h('textarea.f', { rows: 3, placeholder: 'Optional first prompt' });
+  const dir = h('input', { type: 'text', placeholder: '~/project or pick a recent folder below', list: 'folders', autocapitalize: 'off', spellcheck: 'false' });
+  const name = h('input', { type: 'text', placeholder: 'Optional tab title (or new folder name)' });
+  const prompt = h('textarea.f', { rows: 3, placeholder: 'Optional first prompt to start working right away (Cmd+Enter to launch)' });
 
   const count = new Map();
   for (const t of S.tabs) if (t.folder) count.set(t.folder, (count.get(t.folder) || 0) + 1);
   const lastDir = store.get('newtab.dir', null);
   const recent = [...count.keys()].sort((a, b) => (b === lastDir) - (a === lastDir) || count.get(b) - count.get(a)).slice(0, 8);
   const chips = recent.length ? h('div.chips.dirs', {}, recent.map((f) => h('button.chip', { type: 'button', title: f, onclick: () => {
-    dir.value = f;
-    for (const c of chips.children) c.classList.toggle('on', c.title === f);
+    dir.value = dir.value === f ? '' : f;
+    for (const c of chips.children) c.classList.toggle('on', c.title === dir.value);
   } }, f.replace(/\/+$/, '').split('/').pop() || f))) : null;
+
   const go = async () => {
-    store.set('newtab.acct', +acct.value);
+    if (selAcct == null) return toast('Choose a signed-in account first', 'warn');
+    store.set('newtab.acct', +selAcct);
     if (dir.value.trim()) store.set('newtab.dir', dir.value.trim());
-    const args = { account: +acct.value };
+    const args = { account: +selAcct };
     if (dir.value.trim()) args.dir = dir.value.trim();
     if (name.value.trim()) args.name = name.value.trim();
     if (prompt.value.trim()) args.prompt = prompt.value.trim();
     closeSheet();
-    toast('Opening a tab...', 'info');
+    toast('Opening tab...', 'info');
     const r = await run('open_tab', args, 'Tab opened');
     const id = r?.result?.tab || r?.result?.tab_id || r?.result?.tabs?.[0];
     if (id) setTimeout(() => panes.show(idOf(id)), 300);
   };
-  const form = h('div.newtab', {}, field('Account', acct), field('Folder', dir), chips, dl, field('Name', name), field('Prompt', prompt),
-    h('div.acts', {}, h('button.btn', { onclick: closeSheet }, 'Cancel'), h('button.btn.pri', { onclick: go }, 'Open tab')));
+
+  prompt.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); go(); } });
+  dir.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+
+  submitBtn = h('button.btn.pri', { type: 'button', onclick: go }, 'Open tab');
+  paintPicker();
+
+  const form = h('div.newtab.nt-wrap', {},
+    h('div.nt-sec', {},
+      h('div.nt-shead', {},
+        h('span.nt-slbl', {}, 'Provider'),
+        h('button.nt-link', { type: 'button', onclick: () => openManageProviders(null) }, 'Manage providers & accounts ›')),
+      provBox),
+    h('div.nt-sec', {},
+      h('div.nt-shead', {},
+        h('span.nt-slbl', {}, 'Account'),
+        addProvBtn),
+      acctBox),
+    h('div.nt-grid2', {},
+      field('Project folder', dir),
+      field('Tab name (optional)', name)),
+    chips,
+    dl,
+    field('First prompt (optional)', prompt),
+    h('div.acts', {}, h('button.btn', { type: 'button', onclick: closeSheet }, 'Cancel'), submitBtn));
+
   const existing = h('div.newtab', { hidden: true });
   const modes = h('span.seg.st-seg.nt-seg', { role: 'group', 'aria-label': 'New or existing' });
   const mode = async (m) => {
@@ -866,67 +1029,84 @@ export function newTabSheet() {
       existing.append(lostSessions());
     }
   };
-  for (const [m, l] of [['new', 'New tab'], ['old', 'Existing sessions']]) modes.append(h('button', { type: 'button', 'data-m': m, 'aria-pressed': String(m === 'new'), onclick: () => mode(m) }, l));
-  openSheet({ kind: 'newtab', tall: true }, title('New tab'), modes, form, existing);
+  for (const [m, l] of [['new', 'New session'], ['old', 'Resume existing']]) modes.append(h('button', { type: 'button', 'data-m': m, 'aria-pressed': String(m === 'new'), onclick: () => mode(m) }, l));
+  openSheet({ kind: 'newtab', tall: true, wide: true }, title('New tab'), modes, form, existing);
+}
+
+function paceInfo(b) {
+  if (b.left_pct == null || b.elapsed_pct == null || b.reset_passed) return null;
+  const elapsed = Math.max(0, Math.min(100, b.elapsed_pct));
+  const used = Math.max(0, Math.min(100, b.used_pct ?? (100 - b.left_pct)));
+  const tickLeft = Math.max(2, Math.min(98, 100 - elapsed));
+  let proj = null;
+  if (elapsed >= 6 && used >= 2) {
+    proj = Math.min(999, Math.round((used / elapsed) * 100));
+  }
+  return { tickLeft, proj, hot: proj != null && proj >= 100 };
+}
+
+function usageHero(accounts) {
+  if (accounts.length < 2) return null;
+  const ready = accounts.filter((a) => a.available !== false && a.logged_in !== false).length;
+  const pooled = accounts.reduce((sum, a) => {
+    const l = a.effective_left_pct ?? a.five_hour_left_pct;
+    return sum + (l != null ? Math.max(0, Math.min(100, l)) : 0);
+  }, 0);
+  const measured = accounts.filter((a) => (a.effective_left_pct ?? a.five_hour_left_pct) != null).length;
+  const providers = new Set(accounts.map((a) => a.harness || 'claude')).size;
+  const busy = (S.tabs || []).filter((t) => t.state === 'working' || t.busy).length;
+  return h('div.u-hero', {},
+    h('div.u-stat', {}, h('b', {}, `${ready}/${accounts.length}`), h('span', {}, 'accounts ready')),
+    measured ? h('div.u-stat', {}, h('b', {}, `${Math.round(pooled)}%`), h('span', {}, 'pooled headroom')) : null,
+    h('div.u-stat', {}, h('b', {}, `${providers}`), h('span', {}, providers === 1 ? 'provider' : 'providers')),
+    h('div.u-stat', {}, h('b', {}, `${busy}`), h('span', {}, 'working now')));
 }
 
 export function usageCards(only) {
-  return S.accounts.filter((a) => !only || only(a)).map((a) => {
+  const list = S.accounts.filter((a) => !only || only(a));
+  const cards = [];
+  if (!only) {
+    const hero = usageHero(list);
+    if (hero) cards.push(hero);
+  }
+  for (const a of list) {
     const buckets = a.buckets?.length ? a.buckets : [
       a.five_hour_left_pct != null && { bucket: '5 hour', left_pct: a.five_hour_left_pct },
       a.week_left_pct != null && { bucket: 'week', left_pct: a.week_left_pct }].filter(Boolean);
-    return h('div.lrow', {}, h('div.ct', {}, h('b', {}, a.label), h('span.cs', {}, [emailOf(a), a.harness, `${a.tabs ?? 0} ${(a.tabs ?? 0) === 1 ? 'tab' : 'tabs'}`, a.assistant_runs_here && 'assistant', a.logged_in === false && 'logged out'].filter(Boolean).join(' · '))),
-      buckets.map((b) => h('div.bar', {}, h('span.bn', {}, b.bucket), h('span.bt', { html: `<i class="${pctClass(b.left_pct)}" style="width:${Math.max(0, Math.min(100, b.left_pct ?? 0))}%"></i>` }),
-        h('span.bv', {}, `${b.left_pct ?? '?'}%${b.resets_at ? ' · ' + b.resets_at.replace(/^\w+ /, '') : ''}`))),
-
+    cards.push(h('div.lrow.u-card', {},
+      h('div.ct', {},
+        h('b.u-name', {}, h('span', { html: hbadge(a.harness || 'claude') }), a.label),
+        h('span.cs', {}, [emailOf(a), HARNESS[a.harness] || a.harness, `${a.tabs ?? 0} ${(a.tabs ?? 0) === 1 ? 'tab' : 'tabs'}`, a.assistant_runs_here && 'assistant', a.logged_in === false && 'logged out'].filter(Boolean).join(' · '))),
+      buckets.map((b) => {
+        const pace = paceInfo(b);
+        const left = Math.max(0, Math.min(100, b.left_pct ?? 0));
+        const tip = pace ? `Pace tick marks target remaining quota (${Math.round(pace.tickLeft)}%) for even burn across this window` : '';
+        return h('div.bar-wrap', {},
+          h('div.bar', {},
+            h('span.bn', {}, b.bucket),
+            h('span.bt', { title: tip, html: `<i class="${pctClass(b.left_pct)}" style="width:${left}%"></i>${pace ? `<em class="pace-tick${pace.hot ? ' hot' : ''}" style="left:${pace.tickLeft.toFixed(1)}%"></em>` : ''}` }),
+            h('span.bv', {}, `${b.left_pct ?? '?'}%${b.resets_at ? ' · ' + b.resets_at.replace(/^\w+ /, '') : ''}`)),
+          pace?.proj != null ? h('div.pace-row', {},
+            h('span.pace-pill' + (pace.hot ? '.hot' : ''), {}, `on pace for ${pace.proj}%`),
+            h('span.pace-sub', {}, `${Math.round(b.elapsed_pct)}% through window`)) : null);
+      }),
       a.usage_error && !(a.logged_in === false && /logged/i.test(a.usage_error)) ? h('div.cs', {}, words(a.usage_error)) : null,
-      a.next_reset_that_unblocks ? h('div.cs', {}, 'Unblocks ' + a.next_reset_that_unblocks) : null);
-  });
+      a.next_reset_that_unblocks ? h('div.cs', {}, 'Unblocks ' + a.next_reset_that_unblocks) : null));
+  }
+  return cards;
 }
 
-const VOICE = { off: 'Voice off', push: 'Push to talk', wake: 'Wake word', open: 'Open mic' };
-function modesCard() {
-  const f = S.mode_flags || {};
-  const mode = S.voice?.mode || 'off';
-  const voice = h('select.inl', { 'aria-label': 'Voice' }, Object.entries(VOICE).map(([v, l]) => h('option', { value: v, selected: mode === v }, l)));
-  voice.onchange = () => run('set_mode', { voice: voice.value }, VOICE[voice.value]);
-  const tog = (ic, k, l, on, tip) => li(ic, l, { fn: () => run('set_mode', { [k]: !on }, l + (on ? ' off' : ' on')), hint: on ? 'On' : 'Off', on, tip });
-  const notes = [S.voice?.muted && 'Mic muted', f.direct && 'Talking straight to ' + f.direct, f.brainstorm && 'Brainstorm on', f.updates && 'Update mode on',
-    !f.privacy && (emailsOn() ? 'Emails shown' : 'Emails hidden')].filter(Boolean);
-  return h('div.list', {}, h('label.li', {}, h('span', { html: icon('mic') }), h('span.ll', {}, 'Voice'), voice),
-    tog('leaf', 'memory_saver', 'Memory saver', f.memory_saver, 'Short history, idle background tabs paused, caches dropped'),
-    tog('privacy', 'privacy', 'Privacy', f.privacy, 'Hide email addresses'),
-    li('memory', 'Free memory now', { fn: () => run('set_mode', { free_memory: true }, 'Freed memory'), tip: 'Pause idle background tabs and drop caches' }),
-    li('newchat', 'New conversation', { fn: () => run('set_mode', { new_conversation: true }, 'New conversation'), tip: 'The assistant starts over after this turn' }),
-    notes.length ? h('div.lrow', {}, h('div.cs', {}, notes.join(' · '))) : null);
-}
-
-function closedCards() {
+export function closedCards() {
   return (S.closed || []).map((c) => h('div.lrow', {}, h('div.ct', {}, h('b', {}, c.tab), h('span.cs', {}, c.account || '')),
     h('div.cs', { style: 'overflow-wrap:anywhere' }, String(c.cwd || '').replace(/^\/Users\/[^/]+/, '~')),
     h('div.acts', {}, h('button.btn.sm', { onclick: () => run('reopen_closed', { index: c.index }, 'Reopening') }, 'Reopen'))));
 }
 
 const BY = { web: 'from the web app', user: 'by you', assistant: 'by the assistant' };
-function archivedCards() {
+export function archivedCards() {
   return (S.archived?.recent || []).map((a) => h('div.lrow', {}, h('div.ct', {}, h('b', {}, a.name), h('span.cs', {}, [a.account_label, a.archived && [a.archived, BY[a.by] || (a.by ? 'by ' + a.by : '')].filter(Boolean).join(' ')].filter(Boolean).join(' · '))),
     h('div.cs', {}, a.folder || ''),
     h('div.acts', {}, h('button.btn.sm', { onclick: () => run('restore_archived', { id: a.id }, 'Restoring') }, 'Restore'))));
-}
-
-export function manageSheet() {
-  const L = (rows, empty) => (rows.length ? h('div.list', {}, rows) : empty ? h('div.mnote', { style: 'padding:0 4px' }, empty) : null);
-  const paint = () => [title('Manage'), h('div.gl', {}, 'Usage'), L(usageCards()),
-    h('div.list', {}, li('users', 'Accounts and logins', { fn: () => import('./accounts.js').then((m) => m.accountsSheet()), hint: 'log in, add, tokens', chev: true }),
-      li('apps', 'Apps', { fn: () => import('./apps.js').then((m) => m.appsSheet()), hint: 'everything built here', chev: true }),
-      li('route', 'Routes', { fn: () => import('./route.js').then((m) => m.routesSheet()), hint: 'proxy per tab', chev: true })),
-    h('div.gl', {}, `Jobs${S.jobs?.next ? ' · next ' + S.jobs.next : ''}`), L(jobRows(), 'No jobs'),
-    h('div.gl', {}, 'Loops'), L(loopRows(), 'No loops'),
-    h('div.gl', {}, 'Modes'), modesCard(),
-    ...(S.closed?.length ? [h('div.gl', {}, 'Recently closed'), L(closedCards())] : []),
-    ...(S.archived?.recent?.length ? [h('div.gl', {}, `Archived${S.archived.count > S.archived.recent.length ? ' · ' + S.archived.count + ' in all' : ''}`), L(archivedCards())] : []),
-    h('div.list', {}, li('gear', 'Settings', { fn: () => import('./settings.js').then((m) => m.settingsSheet()), hint: 'this browser, voice, GodTerm', chev: true }))];
-  openSheet({ kind: 'manage', tall: true }, ...paint());
 }
 
 export function loopsAllSheet() {
@@ -947,11 +1127,6 @@ on('state', () => {
   if ((sheetKind === 'loopsall' || sheetKind === 'jobsall') && !$('#sheet-body').contains(document.activeElement)) {
     const top = $('#sheet-body').scrollTop;
     (sheetKind === 'loopsall' ? loopsAllSheet : jobsAllSheet)();
-    $('#sheet-body').scrollTop = top;
-  }
-  if (sheetKind === 'manage' && !$('#sheet-body').contains(document.activeElement)) {
-    const top = $('#sheet-body').scrollTop;
-    manageSheet();
     $('#sheet-body').scrollTop = top;
   }
 });

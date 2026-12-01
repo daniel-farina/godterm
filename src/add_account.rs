@@ -11,7 +11,7 @@ pub const AGENTS: [(&str, &str, &str); 6] = [
     ("claude", "Claude Code", "Anthropic subscription login"),
     ("grok", "Grok Build", "xAI Grok Build login"),
     ("codex", "Codex CLI", "A login for each account"),
-    ("cursor", "Cursor CLI", "Shared login on this machine"),
+    ("cursor", "Cursor CLI", "A login for each account"),
     (
         "antigravity",
         "Antigravity CLI",

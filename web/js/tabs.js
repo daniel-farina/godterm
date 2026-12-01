@@ -2,7 +2,7 @@ import { $, h, esc, on, emit, store, icon, isDesk, pctClass, debounce, hscroll, 
 import { S } from './state.js';
 import { emailOf } from './emails.js';
 import { panes } from './term.js';
-import { HARNESS, harnessOf, hbadge, avatarHtml, avatarsOn } from './avatar.js';
+import { HARNESS, HCOLOR, HGLYPH, hlogo, harnessOf, hbadge, avatarHtml, avatarsOn } from './avatar.js';
 import { findText, foundHtml, foundClick, onFound, foundNone } from './find.js';
 import { waitWords, needsOk } from './asks.js';
 
@@ -14,6 +14,7 @@ const WAIT = new Set(['approval', 'waiting', 'blocked', 'confirm']);
 let chip = store.get('chip', 'all');
 let sort = store.get('tsort', 'pos');
 let grp = store.get('tgroup', 'account');
+let hfilter = new Set();
 let q = '';
 let tabActions = () => {};
 export const setTabActions = (fn) => (tabActions = fn);
@@ -36,11 +37,12 @@ function fuzzy(hay, needle) {
 const waits = (t) => WAIT.has(t.state) || WAIT.has(t.label) || needsOk(t);
 
 function keep(t) {
+  if (hfilter.size && !hfilter.has(harnessOf(t))) return false;
   if (chip === 'busy' && !(BUSY.has(t.state) || t.busy)) return false;
   if (chip === 'wait' && !waits(t)) return false;
   if (chip === 'ready' && t.state !== 'ready') return false;
   if (chip === 'pinned' && !t.pinned) return false;
-  if (q && !fuzzy([t.name, t.folder, t.account_label, t.id, t.group, t.model, t.label].filter(Boolean).join(' '), q)) return false;
+  if (q && !fuzzy([t.name, t.folder, t.account_label, t.id, t.group, t.model, t.label, t.preview].filter(Boolean).join(' '), q)) return false;
   return true;
 }
 
@@ -136,21 +138,82 @@ function render() {
       html += `<div class="acct"><span class="an" title="${esc(g.label)}">${esc(g.label)}</span><span>${g.tabs.length}</span></div>`;
     }
     for (const t of g.tabs) {
+      const need = needsOk(t);
+      const qn = t.queued_prompts || 0;
+      const meta = sub(t);
+      const prev = !need && t.preview ? t.preview : '';
       html += `<div class="row${shown.has(t.id) ? ' on' : ''}${av ? ' hasav' : ''}${tcOf(t) ? ' tc" style="' + tcStyle(t) : ''}" role="listitem" tabindex="0" aria-current="${shown.has(t.id)}" data-id="${esc(t.id)}" draggable="${isDesk()}">` +
-        `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t))}${esc(t.name)}${t.pinned ? ' <span class="pin">pinned</span>' : ''}${t.git_warn ? ` <span class="gitw" style="color:var(--warn)" title="Git: ${esc(t.git_warn)}">⚠</span>` : ''}</span>` +
-        `<span class="s${needsOk(t) ? ' need' : ''}">${t.route ? `<span class="rtb" data-s="${t.route.state === 'on' || t.route.state === 'idle' ? 'on' : 'warn'}" title="${esc(t.route.detail || 'Routed via ' + t.route.name)}">via ${esc(t.route.name)}</span> ` : ''}${esc(sub(t))}</span></span>${indicators(t)}<button class="ib ar" data-arch="1" aria-label="${!t.running && !t.session_id ? 'Remove empty tab ' : 'Archive '}${esc(t.name)}" title="${!t.running && !t.session_id ? 'Remove empty tab' : 'Archive (undo for 5 s)'}">${icon(!t.running && !t.session_id ? 'x' : 'archive')}</button><button class="ib" data-act="1" aria-label="Tab actions" title="Tab actions">${icon('dots')}</button></div>`;
+        `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t))}${esc(t.name)}${t.pinned ? ' <span class="pin">pinned</span>' : ''}${need ? ' <span class="need-q" title="Needs your input">?</span>' : ''}${qn > 0 ? ` <span class="q-pill" title="${qn} queued prompt${qn > 1 ? 's' : ''}">+${qn}</span>` : ''}${t.git_warn ? ` <span class="gitw" style="color:var(--warn)" title="Git: ${esc(t.git_warn)}">⚠</span>` : ''}</span>` +
+        `<span class="s${need ? ' need' : ''}">${t.route ? `<span class="rtb" data-s="${t.route.state === 'on' || t.route.state === 'idle' ? 'on' : 'warn'}" title="${esc(t.route.detail || 'Routed via ' + t.route.name)}">via ${esc(t.route.name)}</span> ` : ''}${prev ? `<span class="prev" title="${esc(prev)}">${esc(prev)}</span>` : esc(meta)}</span>${prev && meta ? `<span class="s s-meta">${esc(meta)}</span>` : ''}</span>${indicators(t)}<button class="ib ar" data-arch="1" aria-label="${!t.running && !t.session_id ? 'Remove empty tab ' : 'Archive '}${esc(t.name)}" title="${!t.running && !t.session_id ? 'Remove empty tab' : 'Archive (undo for 5 s)'}">${icon(!t.running && !t.session_id ? 'x' : 'archive')}</button><button class="ib" data-act="1" aria-label="Tab actions" title="Tab actions">${icon('dots')}</button></div>`;
     }
   }
 
   if (q && !open.length && foundNone()) html = `<div class="empty">Nothing matches "${esc(q)}": no open tab, archived tab or other session</div>`;
   else {
     if (q && !open.length) html += '<div class="empty fnone">No open tab matches</div>';
-    if (!html) html = `<div class="empty">${S.tabs.length ? 'No tab matches' : S.version ? 'No tabs yet: New tab opens one' : 'Connecting to GodTerm...'}</div>`;
+    if (!html) html = `<div class="empty">${S.tabs.length ? (hfilter.size ? `No ${[...hfilter].map((k) => HARNESS[k] || k).join(' / ')} tabs match` : 'No tab matches') : S.version ? 'No tabs yet: New tab opens one' : 'Connecting to GodTerm...'}</div>`;
     html += foundHtml();
   }
+  renderDock();
   if (html === lastHtml) return;
   lastHtml = html;
   list.innerHTML = html;
+}
+
+let lastDock = '';
+function renderDock() {
+  const dock = $('#side-dock');
+  if (!dock) return;
+  const byH = new Map();
+  for (const a of S.accounts || []) {
+    const k = a.harness || 'claude';
+    if (!byH.has(k)) byH.set(k, { key: k, accts: [], tabs: [] });
+    byH.get(k).accts.push(a);
+  }
+  for (const t of S.tabs || []) {
+    const k = harnessOf(t);
+    if (!byH.has(k)) byH.set(k, { key: k, accts: [], tabs: [] });
+    byH.get(k).tabs.push(t);
+  }
+  const items = [...byH.values()];
+  if (items.length === 0) { dock.hidden = true; return; }
+  dock.hidden = false;
+  for (const k of [...hfilter]) if (!byH.has(k)) hfilter.delete(k);
+  const C = 2 * Math.PI * 16; // r=16 circumference ~100.53
+  let html = '';
+  const filtering = hfilter.size > 0;
+  if (items.length > 1) {
+    const allOn = !filtering;
+    const totalTabs = (S.tabs || []).length;
+    const anyNeed = (S.tabs || []).some(waits);
+    const anyBusy = (S.tabs || []).some((t) => BUSY.has(t.state) || t.busy);
+    const allTip = `All providers · ${totalTabs} ${totalTabs === 1 ? 'tab' : 'tabs'} (show every provider)`;
+    html += `<button type="button" class="dock-ring dock-all${allOn ? ' on' : ''}${anyBusy ? ' busy' : ''}${anyNeed ? ' need' : ''}" data-h="" style="--hc:var(--text)" aria-pressed="${allOn}" title="${esc(allTip)}" aria-label="${esc(allTip)}">` +
+      `<svg class="dr-svg" viewBox="0 0 38 38" aria-hidden="true"><circle class="dr-bg" cx="19" cy="19" r="16"/></svg>` +
+      `<svg class="dr-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>` +
+      `${anyNeed && !allOn ? '<i class="dr-dot"></i>' : ''}</button>`;
+  }
+  for (const it of items) {
+    const k = it.key;
+    const col = HCOLOR[k] || 'var(--accent)';
+    const lefts = it.accts.map((a) => a.effective_left_pct ?? a.five_hour_left_pct).filter((x) => x != null);
+    const best = lefts.length ? Math.max(...lefts) : null;
+    const pct = best != null ? Math.max(0, Math.min(100, best)) : 100;
+    const busy = it.tabs.some((t) => BUSY.has(t.state) || t.busy);
+    const need = it.tabs.some(waits);
+    const on = hfilter.has(k);
+    const dim = filtering && !on;
+    const dash = ((100 - pct) / 100) * C;
+    const tip = `${HARNESS[k] || k} · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}${best != null ? ` · ${best}% best left` : ''}${need ? ' · needs input' : busy ? ' · working' : ''} (click to focus, Shift/⌘-click to multi-select, right-click for actions)`;
+    const mark = hlogo(k) || `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">${HGLYPH[k] || '<circle cx="12" cy="12" r="5"/>'}</svg>`;
+    html += `<button type="button" class="dock-ring${on ? ' on' : ''}${dim ? ' dim' : ''}${busy ? ' busy' : ''}${need ? ' need' : ''}${best != null && best < 15 ? ' low' : ''}" data-h="${esc(k)}" style="--hc:${col}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">` +
+      `<svg class="dr-svg" viewBox="0 0 38 38" aria-hidden="true"><circle class="dr-bg" cx="19" cy="19" r="16"/><circle class="dr-arc" cx="19" cy="19" r="16" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${dash.toFixed(1)}"/></svg>` +
+      `<span class="dr-ic" aria-hidden="true">${mark}</span>` +
+      `${need ? '<i class="dr-dot"></i>' : ''}</button>`;
+  }
+  if (html === lastDock) return;
+  lastDock = html;
+  dock.innerHTML = html;
 }
 export const renderTabs = () => { if (dirty || seen()) render(); };
 
@@ -211,6 +274,51 @@ export function initTabs() {
   on('asks', render);
   on('emails', () => { for (const e of document.querySelectorAll('#list .em')) e.remove(); lastHtml = ''; });
   on('focus', render);
+  const dock = $('#side-dock');
+  if (dock) {
+    dock.addEventListener('click', (e) => {
+      const b = e.target.closest('.dock-ring');
+      if (!b) return;
+      const k = b.dataset.h || '';
+      if (!k) {
+        hfilter.clear();
+      } else if (e.metaKey || e.ctrlKey || e.shiftKey) {
+        if (hfilter.has(k)) hfilter.delete(k);
+        else hfilter.add(k);
+      } else if (hfilter.size === 1 && hfilter.has(k)) {
+        hfilter.clear();
+      } else {
+        hfilter = new Set([k]);
+      }
+      render();
+    });
+    dock.addEventListener('contextmenu', async (e) => {
+      const b = e.target.closest('.dock-ring');
+      if (!b || !b.dataset.h) return;
+      e.preventDefault();
+      const k = b.dataset.h;
+      const r = b.getBoundingClientRect();
+      const [{ openMenu, closeSheet }, { newTabSheet }, { accountsSheet }] = await Promise.all([
+        import('./sheet.js'),
+        import('./manage.js'),
+        import('./accounts.js'),
+      ]);
+      const onlyK = hfilter.size === 1 && hfilter.has(k);
+      openMenu({ x: r.left, y: r.top - 8, up: true }, h('div.mbody.slide', {},
+        h('div.mhead', {}, h('div.mt', {}, HARNESS[k] || k)),
+        h('div.list', {},
+          h('button.li', { type: 'button', onclick: () => { closeSheet(); if (onlyK) hfilter.clear(); else hfilter = new Set([k]); render(); } },
+            h('span.ll', {}, onlyK ? 'Show all providers' : `Only ${HARNESS[k] || k}`)),
+          h('button.li', { type: 'button', onclick: () => { closeSheet(); if (hfilter.has(k)) hfilter.delete(k); else hfilter.add(k); render(); } },
+            h('span.ll', {}, hfilter.has(k) ? `Hide ${HARNESS[k] || k} from filter` : `Add ${HARNESS[k] || k} to filter`)),
+          h('button.li', { type: 'button', onclick: () => { closeSheet(); accountsSheet(k); } },
+            h('span.ll', {}, `Manage ${HARNESS[k] || k} accounts`)),
+          h('button.li', { type: 'button', onclick: () => { closeSheet(); newTabSheet(k); } },
+            h('span.ll', {}, `New ${HARNESS[k] || k} tab`)),
+          h('button.li', { type: 'button', onclick: () => { closeSheet(); accountsSheet('quotas'); } },
+            h('span.ll', {}, 'All Usage & Quotas')))));
+    });
+  }
 }
 
 function indicators(t) {

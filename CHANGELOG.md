@@ -7,6 +7,26 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-02
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Native macOS `WKWebView` desktop app (`GodTerm.app`)**: launches as a standalone macOS app with zero Chrome extensions or browser chrome, integrated traffic lights in the 44px header, native menus (`Cmd+C/V/R/Shift+R/0/=/-`), file picker, mic permissions, external browser handoff, and `godterm://` deep-link support — while keeping the local/remote web app live on `127.0.0.1:7878`.
+- **Cursor CLI (`cursor-agent`) first-class support**: isolated account sign-in, session indexing from `.cursor/chats` and `.cursor/projects`, SQLite transcript reading, cross-provider handoff, and live session tracking.
+- **All 6 CLI providers for Assistant**: Assistant now supports Claude, Grok (using your signed-in Grok accounts first), Antigravity (`agy`), Cursor (`cursor-agent`), Codex (`codex`), and OpenCode (`opencode`), with an interactive Provider · Account · Model picker right in the Assistant header and in Settings → Assistant.
+- **Redesigned Settings & Live Theme Studio**: categorized sidebar navigation with instant search and 10 curated dark & light color palettes with live preview.
+- **Provider-first Accounts & New Tab modals**: visual provider cards with logos, `Providers` / `All quotas` toggle in Accounts & Usage, and a redesigned New Tab modal with inline provider management CTAs and recent folder pills.
+- **BrowserSkill Chrome profile access flow**: clean `Allow Chrome profile access` card with native `GodTerm.app` permission prompt trigger (`Allow access`, `Privacy Settings`, `Check again`).
+
+### Changed
+- Collapsed the desktop top bar into a single 44px row and removed the redundant `Manage` modal (moving Proxy Routes, Memory Saver, and Closed/Archived tabs into Settings and Sessions).
+- Toned down UI dividing lines and added Cursor-style hover-only compact scrollbars across the interface.
+- Glowline pills and `Open tab` actions now bring `GodTerm.app` directly to the front and jump to the tab via `godterm://` instead of opening a web browser tab.
+
+### Fixed
+- Assistant no longer fails with `Account X is not logged in` when a pinned account signs out; it automatically falls back to a signed-in account with the most remaining quota (or another signed-in provider).
+
 ## [0.4.1] - 2026-11-30
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

@@ -149,7 +149,8 @@ pub fn settings_for(sec: Section, cfg: &Config) -> Vec<Setting> {
             g("restore_continue_working", "Continue working tabs after a restart", Kind::Toggle, "After a restart, update or crash, tabs that were in the middle of a turn (not idle, not waiting for approval) are resumed and told to continue where they left off, once. Marks older than 30 minutes are ignored."),
             g("auto_restart", "Auto restart crashed tabs", Kind::Toggle, "Restart a tab (resuming its session) when it exits with an error."),
             g("notifications", "Desktop notifications", Kind::Toggle, "Notify when a background tab needs approval or finishes, while the terminal is not in front."),
-            g("glowline.enabled", "Show agent status on Glowline", Kind::Toggle, "Needs the Glowline app for macOS. Shows a pill for every working tab and lights the screen edge when a tab needs you, fails or finishes. Only tab names and states are sent, to this Mac only."),
+            g("glowline.enabled", "Show agent status on Glowline", Kind::Toggle, "Needs the Glowline app for macOS. Shows a clickable pill for every active tab (with per-provider icons, hover previews, and inline approve/deny actions) and lights the screen edge when a tab needs you, fails or finishes."),
+            g("glowline.voice_pill", "Show voice status pill on Glowline", Kind::Toggle, "When Glowline is on, show a menu bar pill whenever GodTerm's microphone is listening or speaking."),
             g("autostart", "Start tabs at launch", Kind::Toggle, "Start sessions in logged in panes when godterm opens."),
             g("update.enabled", "Check for updates", Kind::Toggle, "Look for a new version on GitHub at start and every few hours (Settings > About shows it; Ctrl-a N restarts into it)."),
             g("update.channel", "Update channel", Kind::Choice(&["stable", "prerelease"]), "stable: releases only; prerelease: also release candidates."),
@@ -176,6 +177,7 @@ pub fn settings_for(sec: Section, cfg: &Config) -> Vec<Setting> {
             g("antigravity_bin", "Antigravity CLI binary", Kind::Text, "Path to agy; empty uses PATH."),
             g("opencode_bin", "OpenCode binary", Kind::Text, "Path to opencode; empty uses PATH."),
             g("web.enabled", "Web app", Kind::Toggle, "Serve GodTerm's interface to a browser on 127.0.0.1, and on this Mac's tailnet address (godterm web-url prints the links; tailscale serve gives the https one a phone needs for the mic). Starts or stops at once."),
+            g("web.app_mode", "GodTerm.app launch mode", Kind::Choice(&["auto", "gui", "tui"]), "auto: launch silently as a headless backend and open the GUI when Web app is on (else Terminal TUI). gui: always run headless backend + GUI window with no Terminal window. tui: always open in iTerm/Terminal."),
             g("web.port", "Web app port", Kind::Number { min: 1024, max: 65535, step: 1 }, "The port it serves on 127.0.0.1 (and that tailscale serve proxies). A busy port is tried again every 5 seconds. GODTERM_WEB_PORT or --web-port override it for one run."),
             g("web.tailnet_sign_in", "Tailnet sign in", Kind::Toggle, "Sign in with no token any device logged into this Mac's own tailnet account (and the logins in [web] tailnet_users in config.toml), through tailscale serve or the tailnet address. Other tailnet users and tagged devices are refused. Off: the token link only."),
             g("web.tailnet_ip", "Serve on the tailnet address", Kind::Toggle, "Also listen on this Mac's tailnet IPv4 (plain http, for browsers that cannot resolve *.ts.net). Follows the address when it changes."),
@@ -215,7 +217,7 @@ pub fn settings_for(sec: Section, cfg: &Config) -> Vec<Setting> {
                     hidden: None,
                 };
                 v.push(acc("label", "label", Kind::Text, "Name shown in the pane header and status bar.", false, false));
-                v.push(acc("harness", "harness", Kind::Choice(crate::harness::NAMES), "The coding agent: claude, grok, codex, cursor, antigravity or opencode. Cursor and OpenCode use native shared login stores; each Antigravity account has its own. Restart tabs after a change.", false, false));
+                v.push(acc("harness", "harness", Kind::Choice(crate::harness::NAMES), "The coding agent: claude, grok, codex, cursor, antigravity or opencode. OpenCode uses its shared login store; the rest isolate logins per account. Restart tabs after a change.", false, false));
                 v.push(acc("color", "color", Kind::Choice(&crate::theme::ROTATION), "Accent color of the account.", false, false));
                 v.push(acc("cwd", "default folder", Kind::Text, "Folder new tabs of this account start in.", false, false));
                 v.push(acc("new_tab_base", "new tab base", Kind::Text, "Base folder for this account's new tabs.", true, false));
@@ -1165,13 +1167,20 @@ fn voice_rows(cfg: &Config, all: bool) -> Vec<Setting> {
 }
 
 fn assistant_rows(cfg: &Config, all: bool) -> Vec<Setting> {
+    let cur_prov = crate::providers::by_id(&cfg.assistant.provider);
+    let eff_h = crate::providers::effective_harness(cur_prov);
     let mut accts = vec!["best".to_string()];
-    accts.extend(cfg.accounts.iter().map(|a| a.name.clone()));
+    accts.extend(
+        cfg.accounts
+            .iter()
+            .filter(|a| eff_h.is_none_or(|h| a.harness() == h))
+            .map(|a| a.name.clone()),
+    );
     let on = cfg.assistant.mode != "off";
     let why = "the assistant is on";
     let mut r = Rows::new(all);
     r.group("Assistant");
-    r.when(on, why, g("assistant.provider", "Provider", Kind::Choice(&["claude", "grok"]), "Which model provider runs the assistant: claude (on one of your Claude accounts) or grok (its own Grok login, never your Grok accounts). The conversation carries over when you switch."));
+    r.when(on, why, g("assistant.provider", "Provider", Kind::Choice(crate::providers::PROVIDER_IDS), "Which CLI provider runs the assistant (claude, grok, antigravity, cursor, codex, or opencode), using your signed-in accounts. Conversation context carries over when you switch."));
     r.when(on, why, g("assistant.panel", "Panel", Kind::Choice(&["docked", "overlay", "auto"]), "docked: beside the panes, which make room; overlay: floats over the right side and the panes keep their size; auto: docked while every pane keeps about 80 columns, otherwise overlay."));
     r.when(on, why, g("assistant.panel_width", "Panel width (columns)", Kind::Number { min: 0, max: 200, step: 8 }, "0: automatic (half the screen, 44 to 76 columns). Otherwise kept between 36 and what leaves the panes 40 columns. The < > carets in its title, Ctrl-a { and }, or a drag on its left edge set it too."));
     r.when(

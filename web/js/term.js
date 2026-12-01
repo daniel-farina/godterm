@@ -7,6 +7,7 @@ import { paintAvatar } from './avatar.js';
 import { emailOf, setEmailsOn } from './emails.js';
 import { ownTextarea } from './textinput.js';
 import { Ebv, ebvAvailable, ebvShown, toggleEbv } from './ebv.js';
+import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
 
 const THEME = {
@@ -16,6 +17,13 @@ const THEME = {
   brightRed: '#d08f83', brightGreen: '#a4c193', brightYellow: '#d9b884', brightBlue: '#97afc1',
   brightMagenta: '#bba1bd', brightCyan: '#96bdb4', brightWhite: '#eeebe4',
 };
+if (window.gtTheme?.active()?.xterm) Object.assign(THEME, window.gtTheme.active().xterm);
+addEventListener('gt-theme', (e) => {
+  const x = e.detail?.xterm;
+  if (!x) return;
+  Object.assign(THEME, x);
+  for (const p of panes.list) if (p.term) p.term.options.theme = { ...THEME };
+});
 const FONT = 'ui-monospace, "SF Mono", Menlo, "Cascadia Mono", "DejaVu Sans Mono", monospace';
 const MINF = 5, MAXF = 30;
 
@@ -203,6 +211,7 @@ class Pane {
       if (f) { navigator.clipboard?.writeText(f).then(() => toast('Copied ' + f, 'ok'), () => {}); e.stopPropagation(); }
     } });
     this.takeBtn = h('button.ib', { title: 'Take size: resize the tab to this pane', 'data-i': 'max', 'aria-pressed': 'false', onclick: () => this.toggleTake() });
+    this.readerBtn = h('button.ib.rdr-tog', { type: 'button', title: 'Chat view: switch between readable chat transcript and live terminal', 'aria-label': 'Chat view', 'aria-pressed': 'false', 'data-i': 'reader', onclick: () => this.toggleReader() });
     this.ebvBtn = h('button.ib', { type: 'button', hidden: true, title: 'Embedded browser beside the terminal', 'aria-label': 'Embedded browser', 'aria-pressed': 'false', 'data-i': 'globe', onclick: () => toggleEbv(this.id) });
     this.shBtn = h('button.ib.sh', { type: 'button', hidden: true, 'data-i': 'shieldalert', onclick: (e) => { e.stopPropagation(); sharingSheet(this.id); } });
     this.rt = h('button.rt-b', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('routemenu', this.id, { x: r.left, y: r.bottom + 4 }); } });
@@ -210,7 +219,7 @@ class Pane {
       h('button.ib.zb', { title: 'Smaller font', onclick: () => this.zoom(-1) }, 'A-'),
       h('button.ib.zb', { title: 'Larger font', onclick: () => this.zoom(1) }, 'A+'),
       h('button.ib.zb', { title: 'Back to this device\'s font size (smaller when the tab does not fit)', onclick: () => this.zoom(0) }, 'Fit'),
-      this.takeBtn, this.ebvBtn,
+      this.readerBtn, this.takeBtn, this.ebvBtn,
       h('button.ib', { title: 'Tab options', 'data-i': 'dots', onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('tabmenu', this.id, { x: r.right - 320, y: r.bottom + 4 }); } }));
     this.host = h('div.xt');
 
@@ -230,7 +239,8 @@ class Pane {
       this.fzSize,
       h('button', { type: 'button', 'aria-label': 'Larger text', onclick: (e) => { e.stopPropagation(); this.step(1); } }, 'A+'),
       this.fzFit = h('button.fz-fit', { type: 'button', 'aria-label': 'Fit the text to the screen', onclick: (e) => { e.stopPropagation(); this.step(0); } }, 'Fit'));
-    this.body = h('div.pane-body', {}, this.host, this.msg, this.hint, this.fz);
+    this.reader = new Reader(this);
+    this.body = h('div.pane-body', {}, this.host, this.reader.el, this.msg, this.hint, this.fz);
 
     this.lease = h('div.lease-bar', { hidden: true });
     this.ebv = new Ebv(this);
@@ -437,8 +447,17 @@ class Pane {
     this.paintHead();
     if (kept) this.layout();
     this.ebv.sync();
+    this.reader.onTabChange();
 
-    if (typing && !this.host.contains(document.activeElement)) this.term.focus();
+    if (typing && !this.reader.open && !this.host.contains(document.activeElement)) this.term.focus();
+  }
+
+  toggleReader(force) {
+    const next = force != null ? !!force : !this.reader.open;
+    this.reader.setOpen(next);
+    this.el.classList.toggle('reader-on', next);
+    this.readerBtn.setAttribute('aria-pressed', String(next));
+    emit('reader-mode', this, next);
   }
 
   ebvPaint() {
@@ -1246,6 +1265,11 @@ export const panes = {
 
     on('hello', (m) => {
       myClient = m.client;
+      if (window.gtTheme?.active()?.xterm) {
+        Object.assign(THEME, window.gtTheme.active().xterm);
+        for (const p of this.list) if (p.term) p.term.options.theme = { ...THEME };
+        return;
+      }
       const th = m.theme || {};
       if (!th.bg) return;
       Object.assign(THEME, { background: th.bg, foreground: th.fg || THEME.foreground, cursorAccent: th.bg, selectionBackground: th.selection || THEME.selectionBackground });

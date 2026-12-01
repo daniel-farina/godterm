@@ -6,6 +6,7 @@ import { avatarHtml, avatarsOn } from './avatar.js';
 import { openSheet, openMenu, closeSheet, sheetKind } from './sheet.js';
 import { panes } from './term.js';
 import { asks, isGod, askTabs, askWhat, askAge, answerAsk, answered, unanswer } from './asks.js';
+import { paintAssistantPill, openAssistantPicker } from './assistant_ui.js';
 
 const msgs = new Map();
 const MAX = 500;
@@ -609,6 +610,12 @@ function markSaid(text) {
 export function initChat() {
   on('msg:audio_said', (m) => markSaid(m.text || ''));
   $('#b-agear').onclick = () => { store.set('st-sec', 'assistant'); import('./settings.js').then((m) => m.settingsSheet()); };
+  const amodel = $('#b-amodel');
+  if (amodel) {
+    amodel.onclick = () => openAssistantPicker(amodel);
+    paintAssistantPill(amodel);
+    on('state', () => paintAssistantPill(amodel));
+  }
   on('msg:audio_stop', clearSaid);
   const sc = $('#scope');
   for (const x of sc.querySelectorAll('button')) x.onclick = () => {
