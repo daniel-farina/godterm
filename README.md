@@ -5,52 +5,58 @@
 <h1 align="center">GodTerm</h1>
 
 <p align="center">
-  <strong>All your coding agents. Multiple accounts. Voice &amp; mobile built in.</strong>
+  <strong>All your coding agents — cloud &amp; local. Multiple accounts. Voice, Web &amp; iOS built in.</strong>
 </p>
 
 <p align="center">
-  Run <strong>Claude Code</strong>, <strong>Grok Build</strong>, <strong>Google Antigravity</strong>, <strong>OpenAI Codex</strong>, <strong>Cursor CLI</strong> and <strong>OpenCode</strong> side by side — each on its own account, with cross-provider handoff, live quotas, a Chat + Terminal mobile web app, and a local voice assistant.
+  Run <strong>Claude Code</strong>, <strong>OpenAI Codex</strong>, <strong>Google Antigravity</strong>, <strong>Grok Build</strong>, <strong>Cursor CLI</strong>, <strong>OpenCode</strong>, and <strong>Local Qwen4</strong> side by side — each isolated on its own account, with cross-provider handoff, live quota rings, a Desktop + Mobile Web UI, native iOS companion, and a local voice assistant.
 </p>
 
 <p align="center">
   <a href="https://github.com/daniel-farina/godterm/releases/latest"><img src="https://img.shields.io/github/v/release/daniel-farina/godterm?label=release" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
-  <a href="https://github.com/daniel-farina/godterm/actions/workflows/ci.yml"><img src="https://github.com/daniel-farina/godterm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/daniel-farina/godterm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/daniel-farina/godterm/ci.yml?branch=main&label=CI" alt="CI"></a>
   <a href="https://godterm.com"><img src="https://img.shields.io/badge/site-godterm.com-111317" alt="godterm.com"></a>
 </p>
 
 <p align="center">
-  <a href="https://godterm.com/#demo"><img src="docs/media/demo-poster.jpg" width="820" alt="GodTerm demo: click to watch"></a>
+  <a href="https://godterm.com"><img src="docs/media/web-ui-hero.png" width="900" alt="GodTerm Web UI — 2x2 split workspace with Claude Code, Local Qwen4, Antigravity Chat View, and OpenAI Codex"></a>
   <br>
-  <sub><a href="https://godterm.com/#demo">Watch the 2-minute demo</a> · <a href="https://github.com/daniel-farina/godterm/releases/download/v0.2.0/godterm-demo.mp4">Download MP4 (1080p)</a> · 100% open source · No telemetry · Zero lock-in</sub>
+  <sub><strong>GodTerm Web &amp; Desktop UI</strong> · 2×2 split workspace with live terminals, Chat View approvals, radial quota dock, local Qwen4, and voice control · <a href="https://godterm.com/#demo">Watch demo</a> · 100% open source · No telemetry</sub>
 </p>
 
 ---
 
-## Keep the agents and sessions you already have
+## Supported Harnesses & Local Models
 
-GodTerm is **non-destructive**: every pane runs your real CLI (`claude`, `grok`, `agy`, `codex`, `cursor`, `opencode`) with its own login and transcripts. Nothing is re-hosted or locked in — you just gain multi-account isolation, cross-provider handoff, voice control, and mobile access on top.
+<p align="center">
+  <img src="docs/media/harnesses-banner.png" width="900" alt="Supported coding agent harnesses: Claude Code, OpenAI Codex, Google Antigravity, Grok Build, Cursor CLI, OpenCode, and Local Qwen4">
+</p>
 
-| Provider | Multi-Account Isolation | Cross-Provider Move / Duplicate | Live Usage & Pace | Voice & Web/Mobile |
+GodTerm is **non-destructive**: every pane runs your real CLI (`claude`, `codex`, `agy`, `grok`, `cursor`, `opencode`, `qwen`) with its own login and transcripts. Nothing is re-hosted or locked in — you gain multi-account isolation, cross-provider handoff, local Qwen4 orchestration, voice control, and mobile access on top.
+
+| Harness / Model | Isolation &amp; Auth | Cross-Provider Move / Duplicate | Live Quota &amp; Status | Web, iOS &amp; Voice |
 | --- | :---: | :---: | :---: | :---: |
-| **Claude Code** (`claude`) | Per-account config dir & login | Native + Handoff | 5h & Weekly + Pace | Full |
-| **Grok Build** (`grok`) | Per-account home & login | Native + Handoff | Account status | Full |
-| **Google Antigravity** (`agy`) | Per-account home & Google login | Universal Handoff | CLI quota & pace | Full |
-| **OpenAI Codex** (`codex`) | Per-account `CODEX_HOME` | Universal Handoff | Account status | Full |
+| **Claude Code** (`claude`) | Per-account config dir &amp; login | Native + Handoff | 5h &amp; Weekly + Pace | Full |
+| **OpenAI Codex** (`codex`) | Per-account `CODEX_HOME` | Universal Handoff | Account quota &amp; pace | Full |
+| **Google Antigravity** (`agy`) | Per-account home &amp; Google login | Universal Handoff | CLI quota &amp; pace | Full |
+| **Grok Build** (`grok`) | Per-account home &amp; login | Native + Handoff | Account status | Full |
 | **Cursor CLI** (`cursor`) | Native shared login | Universal Handoff | Account status | Full |
 | **OpenCode** (`opencode`) | Native shared login | Universal Handoff | Account status | Full |
+| **Local Qwen4** (`Qwen4-35B-A3B`) | 100% local via **Claude Code**, **OpenCode**, or **Qwen Code** | Universal Handoff | Unlimited local · tok/s | Full |
 
 ---
 
 ## Why developers switch to GodTerm
 
-- **Many accounts, zero dead ends.** Run multiple Claude, Grok, Antigravity and Codex accounts side by side in a split grid. When one account hits a rate limit, **Move** or **Duplicate** the running conversation to another account — or even **across CLI providers** (e.g. Claude → Antigravity or Grok) with automatic private handoff files and continuation prompts.
-- **Radial quota dock & burn-rate pace ticks.** See remaining capacity across every provider at a glance in the sidebar dock (with working shimmer and amber input badges), plus **pace ticks** on every 5h/weekly bar showing whether you're burning faster or slower than your reset clock and your pooled multi-account headroom.
-- **Chat View + Live Terminal (Desktop & Mobile PWA).** Flip any tab in GodTerm Web between a full interactive terminal and a clean **Chat / Reader View** with markdown bubbles, collapsed tool-call traces, tappable **Input Requested** approval cards, image paste, and a visible, editable **Queued Messages Tray** (edit, reorder, remove, or send immediately).
-- **3-second QR phone pairing + Passkeys.** Enable GodTerm Web (`godterm --web`), open **Settings → Remote access**, and scan a locally generated **QR code** with your iPhone or Android camera to connect over Tailscale with Face ID / Touch ID passkey protection and push notifications.
-- **Hands-free local voice assistant.** Push-to-talk, wake word, or open mic with echo reference and barge-in. Local by default (`whisper.cpp` or Apple on-device speech + `Kokoro` / `say`, plus optional Grok voice). Ask in plain English: *"open a tab on account two in api and run the tests"* or *"move this tab to Antigravity"*.
-- **Built for real multi-agent workflows.** Two-line sidebar rows with automatic one-line task summaries, scheduled loops & recurring jobs, per-tab proxy / Tailscale exit-node routes, embedded browser + BrowserSkill, Git status/commit/push, Apps catalog, and an approvals queue across every account.
-- **Private by design.** No telemetry, no GodTerm account, no cloud relay required. Everything stays in `~/.godterm`. Tabs launch with `DO_NOT_TRACK=1`, and Privacy mode hides emails for screen sharing.
+- **Run Local Qwen4 with 1-click setup.** Launch `Qwen4-35B-A3B` completely privately on your own hardware using **Claude Code** (default, via local Anthropic-compatible oMLX endpoint), **OpenCode**, or **Qwen Code**. GodTerm verifies every dependency automatically and offers 1-click installation &amp; configuration on **Apple Silicon (oMLX)** plus ready-to-run **Linux / Windows** (`vLLM` / `llama-server`) scripts.
+- **Many accounts, zero dead ends.** Run multiple Claude, Codex, Antigravity, and Grok accounts side by side in 1, 2, or 4 split panes with numbered sidebar focus badges (`1`–`4`). When an account hits a rate limit, **Move** or **Duplicate** the live session to another account — or **across CLI providers** — with automatic private handoff summaries.
+- **Radial quota dock &amp; live harness switcher.** Glance at remaining capacity across every provider in the sidebar dock (with working shimmer, amber approval dots, Qwen4 harness corner badge, and a live caption strip showing the active or hovered harness/model). Click to filter, Shift/⌘-click to multi-select, or right-click for quick actions.
+- **Desktop Web UI, Mobile PWA &amp; Native iOS App.** Flip any tab between a full xterm.js **Live Terminal** and a clean **Chat / Reader View** with markdown bubbles, collapsed tool traces, tappable **Input Requested** approval cards, image attachments, zero-lag mobile composer, and an editable **Queued Messages Tray**.
+- **3-second QR phone pairing + Passkeys.** Start `godterm --web`, open **Settings → Remote access**, and scan the locally generated **QR code** from your iPhone or Android device to connect over Tailscale with Face ID / Touch ID passkeys and push notifications.
+- **Hands-free local voice assistant.** Push-to-talk, wake word, or open mic with echo reference and barge-in — local by default (`whisper.cpp` / Apple on-device speech + `Kokoro` / `say`, plus optional Grok voice) and native Voice Mode on iOS. Ask naturally: *"open a Qwen4 tab in api and run the tests"* or *"move this tab to Antigravity"*.
+- **Built for serious multi-agent workflows.** Git **worktree** creation per tab, inline **Diff Drawer** with stage/commit/push, **Batch Approvals** across every tab, scheduled loops &amp; recurring jobs, per-tab proxy / Tailscale exit-node routing, embedded browser, and Apps catalog.
+- **Private by design.** No telemetry, no GodTerm account, no cloud relay required. Everything stays in `~/.godterm`. Tabs launch with `DO_NOT_TRACK=1`, and Privacy mode masks account emails for screen sharing.
 
 ---
 
@@ -88,22 +94,22 @@ Run `GodTerm-<version>-windows-x64-setup.exe` or unzip `godterm-<version>-x86_64
 ## Quick Start
 
 ```sh
-godterm          # guided 3-step setup: Voice -> First account -> Sign in
-godterm --web    # start with the Desktop + Mobile web app on 127.0.0.1:7878
+godterm          # guided setup: Voice -> First account -> Sign in
+godterm --web    # launch with the Desktop + Mobile Web UI on 127.0.0.1:7878
 godterm --demo   # try GodTerm with sample accounts and live demo tabs
 ```
 
-- Press `Ctrl-a A` anytime to add another account (Claude, Grok, Antigravity, Codex, Cursor or OpenCode).
-- Press `Ctrl-a :` to open the command palette by plain words (`move`, `new tab`, `usage`, `loops`).
-- Press `Ctrl-a ?` for every shortcut.
+- Press `Ctrl-a A` anytime to add an account (Claude, Codex, Antigravity, Grok, Cursor, OpenCode, or Local Qwen4).
+- Press `Ctrl-a :` to open the command palette (`move`, `new tab`, `usage`, `loops`, `qwen4`).
+- Press `Ctrl-a ?` for all shortcuts.
 
 ---
 
 ## Documentation
 
-- **[Full Reference Guide](docs/GUIDE.md)** — Voice control, Live map, loops, layouts, assistant tools, BrowserSkill, Git, keys, configuration, memory saver, and building from source.
-- **[CLI Harnesses](docs/CLI_HARNESSES.md)** — Per-provider setup for Claude, Grok, Antigravity, Codex, Cursor, and OpenCode.
-- **[GodTerm Web & Mobile](docs/WEB_APP.md)** — Remote access, QR pairing, passkeys, push notifications, and mobile PWA.
+- **[Full Reference Guide](docs/GUIDE.md)** — Voice control, Live map, loops, layouts, assistant tools, Git worktrees, keys, configuration, memory saver, and building from source.
+- **[CLI Harnesses](docs/CLI_HARNESSES.md)** — Per-provider setup for Claude, Codex, Antigravity, Grok, Cursor, OpenCode, and Local Qwen4.
+- **[GodTerm Web &amp; Mobile](docs/WEB_APP.md)** — Remote access, QR pairing, passkeys, push notifications, mobile PWA, and native iOS companion.
 - **[Sync](docs/SYNC.md)** — Multi-machine session sync and handoff.
 - **[Security](SECURITY.md)** — Threat model, isolation boundaries, and reporting.
 

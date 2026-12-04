@@ -225,19 +225,23 @@ function renderDock() {
   dock.hidden = false;
   for (const k of [...hfilter]) if (!byH.has(k)) hfilter.delete(k);
   const C = 2 * Math.PI * 16; // r=16 circumference ~100.53
-  let html = '';
+  let ringsHtml = '';
   const filtering = hfilter.size > 0;
+  const totalTabs = (S.tabs || []).length;
+  const allCap = `All providers · ${totalTabs} ${totalTabs === 1 ? 'tab' : 'tabs'}`;
   if (items.length > 1) {
     const allOn = !filtering;
-    const totalTabs = (S.tabs || []).length;
     const anyNeed = (S.tabs || []).some(waits);
     const anyBusy = (S.tabs || []).some((t) => BUSY.has(t.state) || t.busy);
     const allTip = `All providers · ${totalTabs} ${totalTabs === 1 ? 'tab' : 'tabs'} (show every provider)`;
-    html += `<button type="button" class="dock-ring dock-all${allOn ? ' on' : ''}${anyBusy ? ' busy' : ''}${anyNeed ? ' need' : ''}" data-h="" style="--hc:var(--text)" aria-pressed="${allOn}" title="${esc(allTip)}" aria-label="${esc(allTip)}">` +
+    ringsHtml += `<button type="button" class="dock-ring dock-all${allOn ? ' on' : ''}${anyBusy ? ' busy' : ''}${anyNeed ? ' need' : ''}" data-h="" data-cap="${esc(allCap)}" data-col="var(--text)" style="--hc:var(--text)" aria-pressed="${allOn}" title="${esc(allTip)}" aria-label="${esc(allTip)}">` +
       `<svg class="dr-svg" viewBox="0 0 38 38" aria-hidden="true"><circle class="dr-bg" cx="19" cy="19" r="16"/></svg>` +
       `<svg class="dr-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>` +
       `${anyNeed && !allOn ? '<i class="dr-dot"></i>' : ''}</button>`;
   }
+  const activeNames = [];
+  let activeCount = 0;
+  let activeColor = 'var(--dim)';
   for (const it of items) {
     const k = it.key;
     const col = HCOLOR[k] || 'var(--accent)';
@@ -252,16 +256,30 @@ function renderDock() {
     const isQwen = k === 'qwen';
     const qh = isQwen ? (it.tabs[0]?.qwen_harness || it.accts[0]?.qwen_harness || store.get('qwen.harness', 'claude') || 'claude') : null;
     const qLabel = qh ? qwenPillMeta(qh).label : '';
+    const nameLabel = isQwen ? `Qwen4 · ${qLabel}` : (HARNESS[k] || k);
+    const capText = it.tabs.length
+      ? `${nameLabel} · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}`
+      : isQwen ? `${nameLabel} · click to launch` : `${nameLabel} · 0 tabs`;
+    if (on) {
+      activeNames.push(nameLabel);
+      activeCount += it.tabs.length;
+      activeColor = col;
+    }
     const tip = isQwen
       ? `Qwen4 (${qLabel} harness) · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}${it.tabs.length ? ' (click to focus, right-click for setup/new tab)' : ' (click to launch or set up Qwen4)'}`
       : `${HARNESS[k] || k} · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}${best != null ? ` · ${best}% best left` : ''}${need ? ' · needs input' : busy ? ' · working' : ''} (click to focus, Shift/⌘-click to multi-select, right-click for actions)`;
     const mark = hlogo(k) || `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">${HGLYPH[k] || '<circle cx="12" cy="12" r="5"/>'}</svg>`;
     const cornerBadge = isQwen && qh !== 'qwen_code' ? qwenCornerBadgeHtml(qh) : '';
-    html += `<button type="button" class="dock-ring${on ? ' on' : ''}${dim ? ' dim' : ''}${busy ? ' busy' : ''}${need ? ' need' : ''}${best != null && best < 15 ? ' low' : ''}" data-h="${esc(k)}" data-tabs="${it.tabs.length}" style="--hc:${col}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">` +
+    ringsHtml += `<button type="button" class="dock-ring${on ? ' on' : ''}${dim ? ' dim' : ''}${busy ? ' busy' : ''}${need ? ' need' : ''}${best != null && best < 15 ? ' low' : ''}" data-h="${esc(k)}" data-tabs="${it.tabs.length}" data-cap="${esc(capText)}" data-col="${esc(col)}" style="--hc:${col}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">` +
       `<svg class="dr-svg" viewBox="0 0 38 38" aria-hidden="true"><circle class="dr-bg" cx="19" cy="19" r="16"/><circle class="dr-arc" cx="19" cy="19" r="16" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${dash.toFixed(1)}"/></svg>` +
       `<span class="dr-ic" aria-hidden="true">${mark}</span>` +
       `${cornerBadge}${need ? '<i class="dr-dot"></i>' : ''}</button>`;
   }
+  const baseCap = activeNames.length
+    ? `${activeNames.join(' + ')} · ${activeCount} ${activeCount === 1 ? 'tab' : 'tabs'}`
+    : allCap;
+  const baseCol = activeNames.length === 1 ? activeColor : 'var(--dim)';
+  const html = `<div class="dock-rings">${ringsHtml}</div><div class="dock-cap${activeNames.length ? ' on' : ''}" data-base="${esc(baseCap)}" data-base-col="${esc(baseCol)}" style="--dc:${esc(baseCol)}"><i class="dock-cap-dot"></i><span class="dock-cap-tx">${esc(baseCap)}</span></div>`;
   if (html === lastDock) return;
   lastDock = html;
   dock.innerHTML = html;
@@ -344,6 +362,30 @@ export function initTabs() {
   on('focus', render);
   const dock = $('#side-dock');
   if (dock) {
+    const paintCap = (b) => {
+      const cap = dock.querySelector('.dock-cap');
+      const tx = cap?.querySelector('.dock-cap-tx');
+      if (!cap || !tx) return;
+      if (b) {
+        tx.textContent = b.dataset.cap || cap.dataset.base || '';
+        cap.style.setProperty('--dc', b.dataset.col || cap.dataset.baseCol || 'var(--dim)');
+        cap.classList.add('hover');
+      } else {
+        tx.textContent = cap.dataset.base || '';
+        cap.style.setProperty('--dc', cap.dataset.baseCol || 'var(--dim)');
+        cap.classList.remove('hover');
+      }
+    };
+    dock.addEventListener('pointerover', (e) => {
+      const b = e.target.closest('.dock-ring');
+      if (b) paintCap(b);
+    });
+    dock.addEventListener('pointerleave', () => paintCap(null));
+    dock.addEventListener('focusin', (e) => {
+      const b = e.target.closest('.dock-ring');
+      if (b) paintCap(b);
+    });
+    dock.addEventListener('focusout', () => paintCap(null));
     dock.addEventListener('click', (e) => {
       const b = e.target.closest('.dock-ring');
       if (!b) return;

@@ -1642,11 +1642,16 @@ body.hf #b-ptt[data-voice=listening],body.hf #b-ptt[data-voice=hearing],body.hf 
 .row .need-q{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;background:var(--warn);color:#14161a;font-size:11px;font-weight:700;vertical-align:middle;margin-left:3px}
 .row .q-pill{display:inline-block;padding:0 5px;border-radius:9px;font-size:10.5px;font-weight:600;background:color-mix(in srgb,var(--accent) 22%,var(--panel2));color:var(--accent);vertical-align:middle;margin-left:3px}
 
-.side-dock{display:flex;align-items:center;justify-content:safe center;gap:8px;padding:7px 10px 6px;border-top:1px solid var(--line-soft);background:color-mix(in srgb,var(--bg) 40%,var(--panel));overflow-x:auto;overflow-y:visible;scrollbar-width:none}
-.side-dock:has(> :nth-child(6)){gap:5px;padding:7px 6px 6px}
-.side-dock:has(> :nth-child(6)) .dock-ring{width:32px;height:32px}
-.side-dock:has(> :nth-child(6)) .dock-ring .dr-ic,.side-dock:has(> :nth-child(6)) .dock-ring:not(.dock-all) .dr-ic svg{width:15px;height:15px}
-.side-dock::-webkit-scrollbar{display:none}
+.side-dock{display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:7px 10px 5px;border-top:1px solid var(--line-soft);background:color-mix(in srgb,var(--bg) 40%,var(--panel));overflow:visible}
+.dock-rings{display:flex;align-items:center;justify-content:safe center;gap:8px;overflow-x:auto;overflow-y:visible;scrollbar-width:none;padding:2px 2px 3px}
+.dock-rings::-webkit-scrollbar{display:none}
+.dock-rings:has(> :nth-child(6)){gap:5px}
+.dock-rings:has(> :nth-child(6)) .dock-ring{width:32px;height:32px}
+.dock-rings:has(> :nth-child(6)) .dock-ring .dr-ic,.dock-rings:has(> :nth-child(6)) .dock-ring:not(.dock-all) .dr-ic svg{width:15px;height:15px}
+.dock-cap{display:flex;align-items:center;justify-content:center;gap:5px;min-height:15px;font-size:11px;font-weight:500;line-height:1.2;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .14s ease}
+.dock-cap.on,.dock-cap.hover{color:var(--text)}
+.dock-cap-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--dc,var(--dim));opacity:.85;transition:background .14s ease}
+.dock-cap-tx{overflow:hidden;text-overflow:ellipsis}
 .side-dock[hidden]{display:none}
 .dock-ring{position:relative;flex:none;width:38px;height:38px;padding:0;border:0;border-radius:50%;background:color-mix(in srgb,var(--hc) 10%,var(--panel2));color:var(--hc);display:grid;place-items:center;cursor:pointer;transition:transform .14s ease,box-shadow .14s ease,background .14s ease}
 .dock-ring:hover{transform:translateY(-1px);background:color-mix(in srgb,var(--hc) 18%,var(--panel2))}
@@ -1667,8 +1672,8 @@ body.hf #b-ptt[data-voice=listening],body.hf #b-ptt[data-voice=hearing],body.hf 
 .dock-ring .dr-dot{position:absolute;top:1px;right:1px;width:9px;height:9px;border-radius:50%;background:var(--warn);border:2px solid var(--panel);z-index:2}
 .dock-ring .dr-sub{position:absolute;right:-2px;bottom:-2px;z-index:3;width:15px;height:15px;border-radius:50%;display:grid;place-items:center;background:color-mix(in srgb,var(--pc,#D97757) 18%,var(--panel));color:var(--pc,#D97757);box-shadow:0 0 0 2px var(--panel);pointer-events:none}
 .dock-ring .dr-sub svg{width:9px;height:9px;fill:currentColor;stroke:none}
-.side-dock:has(> :nth-child(6)) .dock-ring .dr-sub{width:13px;height:13px}
-.side-dock:has(> :nth-child(6)) .dock-ring .dr-sub svg{width:8px;height:8px}
+.dock-rings:has(> :nth-child(6)) .dock-ring .dr-sub{width:13px;height:13px}
+.dock-rings:has(> :nth-child(6)) .dock-ring .dr-sub svg{width:8px;height:8px}
 .nt-qpill,.row-qpill{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--pc,#D97757) 16%,var(--panel2));border:1px solid color-mix(in srgb,var(--pc,#D97757) 42%,transparent);color:color-mix(in srgb,var(--pc,#D97757) 85%,var(--text));font-size:10px;font-weight:650;line-height:1.25;vertical-align:middle;white-space:nowrap}
 .nt-qpill-ic,.row-qpill-ic{width:9px;height:9px;display:inline-grid;place-items:center;flex:none}
 .nt-qpill-ic svg,.row-qpill-ic svg{width:9px;height:9px;fill:currentColor;stroke:none}
