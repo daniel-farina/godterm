@@ -466,6 +466,7 @@ impl App {
             "tab_avatars": self.cfg.web.tab_avatars,
             "embedded_browser": self.cfg.web.embedded_browser,
             "embedded_open": crate::embedded::live_uids(),
+            "shell_open": crate::tab_shell::live_uids(),
             "claude_desktop": crate::app_claude_desktop::installed(),
             "moved": self
                 .moved_ids
@@ -639,11 +640,13 @@ impl App {
             ToApp::Accounts { client, v } => self.web_accounts(client, v),
             ToApp::BrowserView { client, v } => self.web_bview(client, v),
             ToApp::Embedded { client, v } => self.web_embedded(client, v),
+            ToApp::Shell { client, v } => self.web_shell(client, v),
             ToApp::OpenExt { client, v } => self.web_open_ext(client, v),
             ToApp::Apps { client, v } => self.web_apps(client, v),
             ToApp::Gone(client) => {
                 crate::browser_view::unwatch(client, None);
                 crate::embedded::drop_client(client);
+                crate::tab_shell::drop_client(client);
                 if self.web_voice_client() == Some(client) {
                     self.web_voice_off("the browser left");
                 }

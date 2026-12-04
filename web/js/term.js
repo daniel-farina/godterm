@@ -7,6 +7,7 @@ import { paintAvatar } from './avatar.js';
 import { emailOf, setEmailsOn } from './emails.js';
 import { ownTextarea } from './textinput.js';
 import { Ebv, ebvAvailable, ebvShown, toggleEbv, openEbvUrl } from './ebv.js';
+import { TabShell, shellShown, shellRunning, toggleShell, SHELL_ICON_SVG } from './shell.js';
 import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
 
@@ -258,6 +259,15 @@ class Pane {
     this.takeBtn = h('button.ib', { title: 'Take size: resize the tab to this pane', 'data-i': 'max', 'aria-pressed': 'false', onclick: () => this.toggleTake() });
     this.readerBtn = h('button.ib.rdr-tog', { type: 'button', title: 'Chat view: switch between readable chat transcript and live terminal', 'aria-label': 'Chat view', 'aria-pressed': 'false', 'data-i': 'reader', onclick: () => this.toggleReader() });
     this.ebvBtn = h('button.ib', { type: 'button', hidden: true, title: 'Embedded browser beside the terminal', 'aria-label': 'Embedded browser', 'aria-pressed': 'false', 'data-i': 'globe', onclick: () => toggleEbv(this.id) });
+    this.shellBtn = h('button.shell-pill', {
+      type: 'button',
+      hidden: true,
+      title: 'Open shared shell terminal inside this tab (accessible to both you and the agent; history saved locally)',
+      'aria-label': 'Open tab shell terminal',
+      'aria-pressed': 'false',
+      onclick: (e) => { e.stopPropagation(); toggleShell(this.id); },
+      html: SHELL_ICON_SVG + '<span>Shell</span><i class="sh-pdot" aria-hidden="true"></i>',
+    });
     this.prevUrls = new Map();
     this.prevBtn = h('button.prev-pill', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const p = this.prevUrls.get(this.id); if (p) openEbvUrl(this.id, p.url); } });
     this.shBtn = h('button.ib.sh', { type: 'button', hidden: true, 'data-i': 'shieldalert', onclick: (e) => { e.stopPropagation(); sharingSheet(this.id); } });
@@ -266,7 +276,7 @@ class Pane {
       h('button.ib.zb', { title: 'Smaller font', onclick: () => this.zoom(-1) }, 'A-'),
       h('button.ib.zb', { title: 'Larger font', onclick: () => this.zoom(1) }, 'A+'),
       h('button.ib.zb', { title: 'Back to this device\'s font size (smaller when the tab does not fit)', onclick: () => this.zoom(0) }, 'Fit'),
-      this.readerBtn, this.takeBtn, this.prevBtn, this.ebvBtn,
+      this.readerBtn, this.takeBtn, this.prevBtn, this.shellBtn, this.ebvBtn,
       h('button.ib', { title: 'Tab options', 'data-i': 'dots', onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('tabmenu', this.id, { x: r.right - 320, y: r.bottom + 4 }); } }));
     this.host = h('div.xt');
 
@@ -292,8 +302,9 @@ class Pane {
     this.lease = h('div.lease-bar', { hidden: true });
     this.ebv = new Ebv(this);
     this.split = h('div.pane-split', {}, this.body, this.ebv.grip, this.ebv.el);
+    this.shell = new TabShell(this);
     this.ask = h('div.ask-bar', { hidden: true, role: 'region', 'aria-label': 'GodTerm needs your OK' });
-    this.el.append(this.head, this.lease, this.ask, this.split);
+    this.el.append(this.head, this.lease, this.ask, this.split, this.shell.grip, this.shell.el);
     paintIcons(this.head);
     this.el.addEventListener('pointerdown', () => panes.focus(this.i), true);
 
@@ -556,6 +567,7 @@ class Pane {
     this.paintHead();
     if (kept) this.layout();
     this.ebv.sync();
+    this.shell.sync();
     this.reader.onTabChange();
 
     if (typing && !this.reader.open && !this.host.contains(document.activeElement)) this.term.focus();
@@ -567,6 +579,16 @@ class Pane {
     this.el.classList.toggle('reader-on', next);
     this.readerBtn.setAttribute('aria-pressed', String(next));
     emit('reader-mode', this, next);
+  }
+
+  shellPaint() {
+    const has = !!this.id;
+    const shown = has && shellShown(this.id);
+    const live = has && (shellRunning(this.id) || !!this.shell?.running);
+    this.shellBtn.hidden = !has;
+    this.shellBtn.setAttribute('aria-pressed', shown ? 'true' : 'false');
+    this.shellBtn.classList.toggle('live', live);
+    emit('shell-mode', this, shown, live);
   }
 
   ebvPaint() {
@@ -595,6 +617,7 @@ class Pane {
 
   paintHead() {
     this.ebvPaint();
+    this.shellPaint();
     const t = tabById(this.id);
     this.name.textContent = t ? t.name : this.id ? this.id : 'Empty pane';
     this.dot.className = 'dot ' + (t ? t.state : '');

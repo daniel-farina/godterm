@@ -7,6 +7,14 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Shared Per-Tab Shell Terminal (`>_ Shell` pill + `tab_terminal` MCP tool)**: every tab now has a horizontal **`>_ Shell`** pill in the top-right of the pane header (and mobile/iOS toolbar) that opens a resizable, interactive `xterm.js` login shell inside that tab's project folder. Both you and the tab's coding agent share the exact same live PTY session via the new `tab_terminal` MCP tool (`open`, `run`, `send`, `read`, `history`, `status`, `close`).
+- **Local Shared Terminal History**: all user and agent commands and ANSI-cleaned output are persisted locally under `~/.godterm/tab-terminals/t<uid>.{log,jsonl}`, searchable from both the inline **History** drawer (with `You` / `Agent` badges and 1-click re-run) and the agent's `tab_terminal(action: "history")` / `tab_terminal(action: "read")` calls.
+
 ## [0.5.2] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

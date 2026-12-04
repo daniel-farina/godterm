@@ -21,6 +21,8 @@ pub enum Out {
 
     Output(u64, Vec<u8>),
 
+    Shell(u64, Vec<u8>),
+
     Resync(u64),
 
     Audio(Vec<u8>),
@@ -109,6 +111,19 @@ impl Outbox {
         }
     }
 
+    pub fn shell_output(&self, uid: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut q = self.lock();
+        if q.closed || q.total + bytes.len() > OUTPUT_LIMIT {
+            return;
+        }
+        q.total += bytes.len();
+        q.frames.push_back(Out::Shell(uid, bytes.to_vec()));
+        self.cv.notify_one();
+    }
+
     pub fn output(&self, uid: u64, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -195,7 +210,7 @@ impl Outbox {
                 b.len()
             }
             Out::Text(s) | Out::Snapshot(_, s) => s.len(),
-            Out::Audio(b) => b.len(),
+            Out::Audio(b) | Out::Shell(_, b) => b.len(),
             Out::Picture(b) => {
                 q.pictures -= 1;
                 b.len()

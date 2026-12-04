@@ -91,6 +91,11 @@ pub enum ToApp {
         v: serde_json::Value,
     },
 
+    Shell {
+        client: u64,
+        v: serde_json::Value,
+    },
+
     OpenExt {
         client: u64,
         v: serde_json::Value,

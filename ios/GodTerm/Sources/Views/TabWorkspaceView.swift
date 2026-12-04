@@ -32,6 +32,7 @@ struct TabWorkspaceView: View {
     @State private var forceArchiveReason = ""
     @State private var didApplyLaunchMode = false
     @State private var scrollBottomNonce: Int = 0
+    @State private var toggleShellNonce: Int = 0
 
     @FocusState private var composerFocused: Bool
 
@@ -79,6 +80,15 @@ struct TabWorkspaceView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if mode == .terminal {
+                    Button {
+                        Haptics.light()
+                        toggleShellNonce &+= 1
+                    } label: {
+                        Image(systemName: "terminal")
+                            .foregroundStyle(GodTermTheme.fg)
+                    }
+                    .accessibilityLabel("Toggle Shared Shell")
+
                     Button {
                         Haptics.light()
                         scrollBottomNonce &+= 1
@@ -393,7 +403,8 @@ struct TabWorkspaceView: View {
                 tabUid: tab.uid,
                 cookies: client.activeCookies,
                 cookieHeader: client.currentCookieHeader,
-                scrollBottomNonce: scrollBottomNonce
+                scrollBottomNonce: scrollBottomNonce,
+                toggleShellNonce: toggleShellNonce
             )
         } else {
             ScrollView {
@@ -884,6 +895,7 @@ private struct LiveWebTerminalView: View {
     let cookies: [HTTPCookie]
     let cookieHeader: String
     let scrollBottomNonce: Int
+    let toggleShellNonce: Int
 
     @State private var isLoading = true
 
@@ -895,6 +907,7 @@ private struct LiveWebTerminalView: View {
                 cookies: cookies,
                 cookieHeader: cookieHeader,
                 scrollBottomNonce: scrollBottomNonce,
+                toggleShellNonce: toggleShellNonce,
                 isLoading: $isLoading
             )
 
@@ -919,6 +932,7 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
     let cookies: [HTTPCookie]
     let cookieHeader: String
     let scrollBottomNonce: Int
+    let toggleShellNonce: Int
     @Binding var isLoading: Bool
 
     func makeCoordinator() -> Coordinator {
@@ -981,6 +995,10 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
                 context.coordinator.lastScrollNonce = scrollBottomNonce
                 uiView.evaluateJavaScript("window.__gtScrollBottom && window.__gtScrollBottom()", completionHandler: nil)
             }
+            if context.coordinator.lastShellNonce != toggleShellNonce {
+                context.coordinator.lastShellNonce = toggleShellNonce
+                uiView.evaluateJavaScript("window.__gtToggleShell && window.__gtToggleShell()", completionHandler: nil)
+            }
         } else if context.coordinator.lastURL != url || context.coordinator.lastCookieHeader != cookieHeader {
             context.coordinator.loadAuthenticated(
                 webView: uiView,
@@ -1000,6 +1018,7 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
         var lastTabUid: Int?
         var lastCookieHeader: String = ""
         var lastScrollNonce: Int = 0
+        var lastShellNonce: Int = 0
         var didFinishInitialLoad = false
 
         init(isLoading: Binding<Bool>) {

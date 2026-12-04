@@ -968,6 +968,11 @@ pub const TOOLS: &[Tool] = &[
         schema: || props(json!({"target": {"type": "string"}, "turns": {"type": "integer"}}), &["target"]),
     },
     Tool {
+        name: "tab_terminal",
+        description: "This tab's shared interactive PTY terminal, visible to the user via the top-right Shell pill in the pane header. Both you and the user share the same live shell session in this tab's project folder, and all commands and output are saved locally so you can inspect anything the user ran manually as well as run interactive commands yourself. action: open (starts/attaches the shell in this tab's folder; optional cwd, cols, rows), run (runs `command` in the live shell and waits up to `wait_ms`, default 2500ms, max 30000ms), send (sends raw `text` and/or named `key` such as Enter, Tab, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, Up, Down), read (reads the live terminal screen, cursor, and recent user+agent commands/output; optional `lines`), history (reads the locally saved command events and clean output log even after close; optional `limit`, `max_chars`, `search`), status (returns running state, cwd, recent commands, and local history file paths), close (stops the shell process while keeping the local history file intact).",
+        schema: || props(json!({"action": {"type": "string", "enum": ["open", "run", "send", "read", "history", "status", "close"]}, "command": {"type": "string"}, "text": {"type": "string"}, "key": {"type": "string"}, "cwd": {"type": "string"}, "wait_ms": {"type": "integer"}, "lines": {"type": "integer"}, "limit": {"type": "integer"}, "max_chars": {"type": "integer"}, "search": {"type": "string"}, "cols": {"type": "integer"}, "rows": {"type": "integer"}}), &["action"]),
+    },
+    Tool {
         name: "embedded_browser",
         description: "The embedded browser: THIS tab's own pages in a separate Chrome with an empty throwaway profile that GodTerm runs, shown beside the terminal in the web app, where the user can also see and click them live. You only see and drive this tab's pages, never another tab's. Use it for localhost and dev servers, local apps and tools, pages you are building, and any public page that needs no login. It has none of the user's cookies or logins (its throwaway cookies and storage are shared by the pages of all GodTerm tabs). For anything that needs the user's accounts (Gmail, X, a signed-in dashboard) use BrowserSkill (bsk) in their real Chrome instead (see list_browsers), never this. action: open (url optional; also device phone|tablet|desktop or width and height), navigate (url; http or https only, a bare localhost:3000 works; file: and chrome: are refused: serve the folder instead), back, forward, reload, screenshot (you get the picture and a file path; full_page true for the whole page), snapshot (numbered clickable and typeable elements, their text and position: refs last until the next snapshot or navigation), click (ref, selector, text, or x and y in viewport pixels), type (text into ref or selector, replacing what is there unless clear false; submit true presses Enter), press (key such as Enter, Tab, Control+A), scroll (dy, dx, or ref or selector into view), hover, text (the visible page text, or selector's; max_chars), html (selector optional), eval (expression), wait (selector, text, gone, ms, or neither to wait for the page to finish loading; timeout_ms), console (level error for errors only; since: the cursor of your last call), network (failed requests; all true for every response), resize (device or width and height), tabs (the page tabs: id, url, title, active, asleep), new_tab (url optional; opens and activates it), switch_tab (id), close_tab (id), status (also owned_pages and asleep_pages), close (closes all of this tab's pages). The browser has page tabs, at most 6: window.open and target=_blank links open as a new tab, and every other action acts on the active tab, so check tabs after a click that may open one. Every result carries the active page url and title. After you change code, reload and check console and network for errors. Close page tabs you no longer need: the pages awake over all tabs are limited. A page nobody used for a while is put to sleep and reloaded on its next use; that result carries woke true and a note, and form input and script state in that page are gone. Your pages close with the tab. Only on when the user turned on Embedded browser in GodTerm's settings.",
         schema: || props(json!({"action": {"type": "string", "enum": ["open", "navigate", "back", "forward", "reload", "screenshot", "snapshot", "click", "type", "press", "scroll", "hover", "text", "html", "eval", "wait", "console", "network", "resize", "tabs", "new_tab", "switch_tab", "close_tab", "status", "close"]}, "id": {"type": "integer"}, "url": {"type": "string"}, "ref": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "key": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"}, "expression": {"type": "string"}, "clear": {"type": "boolean"}, "submit": {"type": "boolean"}, "full_page": {"type": "boolean"}, "format": {"type": "string", "enum": ["jpeg", "png"]}, "gone": {"type": "boolean"}, "ms": {"type": "integer"}, "timeout_ms": {"type": "integer"}, "level": {"type": "string", "enum": ["all", "error"]}, "all": {"type": "boolean"}, "since": {"type": "integer"}, "limit": {"type": "integer"}, "max_chars": {"type": "integer"}, "device": {"type": "string", "enum": ["phone", "tablet", "desktop"]}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &["action"]),
@@ -2156,6 +2161,20 @@ impl App {
             "delete_job" => &["job", "id"],
             "list_browsers" => &["launch", "profile"],
             "browser_status" => &[],
+            "tab_terminal" => &[
+                "action",
+                "command",
+                "text",
+                "key",
+                "cwd",
+                "wait_ms",
+                "lines",
+                "limit",
+                "max_chars",
+                "search",
+                "cols",
+                "rows",
+            ],
             "embedded_browser" => &[
                 "action",
                 "id",
@@ -2235,8 +2254,8 @@ impl App {
             "list_jobs" => {
                 a.insert("_only_uid".into(), json!(uid));
             }
-            "list_browsers" | "browser_status" | "embedded_browser" | "list_sibling_tabs"
-            | "send_tab_message" | "read_sibling_tab" => {}
+            "list_browsers" | "browser_status" | "embedded_browser" | "tab_terminal"
+            | "list_sibling_tabs" | "send_tab_message" | "read_sibling_tab" => {}
             "set_tab_avatar" => {
                 a.insert("tab".into(), json!(own));
             }
@@ -6588,8 +6607,8 @@ fn handle(conn: UnixStream, events: Sender<AppEvent>, token: &str, ro_token: &st
                         let first = rx
                             .recv_timeout(reply_wait(&tool))
                             .unwrap_or_else(|_| err("godterm did not answer in time"));
-                        match first.pointer("/_embedded").cloned() {
-                            Some(c) if tool == "embedded_browser" => {
+                        match (first.pointer("/_embedded").cloned(), first.pointer("/_shell").cloned()) {
+                            (Some(c), _) if tool == "embedded_browser" => {
                                 let ctx = crate::embedded::Ctx {
                                     uid: c["uid"].as_u64().unwrap_or(uid),
                                     bin: c["bin"].as_str().unwrap_or("").to_string(),
@@ -6599,6 +6618,19 @@ fn handle(conn: UnixStream, events: Sender<AppEvent>, token: &str, ro_token: &st
                                     o.remove("tab");
                                 }
                                 crate::embedded::run(&ctx, &a)
+                            }
+                            (_, Some(c)) if tool == "tab_terminal" => {
+                                let ctx = crate::tab_shell::Ctx {
+                                    uid: c["uid"].as_u64().unwrap_or(uid),
+                                    cwd: std::path::PathBuf::from(
+                                        c["cwd"].as_str().unwrap_or(""),
+                                    ),
+                                };
+                                let mut a = given;
+                                if let Some(o) = a.as_object_mut() {
+                                    o.remove("tab");
+                                }
+                                crate::tab_shell::run(&ctx, &a)
                             }
                             _ => first,
                         }
@@ -6756,7 +6788,7 @@ pub const READ_ONLY: &[&str] = &[
 ];
 
 pub fn reply_wait(tool: &str) -> Duration {
-    if tool == "enable_remote_control" || tool == "sync_plan" || tool == "qwen4_start" {
+    if tool == "enable_remote_control" || tool == "sync_plan" || tool == "qwen4_start" || tool == "tab_terminal" {
         Duration::from_secs(60)
     } else {
         Duration::from_secs(20)

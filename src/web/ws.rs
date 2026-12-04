@@ -19,6 +19,7 @@ pub const KIND_MIC: u8 = 3;
 pub const KIND_MIC_REC: u8 = 4;
 
 pub const KIND_SNAPSHOT_GZ: u8 = 6;
+pub const KIND_SHELL: u8 = 8;
 pub const GZ_MIN: usize = 16 << 10;
 
 pub fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -172,6 +173,7 @@ fn write_loop<S: Read + Write>(mut ws: WebSocket<S>, c: &Client) {
                 }
             }
             Out::Output(uid, b) => Message::binary(frame(KIND_OUTPUT, uid, &b)),
+            Out::Shell(uid, b) => Message::binary(frame(KIND_SHELL, uid, &b)),
             Out::Audio(b) => Message::binary(frame(KIND_AUDIO, 0, &b)),
             Out::Picture(b) => Message::binary(b),
             Out::Resync(uid) => {
@@ -374,6 +376,8 @@ fn read_loop<S: Read + Write>(
                 };
                 if kind == KIND_INPUT {
                     on_input(hub, c, st, uid, data);
+                } else if kind == KIND_SHELL {
+                    crate::tab_shell::write_binary_input(uid, data);
                 } else if kind == KIND_MIC {
                     on_mic(c, st, data);
                 } else if kind == KIND_MIC_REC {
@@ -699,6 +703,13 @@ fn on_text(hub: &Arc<Hub>, c: &Arc<Client>, st: &mut ReadState, v: &Value) {
 
         "ebv" => {
             hub.send(ToApp::Embedded {
+                client: c.id,
+                v: v.clone(),
+            });
+        }
+
+        "shell" => {
+            hub.send(ToApp::Shell {
                 client: c.id,
                 v: v.clone(),
             });

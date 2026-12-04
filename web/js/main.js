@@ -3,6 +3,7 @@ import { $, h, on, emit, toast, paintIcons, isTouch, isDesk, DESK, store, uidOf,
 import { connect, conn, send, tool } from './conn.js';
 import { S, tabById } from './state.js';
 import { panes, sharingOf, paintSharingBtn, sharingSheet } from './term.js';
+import { toggleShell, shellShown, shellRunning } from './shell.js';
 import { initTabs, setTabActions, setTabArchive, tabOrder, renderTabs } from './tabs.js';
 import { initKeybar } from './keybar.js';
 import { paintAvatar } from './avatar.js';
@@ -60,6 +61,7 @@ window.__gtShowTab = (id) => {
 };
 window.__gtScrollBottom = () => panes.focused()?.scrollToLatest?.();
 window.__gtBrowserLayout = (m) => panes.focused()?.ebv?.setMobileLayout?.(m);
+window.__gtToggleShell = () => { const id = panes.focused()?.id; if (id) toggleShell(id); };
 
 let wantTab = qs.get('tab') || '';
 if (location.search.includes('t=') || wantTab || qs.has('embed')) history.replaceState(null, '', location.pathname);
@@ -435,6 +437,27 @@ $('#b-reader').onclick = () => {
 };
 on('reader-mode', syncReaderBtn);
 on('focus', syncReaderBtn);
+const syncShellBtn = () => {
+  const b = $('#b-shell');
+  if (!b) return;
+  const id = panes.focused()?.id;
+  const on = !!id && shellShown(id);
+  const live = !!id && shellRunning(id);
+  b.setAttribute('aria-pressed', String(on));
+  b.classList.toggle('on', on);
+  b.classList.toggle('dot-new', live && !on);
+};
+if ($('#b-shell')) {
+  $('#b-shell').onclick = () => {
+    const p = panes.focused();
+    if (!p?.id) { toast('Pick a tab first', 'info'); return; }
+    toggleShell(p.id);
+    syncShellBtn();
+  };
+}
+on('shell-mode', syncShellBtn);
+on('focus', syncShellBtn);
+on('state', syncShellBtn);
 $('#b-sessions').onclick = sessionsSheet;
 $('#b-apps').onclick = appsSheet;
 $('#b-sess2').onclick = () => { drawer(false); sessionsSheet(); };

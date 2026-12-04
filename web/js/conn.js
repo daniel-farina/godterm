@@ -1,6 +1,6 @@
 import { emit } from './util.js';
 
-export const KIND = { OUTPUT: 1, AUDIO: 2, AUDIO_IN: 3, SNAPSHOT_GZ: 6 };
+export const KIND = { OUTPUT: 1, AUDIO: 2, AUDIO_IN: 3, SNAPSHOT_GZ: 6, SHELL: 8 };
 const enc = new TextEncoder();
 
 let gz = typeof DecompressionStream === 'function';
@@ -161,6 +161,9 @@ export function sendBin(kind, uid, payload) {
   if (!ws || ws.readyState !== 1) return false;
   ws.send(binFrame(kind, uid, payload));
   return true;
+}
+export function sendShellInput(uid, payload) {
+  return sendBin(KIND.SHELL, uid, payload);
 }
 
 const QUEUE_MS = 10000;

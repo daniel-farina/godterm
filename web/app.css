@@ -578,7 +578,7 @@ label.li{cursor:pointer}label.li input[type=checkbox]{width:18px;height:18px;mar
  #top #b-loops.has{display:inline-flex}
  #top #b-split{order:13;display:inline-flex}
  #top #b-route{order:14}
- #top #b-find,#top #b-sessions,#top #b-reader,#top #b-tabmenu,#top #b-ptt[data-mode=off]{display:none!important}
+ #top #b-find,#top #b-sessions,#top #b-reader,#top #b-shell,#top #b-tabmenu,#top #b-ptt[data-mode=off]{display:none!important}
  #top .tr2-gap{order:20;flex:1;min-width:8px}
  #top #b-ptt:not([data-mode=off]){order:30;border-radius:16px;padding:0 10px 0 8px!important}
  #top #b-ptt .ml-s{display:none}#top #b-ptt .ml-l{display:inline;font-size:12.5px;font-weight:500}

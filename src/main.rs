@@ -21,6 +21,7 @@ mod app_claude_desktop_tests;
 mod app_continue;
 mod app_direct;
 mod app_embedded;
+mod app_shell;
 mod app_events;
 mod app_failover;
 mod app_followup;
@@ -314,6 +315,7 @@ mod tab_conv_tests;
 mod tab_groups;
 mod tab_history;
 mod tab_jobs;
+mod tab_shell;
 #[cfg(test)]
 mod tab_jobs_tests;
 mod tab_labels;

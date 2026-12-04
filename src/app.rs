@@ -2151,6 +2151,7 @@ impl App {
         }
         self.selection_tick();
         self.embedded_tick();
+        self.shell_tick();
         self.routes_tick();
         self.glowline_tick();
         self.headphone_tap_tick();
