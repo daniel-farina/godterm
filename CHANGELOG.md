@@ -7,6 +7,13 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Fixed
+- **macOS `GodTerm.app` DMG & Homebrew Cask launcher collision on case-insensitive APFS**: renamed the bundled CLI inside `GodTerm.app/Contents/MacOS/` from `godterm` to `godterm-cli` (updating `launch.sh`, `run.sh`, the Homebrew Cask `binary` target, and the self-updater) so copying the CLI during packaging never overwrites `Contents/MacOS/GodTerm` (the app launcher).
+
 ## [0.5.6] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

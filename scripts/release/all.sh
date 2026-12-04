@@ -25,16 +25,20 @@ if [[ -z "${KEEP_DIST:-}" && -d "$DIST" ]]; then
 fi
 mkdir -p "$DIST"
 from_ci() {
-  local wf="$1" tag="$2" before id
+  local wf="$1" tag="$2" before id out
   shift 2
   before="$(gh run list --repo daniel-farina/godterm --workflow "$wf" --limit 1 --json databaseId --jq '.[0].databaseId // 0')"
-  gh workflow run "$wf" --repo daniel-farina/godterm -f ref="$sha"
-  for _ in $(seq 60); do
-    id="$(gh run list --repo daniel-farina/godterm --workflow "$wf" --limit 1 --json databaseId --jq '.[0].databaseId // 0')"
-    [[ "$id" != "$before" ]] && break
-    sleep 5
-  done
-  [[ "$id" != "$before" ]] || { echo "$wf did not start" >&2; exit 1; }
+  out="$(gh workflow run "$wf" --repo daniel-farina/godterm -f ref="$sha" 2>&1)"
+  echo "$out"
+  id="$(printf '%s\n' "$out" | sed -nE 's|.*/actions/runs/([0-9]+).*|\1|p' | head -1)"
+  if [[ -z "$id" ]]; then
+    for _ in $(seq 60); do
+      id="$(gh run list --repo daniel-farina/godterm --workflow "$wf" --limit 1 --json databaseId --jq '.[0].databaseId // 0')"
+      [[ "$id" -gt "$before" ]] && break
+      sleep 5
+    done
+    [[ "$id" -gt "$before" ]] || { echo "$wf did not start" >&2; exit 1; }
+  fi
   echo "==> waiting for $wf run $id"
   gh run watch "$id" --repo daniel-farina/godterm --exit-status >/dev/null
   gh run download "$id" --repo daniel-farina/godterm --dir "$DIST/ci-$tag"
