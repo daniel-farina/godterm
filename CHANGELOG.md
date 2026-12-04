@@ -7,6 +7,13 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Fixed
+- **Shared tab shell hanging on a blinking cursor with Unicode prompts**: fixed a multi-byte UTF-8 byte-slice panic in `redact_line()` and `strip_ansi()` (`src/tab_shell.rs`) that crashed the shell PTY reader thread on prompts containing Unicode icons (e.g. Starship / Oh-My-Zsh `➜`, `❯`, `⚡`), and ordered WebSocket snapshot replies strictly before live PTY subscription so `term.reset()` never clears an initial prompt.
+
 ## [0.5.5] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

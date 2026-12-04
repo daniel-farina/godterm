@@ -173,7 +173,7 @@ fn redact_line(line: &str) -> String {
         }
 
         // 2. "Bearer <token>"
-        if rest.len() > 7 && rest[..7].eq_ignore_ascii_case("bearer ") {
+        if rest.as_bytes().len() > 7 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
             out.push_str(&rest[..7]);
             let mut end = 7;
             while end < rest.len() {
@@ -221,9 +221,9 @@ fn redact_line(line: &str) -> String {
                         v_start += 1;
                     }
                     // Preserve auth scheme ("Bearer ", "Basic ", "Token ") and redact the credential after it.
-                    for scheme in ["bearer ", "basic ", "token "] {
+                    for scheme in [b"bearer ".as_slice(), b"basic ".as_slice(), b"token ".as_slice()] {
                         if v_start + scheme.len() <= bytes.len()
-                            && line[v_start..v_start + scheme.len()].eq_ignore_ascii_case(scheme)
+                            && bytes[v_start..v_start + scheme.len()].eq_ignore_ascii_case(scheme)
                         {
                             v_start += scheme.len();
                             while v_start < bytes.len() && bytes[v_start] == b' ' {
@@ -251,6 +251,9 @@ fn redact_line(line: &str) -> String {
                         {
                             v_end += 1;
                         }
+                    }
+                    while v_end < bytes.len() && !line.is_char_boundary(v_end) {
+                        v_end += 1;
                     }
                     if v_end > v_start + 3 {
                         out.push_str(key);
@@ -449,14 +452,24 @@ fn strip_ansi(input: &str) -> String {
                 }
                 b'(' | b')' | b'*' | b'+' => {
                     i = (i + 2).min(bytes.len());
+                    while i < bytes.len() && !input.is_char_boundary(i) {
+                        i += 1;
+                    }
                 }
                 _ => {
                     i += 1;
+                    while i < bytes.len() && !input.is_char_boundary(i) {
+                        i += 1;
+                    }
                 }
             }
             continue;
         }
         if bytes[i] == b'\r' || bytes[i] == 0x07 || bytes[i] == 0x08 {
+            i += 1;
+            continue;
+        }
+        if !input.is_char_boundary(i) {
             i += 1;
             continue;
         }
@@ -880,23 +893,6 @@ impl ShellSession {
             .remove(&client);
     }
 
-    fn snapshot_payload(&self) -> (String, u16, u16, bool, PathBuf, String, String, bool) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let raw_bytes: Vec<u8> = st.raw.iter().copied().collect();
-        let snap = String::from_utf8_lossy(&raw_bytes).into_owned();
-        let failed = st.last_cmd_failed || st.exit_code.is_some_and(|c| c != 0);
-        (
-            snap,
-            st.cols,
-            st.rows,
-            st.running,
-            st.live_cwd.clone(),
-            st.name.clone(),
-            st.title.clone(),
-            failed,
-        )
-    }
-
     fn screen_text(&self, max_lines: Option<usize>) -> (String, (u16, u16), bool, PathBuf) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let screen = st.parser.screen();
@@ -1263,6 +1259,38 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
         out.text(body.to_string());
     };
 
+    let attach_reply = |s: &Arc<ShellSession>| {
+        unsubscribe_tab_for_client(client, ctx.uid);
+        if let Ok(mut reg) = registry().lock() {
+            reg.client_focus.insert((client, ctx.uid), s.shell_id);
+        }
+        let shells = tab_shells_summary(ctx.uid);
+        let hist = log_path(ctx.uid, s.shell_id).to_string_lossy().into_owned();
+        // Hold `s.state` across reading the snapshot, queueing the JSON reply,
+        // and subscribing `out` so the open/snapshot frame is always delivered
+        // before any subsequent live binary PTY chunks (preventing `term.reset()`
+        // on the client from wiping an initial prompt).
+        let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_bytes: Vec<u8> = st.raw.iter().copied().collect();
+        let snap = String::from_utf8_lossy(&raw_bytes).into_owned();
+        let failed = st.last_cmd_failed || st.exit_code.is_some_and(|c| c != 0);
+        reply(json!({
+            "ok": true,
+            "shell_id": s.shell_id,
+            "name": st.name,
+            "title": st.title,
+            "failed": failed,
+            "cols": st.cols,
+            "rows": st.rows,
+            "running": st.running,
+            "cwd": st.live_cwd.to_string_lossy(),
+            "snapshot": snap,
+            "shells": shells,
+            "history_path": hist,
+        }));
+        s.subscribe(client, Arc::clone(out));
+    };
+
     match op {
         "open" => {
             let cols = v["cols"].as_u64().unwrap_or(DEFAULT_COLS as u64) as u16;
@@ -1270,29 +1298,10 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
             let name = v["name"].as_str();
             match get_or_spawn(ctx, req_sid, name, cols, rows, "user", true) {
                 Ok(s) => {
-                    unsubscribe_tab_for_client(client, ctx.uid);
-                    s.subscribe(client, Arc::clone(out));
-                    if let Ok(mut reg) = registry().lock() {
-                        reg.client_focus.insert((client, ctx.uid), s.shell_id);
-                    }
                     if cols >= 20 && rows >= 6 {
                         s.resize(cols, rows);
                     }
-                    let (snap, c, r, running, cwd, sname, title, failed) = s.snapshot_payload();
-                    reply(json!({
-                        "ok": true,
-                        "shell_id": s.shell_id,
-                        "name": sname,
-                        "title": title,
-                        "failed": failed,
-                        "cols": c,
-                        "rows": r,
-                        "running": running,
-                        "cwd": cwd.to_string_lossy(),
-                        "snapshot": snap,
-                        "shells": tab_shells_summary(ctx.uid),
-                        "history_path": log_path(ctx.uid, s.shell_id).to_string_lossy(),
-                    }));
+                    attach_reply(&s);
                 }
                 Err(e) => reply(json!({"ok": false, "error": e})),
             }
@@ -1306,28 +1315,7 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
                 Err(e) => return reply(json!({"ok": false, "error": e})),
             };
             match get_or_spawn(ctx, sid, name, cols, rows, "user", true) {
-                Ok(s) => {
-                    unsubscribe_tab_for_client(client, ctx.uid);
-                    s.subscribe(client, Arc::clone(out));
-                    if let Ok(mut reg) = registry().lock() {
-                        reg.client_focus.insert((client, ctx.uid), s.shell_id);
-                    }
-                    let (snap, c, r, running, cwd, sname, title, failed) = s.snapshot_payload();
-                    reply(json!({
-                        "ok": true,
-                        "shell_id": s.shell_id,
-                        "name": sname,
-                        "title": title,
-                        "failed": failed,
-                        "cols": c,
-                        "rows": r,
-                        "running": running,
-                        "cwd": cwd.to_string_lossy(),
-                        "snapshot": snap,
-                        "shells": tab_shells_summary(ctx.uid),
-                        "history_path": log_path(ctx.uid, s.shell_id).to_string_lossy(),
-                    }));
-                }
+                Ok(s) => attach_reply(&s),
                 Err(e) => reply(json!({"ok": false, "error": e})),
             }
         }
@@ -1372,28 +1360,7 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
                 })
             };
             match get_or_spawn(ctx, req_sid, old_name.as_deref(), cols, rows, "user", true) {
-                Ok(s) => {
-                    unsubscribe_tab_for_client(client, ctx.uid);
-                    s.subscribe(client, Arc::clone(out));
-                    if let Ok(mut reg) = registry().lock() {
-                        reg.client_focus.insert((client, ctx.uid), s.shell_id);
-                    }
-                    let (snap, c, r, running, cwd, sname, title, failed) = s.snapshot_payload();
-                    reply(json!({
-                        "ok": true,
-                        "shell_id": s.shell_id,
-                        "name": sname,
-                        "title": title,
-                        "failed": failed,
-                        "cols": c,
-                        "rows": r,
-                        "running": running,
-                        "cwd": cwd.to_string_lossy(),
-                        "snapshot": snap,
-                        "shells": tab_shells_summary(ctx.uid),
-                        "history_path": log_path(ctx.uid, s.shell_id).to_string_lossy(),
-                    }));
-                }
+                Ok(s) => attach_reply(&s),
                 Err(e) => reply(json!({"ok": false, "error": e})),
             }
         }
@@ -1889,6 +1856,23 @@ mod tests {
         assert_eq!(named_key_bytes("Tab"), Some(&b"\t"[..]));
         assert_eq!(named_key_bytes("Up"), Some(&b"\x1b[A"[..]));
         assert_eq!(named_key_bytes("invalid_key"), None);
+    }
+
+    #[test]
+    fn redact_and_strip_ansi_never_panic_on_utf8_prompts() {
+        let samples = [
+            "➜  qwen4 git:(main) ✗ ",
+            "╭─ ~/qwen4  main ⚡\n╰─❯ ",
+            "📁 ~/proj ❯ echo hi\r\n",
+            "123456❯rest",
+            "12345❯rest",
+            "\x1b[32m➜\x1b[0m \x1b(❯test\x1b]0;~/qwen4 ⚡\x07",
+            "AUTH=❯secret_value_12345",
+        ];
+        for s in samples {
+            let clean = strip_ansi(s);
+            let _ = redact_secrets(&clean);
+        }
     }
 
     #[test]
