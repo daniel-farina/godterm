@@ -147,7 +147,7 @@ function render() {
       const left = a?.effective_left_pct ?? a?.five_hour_left_pct;
       const eta = a?.quota_forecast?.eta_minutes;
       const etaTip = eta != null && eta > 0 && eta <= 90 ? ` (~${eta}m left at current burn)` : '';
-      html += `<div class="acct"><span class="an">${esc(g.label)}${a?.harness && a.harness !== 'claude' ? ' · ' + esc(a.harness) : ''}${emailOf(a) ? ` <span class="em">${esc(emailOf(a))}</span>` : ''}</span>`;
+      html += `<div class="acct" data-acct="${esc(g.acct)}"><span class="an">${esc(g.label)}${a?.harness && a.harness !== 'claude' ? ' · ' + esc(a.harness) : ''}${emailOf(a) ? ` <span class="em">${esc(emailOf(a))}</span>` : ''}</span>`;
       if (left != null) html += `<span class="meter" title="${esc(left)}% left${esc(etaTip)}"><i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i></span>`;
       html += `<span>${g.tabs.length}</span></div>`;
     } else if (grp === 'project') {
@@ -157,6 +157,8 @@ function render() {
       const busyCount = g.tabs.filter((t) => BUSY.has(t.state) || t.busy).length;
       html += `<div class="acct proj-hd"><span class="an" title="${esc(g.folder || g.label)}">${esc(g.label)}${branch ? ` <span class="proj-br">${esc(branch)}</span>` : ''}${hasBrowser ? ' <span class="proj-br" title="Chrome profile bound">Chrome</span>' : ''}</span>` +
         `<span class="proj-rt">${busyCount ? `<span class="proj-busy" title="${busyCount} working">${busyCount}●</span>` : ''}<span>${g.tabs.length}</span>${g.folder ? `<button type="button" class="proj-add" data-proj-new="${esc(g.folder)}" title="New tab in ${esc(g.label)}" aria-label="New tab in ${esc(g.label)}">+</button>` : ''}</span></div>`;
+    } else if (grp === 'harness') {
+      html += `<div class="acct" data-h="${esc(harnessOf(g.tabs[0] || {}))}"><span class="an" title="${esc(g.label)}">${esc(g.label)}</span><span>${g.tabs.length}</span></div>`;
     } else if (grp !== 'none') {
       html += `<div class="acct"><span class="an" title="${esc(g.label)}">${esc(g.label)}</span><span>${g.tabs.length}</span></div>`;
     }
@@ -185,7 +187,7 @@ const isGitHazard = (w) => /conflict|detach|rebase|merge|diverge|behind|error|fa
       const slot = multi ? paneSlot.get(t.id) : 0;
       const paneTag = slot ? `<span class="pane-pill${isCur ? ' cur' : ''}" title="Split pane ${slot}${isCur ? ' (selected)' : ''}" aria-label="Pane ${slot}${isCur ? ', selected' : ''}">${slot}</span>` : '';
       const qhBadge = harnessOf(t) === 'qwen' ? ` ${qwenPillHtml(t.qwen_harness || S.accounts.find((a) => a.account === t.account)?.qwen_harness || 'claude', 'row-qpill')}` : '';
-      html += `<div class="row${isShown ? ' on' : ''}${isCur ? ' cur' : ''}${av ? ' hasav' : ''}${tcOf(t) ? ' tc" style="' + tcStyle(t) : ''}" role="listitem" tabindex="0" aria-current="${isCur ? 'true' : isShown ? 'location' : 'false'}" data-id="${esc(t.id)}" draggable="${isDesk()}">` +
+      html += `<div class="row${isShown ? ' on' : ''}${isCur ? ' cur' : ''}${av ? ' hasav' : ''}${tcOf(t) ? ' tc" style="' + tcStyle(t) : ''}" role="listitem" tabindex="0" aria-current="${isCur ? 'true' : isShown ? 'location' : 'false'}" data-id="${esc(t.id)}" data-acct="${esc(t.account)}" data-h="${esc(harnessOf(t))}" draggable="${isDesk()}">` +
         `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t), t)}${esc(t.name)}${qhBadge}${t.pinned ? ` <span class="pin-ic" title="Pinned" aria-label="Pinned">${icon('pin')}</span>` : ''}${need ? ' <span class="need-q" title="Needs your input">?</span>' : ''}${qn > 0 ? ` <span class="q-pill" title="${qn} queued prompt${qn > 1 ? 's' : ''}">+${qn}</span>` : ''}${gitTag}</span>` +
         `<span class="s${need ? ' need' : ''}">${t.route ? `<span class="rtb" data-s="${t.route.state === 'on' || t.route.state === 'idle' ? 'on' : 'warn'}" title="${esc(t.route.detail || 'Routed via ' + t.route.name)}">via ${esc(t.route.name)}</span> ` : ''}${prev ? `<span class="prev" title="${esc(prev)}">${esc(prev)}</span>` : esc(meta)}</span>${prev && meta ? `<span class="s s-meta">${esc(meta)}</span>` : ''}</span>${indicators(t)}${paneTag}<button class="ib ar" data-arch="1" aria-label="${!t.running && !t.session_id ? 'Remove empty tab ' : 'Archive '}${esc(t.name)}" title="${!t.running && !t.session_id ? 'Remove empty tab' : 'Archive (undo for 5 s)'}">${icon(!t.running && !t.session_id ? 'x' : 'archive')}</button><button class="ib act-b" data-act="1" aria-label="Tab actions" title="Tab actions">${icon('dots')}</button></div>`;
     }
@@ -352,9 +354,88 @@ export function initTabs() {
     const row = e.target.closest('.row:not(.frow)');
     if (row) { e.preventDefault(); tabActions(row.dataset.id, { x: e.clientX, y: e.clientY }); }
   });
+  let dragTabId = '';
+  const clearDropHints = () => {
+    for (const el of list.querySelectorAll('.drop-target')) {
+      el.classList.remove('drop-target');
+      el.removeAttribute('data-drop-hint');
+    }
+    const dockEl = $('#side-dock');
+    if (dockEl) {
+      for (const el of dockEl.querySelectorAll('.drop-ring')) el.classList.remove('drop-ring');
+      const cap = dockEl.querySelector('.dock-cap');
+      const tx = cap?.querySelector('.dock-cap-tx');
+      if (cap && tx && cap.classList.contains('drop-mode')) {
+        cap.classList.remove('drop-mode', 'hover');
+        tx.textContent = cap.dataset.base || '';
+        cap.style.setProperty('--dc', cap.dataset.baseCol || 'var(--dim)');
+      }
+    }
+  };
   list.addEventListener('dragstart', (e) => {
     const row = e.target.closest('.row');
-    if (row) e.dataTransfer.setData('text/gt-tab', row.dataset.id);
+    if (!row) return;
+    dragTabId = row.dataset.id || '';
+    row.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/gt-tab', dragTabId);
+  });
+  list.addEventListener('dragend', () => {
+    dragTabId = '';
+    for (const el of list.querySelectorAll('.row.dragging')) el.classList.remove('dragging');
+    clearDropHints();
+  });
+  const resolveListDropTarget = (targetEl) => {
+    const acctEl = targetEl.closest('.acct[data-acct]');
+    if (acctEl) return { kind: 'acct', acct: Number(acctEl.dataset.acct), el: acctEl };
+    const harEl = targetEl.closest('.acct[data-h]');
+    if (harEl) return { kind: 'harness', h: harEl.dataset.h, el: harEl };
+    const rowEl = targetEl.closest('.row[data-acct]');
+    if (rowEl && grp === 'account') {
+      const a = Number(rowEl.dataset.acct);
+      const hd = list.querySelector(`.acct[data-acct="${a}"]`) || rowEl;
+      return { kind: 'acct', acct: a, el: hd };
+    }
+    if (rowEl && grp === 'harness' && rowEl.dataset.h) {
+      const hk = rowEl.dataset.h;
+      const hd = list.querySelector(`.acct[data-h="${hk}"]`) || rowEl;
+      return { kind: 'harness', h: hk, el: hd };
+    }
+    return null;
+  };
+  list.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.includes('text/gt-tab')) return;
+    const srcTab = dragTabId ? S.tabs.find((x) => x.id === dragTabId) : null;
+    const hit = resolveListDropTarget(e.target);
+    if (!hit) { clearDropHints(); return; }
+    if (hit.kind === 'acct' && srcTab && srcTab.account === hit.acct) { clearDropHints(); return; }
+    if (hit.kind === 'harness' && srcTab && harnessOf(srcTab) === hit.h) { clearDropHints(); return; }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    clearDropHints();
+    hit.el.classList.add('drop-target');
+    const srcH = srcTab ? harnessOf(srcTab) : '';
+    const dstH = hit.kind === 'harness'
+      ? hit.h
+      : (S.accounts.find((a) => a.account === hit.acct)?.harness || 'claude');
+    hit.el.setAttribute('data-drop-hint', srcH && dstH && srcH !== dstH ? 'Handoff here' : 'Move here');
+  });
+  list.addEventListener('dragleave', (e) => {
+    if (!list.contains(e.relatedTarget)) clearDropHints();
+  });
+  list.addEventListener('drop', (e) => {
+    if (!e.dataTransfer.types.includes('text/gt-tab')) return;
+    const tabId = e.dataTransfer.getData('text/gt-tab') || dragTabId;
+    const hit = resolveListDropTarget(e.target);
+    clearDropHints();
+    dragTabId = '';
+    if (!tabId || !hit) return;
+    e.preventDefault();
+    if (hit.kind === 'acct') {
+      import('./manage.js').then((m) => m.moveTabWithUndo(tabId, hit.acct));
+    } else if (hit.kind === 'harness') {
+      import('./manage.js').then((m) => m.moveTabToProvider(tabId, hit.h));
+    }
   });
   on('state', render);
   on('asks', render);
@@ -386,6 +467,37 @@ export function initTabs() {
       if (b) paintCap(b);
     });
     dock.addEventListener('focusout', () => paintCap(null));
+    dock.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer.types.includes('text/gt-tab')) return;
+      const b = e.target.closest('.dock-ring[data-h]');
+      if (!b || !b.dataset.h) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      for (const el of dock.querySelectorAll('.drop-ring')) if (el !== b) el.classList.remove('drop-ring');
+      b.classList.add('drop-ring');
+      const cap = dock.querySelector('.dock-cap');
+      const tx = cap?.querySelector('.dock-cap-tx');
+      if (cap && tx) {
+        const srcTab = dragTabId ? S.tabs.find((x) => x.id === dragTabId) : null;
+        const cross = srcTab && harnessOf(srcTab) !== b.dataset.h;
+        tx.textContent = `Drop to ${cross ? 'handoff' : 'move'} → ${HARNESS[b.dataset.h] || b.dataset.h}`;
+        cap.style.setProperty('--dc', b.dataset.col || 'var(--accent)');
+        cap.classList.add('hover', 'drop-mode');
+      }
+    });
+    dock.addEventListener('dragleave', (e) => {
+      if (!dock.contains(e.relatedTarget)) clearDropHints();
+    });
+    dock.addEventListener('drop', (e) => {
+      if (!e.dataTransfer.types.includes('text/gt-tab')) return;
+      const b = e.target.closest('.dock-ring[data-h]');
+      const tabId = e.dataTransfer.getData('text/gt-tab') || dragTabId;
+      clearDropHints();
+      dragTabId = '';
+      if (!b || !b.dataset.h || !tabId) return;
+      e.preventDefault();
+      import('./manage.js').then((m) => m.moveTabToProvider(tabId, b.dataset.h));
+    });
     dock.addEventListener('click', (e) => {
       const b = e.target.closest('.dock-ring');
       if (!b) return;

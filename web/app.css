@@ -136,7 +136,11 @@ select{padding-right:4px}
 .st-seg button:hover{background:var(--panel2)}
 .chip.on{border-color:color-mix(in srgb,var(--accent) 42%,transparent);color:var(--text);background:color-mix(in srgb,var(--accent) 16%,var(--panel2));font-weight:500}
 #list{flex:1;overflow-y:auto;overscroll-behavior:contain;padding-bottom:8px}
-.acct{display:flex;align-items:center;gap:8px;padding:12px 12px 4px;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+.acct{display:flex;align-items:center;gap:8px;padding:12px 12px 4px;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px;transition:background .12s,color .12s,box-shadow .12s}
+.acct.drop-target{background:color-mix(in srgb,var(--accent) 18%,var(--panel2));color:var(--text);border-radius:8px;margin:2px 6px;padding:8px 10px;box-shadow:inset 0 0 0 1.5px var(--accent)}
+.acct.drop-target::after{content:attr(data-drop-hint);flex:none;font-size:10px;font-weight:700;letter-spacing:.03em;padding:2px 7px;border-radius:999px;background:var(--accent);color:var(--accent-ink);text-transform:none}
+.row.dragging{opacity:.48}
+.dock-ring.drop-ring{transform:scale(1.16)!important;box-shadow:0 0 0 2.5px var(--hc,var(--accent)),0 0 14px color-mix(in srgb,var(--hc,var(--accent)) 55%,transparent)!important;background:color-mix(in srgb,var(--hc,var(--accent)) 28%,var(--panel2))!important;opacity:1!important}
 .acct .an{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .meter{width:46px;height:5px;border-radius:3px;background:var(--line);overflow:hidden;flex:none}
 .meter i{display:block;height:100%;background:var(--ok)}

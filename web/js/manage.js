@@ -272,10 +272,29 @@ const LOOSE = /working|approval|unsent|on the way|busy|background|queued|force/;
 const BUSYSTATE = new Set(['working', 'background', 'busy', 'approval', 'waiting', 'blocked', 'confirm']);
 const busyNow = (t) => !!t && (BUSYSTATE.has(t.state) || BUSYSTATE.has(t.label) || !!t.busy);
 
+function closeInsteadOfArchiveSheet(t, why) {
+  const hasUnsent = /unsent/i.test(String(why || ''));
+  const note = hasUnsent
+    ? 'GodTerm does not see a saved conversation ID for this tab yet (so it cannot be restored from Archived), and it has unsent text in its input box. Close this tab instead?'
+    : 'GodTerm does not see a saved conversation ID for this tab yet, so it cannot be restored from Archived. Close this tab instead?';
+  openSheet({ kind: 'confirm' }, h('div.sh-title', {}, h('span', {}, 'Close ' + t.name + '?')),
+    h('div.appr-q', {}, note),
+    h('div.appr-btns', {},
+      h('button.btn.bad', { onclick: async () => { closeSheet(); await run('close_tabs', { tab: t.id, force: true }, 'Closed ' + t.name); } }, 'Close tab'),
+      h('button.btn', { onclick: closeSheet }, 'Cancel')));
+}
+
 function archiveAnyway(t, why) {
   openSheet({ kind: 'confirm' }, h('div.sh-title', {}, h('span', {}, 'Archive ' + t.name + '?')),
     h('div.appr-q', {}, (why ? 'It ' + why.replace(/^it /, '') + '. ' : 'It is working. ') + 'Archiving stops what it is doing.'),
-    h('div.appr-btns', {}, h('button.btn.bad', { onclick: async () => { closeSheet(); await run('archive_tabs', { tab: t.id, force: true }, 'Archived'); } }, 'Archive anyway'),
+    h('div.appr-btns', {}, h('button.btn.bad', { onclick: async () => {
+      closeSheet();
+      const r = await tool('archive_tabs', { tab: t.id, force: true });
+      const err = r.error || r.result?.error || '';
+      if (r.ok !== false && !err) { toast(say(r, 'Archived'), 'ok'); return; }
+      if (NOTHING_TO_ARCHIVE.test(err)) { closeInsteadOfArchiveSheet(t, err); return; }
+      toast(err || 'It did not work', 'error');
+    } }, 'Archive anyway'),
       h('button.btn', { onclick: closeSheet }, 'Cancel')));
 }
 
@@ -291,8 +310,9 @@ async function archive(t) {
   const r = await tool('archive_tabs', { tab: t.id });
   const err = r.error || r.result?.error || '';
   if (r.ok !== false && !err) { toast(say(r, 'Archived'), 'ok'); return; }
-  if (!t.running && NOTHING_TO_ARCHIVE.test(err)) {
-    await run('close_tabs', { tab: t.id }, 'Removed empty tab');
+  if (NOTHING_TO_ARCHIVE.test(err)) {
+    if (!t.running) await run('close_tabs', { tab: t.id }, 'Removed empty tab');
+    else closeInsteadOfArchiveSheet(t, err);
     return;
   }
   if (!/force/.test(err)) { toast(err || 'It did not work', 'error'); return; }
@@ -344,8 +364,9 @@ export async function archiveSoon(id) {
   const pre = await tool('archive_tabs', { tab: id, dry_run: true });
   const err = pre.error || pre.result?.error || '';
   if (pre.ok === false || err) {
-    if (!t.running && NOTHING_TO_ARCHIVE.test(err)) {
-      await run('close_tabs', { tab: id }, 'Removed empty tab');
+    if (NOTHING_TO_ARCHIVE.test(err)) {
+      if (!t.running) await run('close_tabs', { tab: id }, 'Removed empty tab');
+      else closeInsteadOfArchiveSheet(t, err);
       return;
     }
     if (/force/.test(err)) return archiveAnyway(t);
@@ -354,8 +375,9 @@ export async function archiveSoon(id) {
   }
   const skip = pre.result?.skipped?.[0];
   if (skip) {
-    if (!t.running && NOTHING_TO_ARCHIVE.test(skip.reason || '')) {
-      await run('close_tabs', { tab: id }, 'Removed empty tab');
+    if (NOTHING_TO_ARCHIVE.test(skip.reason || '')) {
+      if (!t.running) await run('close_tabs', { tab: id }, 'Removed empty tab');
+      else closeInsteadOfArchiveSheet(t, skip.reason);
       return;
     }
     if (LOOSE.test(skip.reason || '')) return archiveAnyway(t, skip.reason);
@@ -397,12 +419,118 @@ function renameSheet(t) {
   if (!liveNow) setTimeout(() => inp.select(), 50);
 }
 
-function moveNowSheet(t, to, why) {
+function moveNowSheet(t, to, why, onMoved = null) {
   const acct = S.accounts.find((a) => a.account === to);
   openSheet({ kind: 'confirm' }, h('div.sh-title', {}, h('span', {}, t.name + ' is busy')),
     h('div.appr-q', {}, `Busy: ${why}. It moves to ${acct ? acct.label : 'the other account'} when they finish.`),
-    h('div.appr-btns', {}, h('button.btn.bad', { onclick: async () => { closeSheet(); await run('move_now', { tab: t.id, to }, 'Moved'); } }, 'Move now (stops the agents)'),
+    h('div.appr-btns', {}, h('button.btn.bad', { onclick: async () => {
+      closeSheet();
+      const r = await tool('move_now', { tab: t.id, to });
+      if (r.ok === false || r.error || r.result?.error) {
+        toast(r.error || r.result?.error || 'It did not work', 'error');
+        return;
+      }
+      if (onMoved) onMoved(r);
+      else toast('Moved', 'ok');
+    } }, 'Move now (stops the agents)'),
       h('button.btn', { onclick: closeSheet }, 'Wait for them')));
+}
+
+function resolveMovedTabId(origId, res, targetAccount, tabName) {
+  const fromRes = res?.result?.moved?.[0]?.now || res?.result?.now || res?.result?.tab;
+  if (fromRes) return String(fromRes).startsWith('t') ? String(fromRes) : 't' + fromRes;
+  const origUid = String(origId).replace(/^t/, '');
+  const mapped = S.moved && S.moved[origUid];
+  if (mapped != null) return 't' + mapped;
+  const match = (S.tabs || []).find((x) => x.account === targetAccount && x.name === tabName && x.id !== origId);
+  return match ? match.id : origId;
+}
+
+export async function moveTabWithUndo(tabId, targetAccount, { copy = false } = {}) {
+  const t = tabById(tabId);
+  const dest = (S.accounts || []).find((a) => a.account === targetAccount);
+  if (!t || !dest) return false;
+  if (!copy && t.account === targetAccount) return false;
+  const fromAcct = t.account;
+  const fromLabel = t.account_label || (S.accounts || []).find((a) => a.account === fromAcct)?.label || 'previous account';
+  const fromH = harnessOf(fromAcct);
+  const toH = dest.harness || 'claude';
+  const cross = fromH !== toH;
+  const tabName = t.name;
+
+  const showUndo = (r) => {
+    const movedId = resolveMovedTabId(t.id, r, targetAccount, tabName);
+    const verb = copy ? 'Duplicated' : cross ? 'Handed off' : 'Moved';
+    const msg = cross
+      ? `${verb} "${tabName}" → ${dest.label} (${providerLabel(toH)})`
+      : `${verb} "${tabName}" → ${dest.label}`;
+    toast(msg, 'ok sticky', !copy && fromAcct != null ? {
+      label: 'Undo',
+      fn: async () => {
+        const curId = resolveMovedTabId(t.id, r, targetAccount, tabName);
+        const target = tabById(curId) ? curId : (S.tabs || []).find((x) => x.account === targetAccount && x.name === tabName)?.id || movedId;
+        const ur = await tool('move_tab', { tab: target, to: fromAcct });
+        if (ur.result?.waiting_for?.length) {
+          await run('move_now', { tab: target, to: fromAcct }, `Restored "${tabName}" → ${fromLabel}`);
+          return;
+        }
+        if (ur.ok === false || ur.error || ur.result?.error) {
+          toast(ur.error || ur.result?.error || 'Could not undo move', 'error');
+          return;
+        }
+        toast(`Undid move: "${tabName}" → ${fromLabel}`, 'ok');
+      },
+    } : null, 12000);
+  };
+
+  const r = await tool('move_tab', { tab: t.id, to: targetAccount, copy: copy || undefined });
+  const err = r.error || r.result?.error || '';
+  if (r.ok === false || err) {
+    toast(err || 'Could not move tab', 'error');
+    return false;
+  }
+  const w = r?.result?.waiting_for?.[0];
+  if (w && !copy) {
+    moveNowSheet(t, targetAccount, w.why, showUndo);
+    return true;
+  }
+  showUndo(r);
+  return true;
+}
+
+export async function moveTabToProvider(tabId, providerKey) {
+  const t = tabById(tabId);
+  if (!t || !providerKey) return;
+  const candidates = (S.accounts || []).filter((a) => (a.harness || 'claude') === providerKey && a.account !== t.account && acctUsable(a));
+  if (!candidates.length) {
+    if (providerKey === 'qwen') {
+      toast('Configure Qwen4 first to move tabs onto it', 'info');
+      import('./qwen4.js').then((m) => m.qwen4Sheet());
+      return;
+    }
+    const sameAlready = (S.accounts || []).some((a) => (a.harness || 'claude') === providerKey && a.account === t.account);
+    toast(sameAlready ? `"${t.name}" is already on the only ${providerLabel(providerKey)} account` : `No usable ${providerLabel(providerKey)} account found`, 'warn');
+    return;
+  }
+  if (candidates.length === 1) {
+    await moveTabWithUndo(t.id, candidates[0].account);
+    return;
+  }
+  const cross = harnessOf(t.account) !== providerKey;
+  openSheet({ kind: 'confirm' },
+    h('div.sh-title', {}, h('span', {}, `${cross ? 'Handoff' : 'Move'} "${t.name}" to ${providerLabel(providerKey)}`), h('button.ib', { 'aria-label': 'Close', onclick: closeSheet, html: icon('x') })),
+    h('div.mnote', {}, cross
+      ? `Choose a ${providerLabel(providerKey)} account to hand this conversation off to (Undo is available right after).`
+      : `Choose which ${providerLabel(providerKey)} account to move this conversation to (Undo is available right after).`),
+    h('div.list', {}, ...candidates.map((a) => {
+      const left = a.effective_left_pct ?? a.five_hour_left_pct;
+      const hint = left != null ? `${left}% left` : a.login_state === 'cli' ? 'CLI' : '';
+      return h('button.li', {
+        type: 'button',
+        onclick: () => { closeSheet(); moveTabWithUndo(t.id, a.account); },
+      }, h('span.ll', {}, a.label, emailOf(a) ? h('span.ls', {}, emailOf(a)) : null), hint ? h('span.lh', {}, hint) : null);
+    })),
+  );
 }
 
 const PROVIDER_ORDER = ['claude', 'qwen', 'antigravity', 'grok', 'codex', 'cursor', 'opencode'];
@@ -420,12 +548,7 @@ function moveSheet(t, kind) {
     moveProvider = null;
     leave();
     if (kind === 'copy') await run('copy_session', { session: t.session_id, account: to }, verbs[kind][1]);
-    else {
-      const r = await run('move_tab', { tab: t.id, to, copy: kind === 'dup' || undefined }, verbs[kind][1]);
-
-      const w = r?.result?.waiting_for?.[0];
-      if (w && kind === 'move') moveNowSheet(t, to, w.why);
-    }
+    else await moveTabWithUndo(t.id, to, { copy: kind === 'dup' });
   };
   const renderAccountRow = (a) => {
     const left = a.effective_left_pct ?? a.five_hour_left_pct;

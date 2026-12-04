@@ -7,6 +7,16 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Drag-and-drop conversations across accounts & providers (with 1-click Undo)**: drag any tab in the sidebar onto another account group or onto any provider icon in the bottom-left dock (Claude, Antigravity, Codex, Grok, Cursor, OpenCode, Qwen4) to move or hand off the conversation — with live `Move here` / `Handoff here` drop highlights and a 12-second **Undo** toast to revert immediately if dropped by mistake.
+
+### Fixed
+- **Archiving Antigravity & un-integrated CLI tabs without a saved session ID**: `archive_plan_for` now refreshes session detection before checking blockers, and the web UI offers a clean **Close tab** confirmation instead of retrying `archive_tabs(force=true)` into a hard-block error toast when a running tab has no resumable conversation ID yet.
+
 ## [0.5.4] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

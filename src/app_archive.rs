@@ -643,6 +643,7 @@ impl App {
         &mut self,
         args: &Value,
     ) -> Result<(Value, String, bool), String> {
+        self.detect_sessions();
         let (ok, skipped) = self.archive_select(args)?;
         if ok.is_empty() {
             return Err(if skipped.is_empty() {
