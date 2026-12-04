@@ -48,13 +48,21 @@ import { closeSheet, sheetOpen, sheetKind } from './sheet.js';
 const root = document.documentElement;
 paintIcons();
 if (isTouch()) document.body.classList.add('touch');
+const qs = new URLSearchParams(location.search);
+const embedMode = qs.get('embed') || (() => { try { return sessionStorage.getItem('gt.embed') || ''; } catch { return ''; } })();
+if (embedMode === 'ios') {
+  try { sessionStorage.setItem('gt.embed', 'ios'); } catch {}
+  document.body.classList.add('embed-ios');
+}
 window.__gtShowTab = (id) => {
   const tid = String(id).startsWith('t') ? String(id) : 't' + id;
   if (tabById(tid)) panes.show(tid);
 };
+window.__gtScrollBottom = () => panes.focused()?.scrollToLatest?.();
+window.__gtBrowserLayout = (m) => panes.focused()?.ebv?.setMobileLayout?.(m);
 
-let wantTab = new URLSearchParams(location.search).get('tab') || '';
-if (location.search.includes('t=') || wantTab) history.replaceState(null, '', location.pathname);
+let wantTab = qs.get('tab') || '';
+if (location.search.includes('t=') || wantTab || qs.has('embed')) history.replaceState(null, '', location.pathname);
 if (wantTab) {
   const off = on('state', () => {
     const id = wantTab.startsWith('t') ? wantTab : 't' + wantTab;

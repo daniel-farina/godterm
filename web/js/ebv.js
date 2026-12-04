@@ -119,15 +119,33 @@ function style() {
 .ebv-src-t{flex:1;min-width:0;font-size:12.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ebv-src pre{flex:1;min-height:0;margin:0;padding:10px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;tab-size:2}
 .ebv-kb{position:absolute;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none;pointer-events:none}
+.ebv-mbar{display:none}
 @media (max-width:759px),(max-height:559px){
   .pane-split{flex-direction:column}
-  .ebv{width:auto;height:var(--ebvh,52%);border-left:0;border-top:1px solid var(--line)}
-  .ebv-grip{width:auto;height:8px;cursor:row-resize}
-  .ebv-bar .ib{min-width:40px;height:40px}
-  .ebv-tab{height:38px;width:128px}
-  .ebv-tab-x{width:34px;height:34px;margin-right:2px}
-  .ebv-tabs>.ib{min-width:40px;height:38px}
-  .ebv-addr{height:38px;font-size:15px}
+  .ebv{width:auto;height:var(--ebvh,50%);border-left:0;border-top:1px solid var(--line)}
+  .ebv-grip{width:auto;height:7px;cursor:row-resize;position:relative}
+  .ebv-grip::after{content:"";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:36px;height:3px;border-radius:99px;background:color-mix(in srgb,var(--dim) 55%,transparent)}
+  .ebv-mbar{display:flex;align-items:center;gap:3px;min-height:38px;padding:3px 6px;border-bottom:1px solid var(--line);background:var(--panel);flex:none;min-width:0}
+  .ebv-mbar .ib{flex:none;min-width:30px;height:30px;padding:0;border-radius:7px}
+  .ebv-mbar .ib svg{width:15px;height:15px}
+  .ebv-mbar .ib[disabled]{opacity:.35}
+  .ebv-mpill{flex:1;min-width:0;height:28px;padding:0 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-size:12px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:5px}
+  .ebv-mpill-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+  .ebv-mseg{flex:none;display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:var(--bg);border:1px solid var(--line);gap:1px}
+  .ebv-mseg button{border:0;background:none;color:var(--dim);font-size:11px;font-weight:600;height:24px;padding:0 7px;border-radius:6px;white-space:nowrap}
+  .ebv-mseg button.on{background:var(--accent);color:var(--accent-ink)}
+  .ebv:not(.m-tools) .ebv-tabs,.ebv:not(.m-tools) .ebv-bar{display:none}
+  .ebv-bar .ib{min-width:36px;height:36px}
+  .ebv-tab{height:34px;width:128px}
+  .ebv-tab-x{width:30px;height:30px;margin-right:2px}
+  .ebv-tabs>.ib{min-width:36px;height:34px}
+  .ebv-addr{height:36px;font-size:14px}
+  .pane-split.ebv-m-full>.pane-body,.pane-split.ebv-m-full>.ebv-grip{display:none!important}
+  .pane-split.ebv-m-full>.ebv{flex:1;height:auto!important;border-top:0}
+  .pane-split.ebv-m-min>.ebv-grip{display:none!important}
+  .pane-split.ebv-m-min>.ebv{height:auto!important;flex:none}
+  .pane-split.ebv-m-min>.ebv .ebv-screen,.pane-split.ebv-m-min>.ebv .ebv-tabs,.pane-split.ebv-m-min>.ebv .ebv-bar,.pane-split.ebv-m-min>.ebv .ebv-prog,.pane-split.ebv-m-min>.ebv .ebv-note{display:none!important}
+  .pane-split.ebv-m-min>.ebv .ebv-mbar{border-bottom:0}
 }
 `));
 }
@@ -171,7 +189,28 @@ export class Ebv {
     this.src = h('div.ebv-src', { hidden: true, role: 'dialog', 'aria-label': 'Page source' }, h('div.ebv-src-head', {}, this.srcT, this.srcCopy, this.srcClose), this.srcPre);
     this.src.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.closeSource(); } });
     this.tabCount = 1;
-    this.el = h('div.ebv', { hidden: true }, this.tabBar, this.bar, this.prog, this.note, this.screen, this.src);
+    this.mLay = store.get('ebv.mlay', 'split') || 'split';
+    this.mBack = btn('back', 'Back', () => this.op('back'));
+    this.mReload = btn('reload', 'Reload', () => this.op(this.meta.loading ? 'stop' : 'reload'));
+    this.mPillTx = h('span.ebv-mpill-t', {}, 'Browser');
+    this.mPill = h('button.ebv-mpill', { type: 'button', title: 'Show address bar and browser tools', onclick: () => {
+      if (this.mLay === 'min') this.setMobileLayout('split');
+      this.el.classList.toggle('m-tools');
+      if (this.el.classList.contains('m-tools')) setTimeout(() => this.addr.focus(), 40);
+    } }, this.mPillTx);
+    this.mSegBtns = {};
+    const mSeg = h('div.ebv-mseg', { role: 'group', 'aria-label': 'Browser layout' }, ...[
+      ['min', 'Bar'],
+      ['split', 'Split'],
+      ['full', 'Full'],
+    ].map(([k, lbl]) => (this.mSegBtns[k] = h('button', { type: 'button', onclick: () => this.setMobileLayout(k) }, lbl))));
+    this.mToolsB = btn('dots', 'Browser controls', () => {
+      if (this.mLay === 'min') this.setMobileLayout('split');
+      this.el.classList.toggle('m-tools');
+    });
+    this.mHideB = btn('x', 'Hide browser', () => setEbvMode(this.pane.id, 'off'));
+    this.mBar = h('div.ebv-mbar', {}, this.mBack, this.mReload, this.mPill, mSeg, this.mToolsB, this.mHideB);
+    this.el = h('div.ebv', { hidden: true }, this.mBar, this.tabBar, this.bar, this.prog, this.note, this.screen, this.src);
     this.grip = h('div.ebv-grip', { role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Resize the browser', tabindex: '0', hidden: true });
     this.wire();
     all.add(this);
@@ -213,6 +252,31 @@ export class Ebv {
     if (text) this.noteT = setTimeout(() => { this.note.hidden = true; }, ms);
   }
 
+  setMobileLayout(mode) {
+    if (!['min', 'split', 'full'].includes(mode)) mode = 'split';
+    this.mLay = mode;
+    store.set('ebv.mlay', mode);
+    if (mode === 'min') this.el.classList.remove('m-tools');
+    this.applyMobileLayout();
+    requestAnimationFrame(() => {
+      this.pane.layout();
+      if (mode !== 'min') this.resized();
+    });
+  }
+
+  applyMobileLayout() {
+    const sp = this.pane?.split;
+    const shown = !this.el.hidden;
+    if (sp) {
+      sp.classList.toggle('ebv-m-full', shown && this.mLay === 'full');
+      sp.classList.toggle('ebv-m-min', shown && this.mLay === 'min');
+    }
+    for (const [k, b] of Object.entries(this.mSegBtns || {})) {
+      b.classList.toggle('on', k === this.mLay);
+      b.setAttribute('aria-pressed', String(k === this.mLay));
+    }
+  }
+
   sync() {
     const id = this.pane.id;
     const want = ebvShown(id);
@@ -221,6 +285,7 @@ export class Ebv {
     this.uid = uid;
     this.el.hidden = !want;
     this.grip.hidden = !want;
+    this.applyMobileLayout();
     if (!want) { this.detach(); }
     else if (!this.attached && !this.opening && !document.hidden) this.attach();
     else if (this.attached && !ebvOpen(id) && !this.opening) { this.attached = false; this.attach(); }
@@ -252,7 +317,8 @@ export class Ebv {
     this.msg.hidden = false;
     this.msg.textContent = 'Starting the browser';
     const r = this.screen.getBoundingClientRect();
-    const w = Math.round(r.width), h2 = Math.round(r.height);
+    const w = Math.max(240, Math.round(r.width || this.el.clientWidth || 390));
+    const h2 = Math.max(200, Math.round(r.height || 480));
     this.sentSize = { w, h: h2 };
     const m = await ask({ op: 'open', tab: this.uid, w, h: h2 });
     this.opening = false;
@@ -361,8 +427,15 @@ export class Ebv {
     if (document.activeElement !== this.addr) this.addr.value = this.meta.url === 'about:blank' ? '' : this.meta.url;
     this.back.disabled = !this.meta.back;
     this.fwd.disabled = !this.meta.fwd;
+    if (this.mBack) this.mBack.disabled = !this.meta.back;
+    if (this.mPillTx) {
+      let host = '';
+      try { if (this.meta.url && this.meta.url !== 'about:blank') { const u = new URL(this.meta.url); host = u.host + (u.pathname !== '/' ? u.pathname : ''); } } catch { host = this.meta.url; }
+      this.mPillTx.textContent = this.meta.title ? `${this.meta.title}${host ? ' · ' + host : ''}` : (host || 'Browser');
+    }
     this.el.classList.toggle('loading', this.meta.loading);
     this.reloadB.title = this.reloadB.ariaLabel = this.meta.loading ? 'Stop' : 'Reload';
+    if (this.mReload) this.mReload.title = this.mReload.ariaLabel = this.meta.loading ? 'Stop' : 'Reload';
     if (m.w && m.h) this.vp = { w: m.w, h: m.h };
   }
 

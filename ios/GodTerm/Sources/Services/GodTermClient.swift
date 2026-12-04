@@ -1206,7 +1206,7 @@ final class GodTermClient: ObservableObject {
 
     func webTerminalURL(for tab: GodTermTab) -> URL? {
         guard let host = activeHost, !isDemo else { return nil }
-        return URL(string: "\(host.baseURL)/?tab=t\(tab.uid)")
+        return URL(string: "\(host.baseURL)/?tab=t\(tab.uid)&embed=ios")
     }
 
     func showToast(_ message: String) {

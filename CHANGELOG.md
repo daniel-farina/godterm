@@ -7,6 +7,19 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Floating Jump-to-Bottom terminal pill & native iOS scroll button**: shows `↓ Bottom` (or accent `↓ New output` when streaming arrives while scrolled up) anchored at the bottom-right of any terminal pane, plus a native iOS toolbar scroll-to-bottom action.
+- **Redesigned mobile embedded browser (`Bar` / `Split` / `Full`)**: replaces the 3-row stacked mobile browser chrome with a single 38px compact bar, expandable tools drawer (`⋯`), and 1-tap switching between minimized bottom bar, compact split view, and full-screen browser.
+- **Native iOS embed mode (`?embed=ios`)**: hides the duplicated 92px web header inside the iOS companion app and disables `WKWebView` outer scroll bounce.
+
+### Fixed
+- **Random terminal scroll jumping while agents are running**: added explicit sticky-bottom follow state (`follow`) so streaming TUI spinners, ANSI redraws, and layout resizes never randomly bump the viewport away from the latest output, and pinned both inner `xterm.js` scrollback and outer pane scroll container to the bottom.
+- **Terminal `.jump` CSS collision**: scoped `#chat > .jump` separately from `.pane-body > .jump` so the terminal scroll-to-bottom button renders cleanly instead of being misplaced.
+
 ## [0.5.1] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

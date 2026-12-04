@@ -31,6 +31,7 @@ struct TabWorkspaceView: View {
     @State private var showForceArchiveAlert = false
     @State private var forceArchiveReason = ""
     @State private var didApplyLaunchMode = false
+    @State private var scrollBottomNonce: Int = 0
 
     @FocusState private var composerFocused: Bool
 
@@ -77,6 +78,17 @@ struct TabWorkspaceView: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if mode == .terminal {
+                    Button {
+                        Haptics.light()
+                        scrollBottomNonce &+= 1
+                    } label: {
+                        Image(systemName: "arrow.down.to.line.compact")
+                            .foregroundStyle(GodTermTheme.sand)
+                    }
+                    .accessibilityLabel("Scroll to Bottom")
+                }
+
                 if let tab, tab.isWorking {
                     Button {
                         Task { await client.interruptTab(tab) }
@@ -380,7 +392,8 @@ struct TabWorkspaceView: View {
                 url: url,
                 tabUid: tab.uid,
                 cookies: client.activeCookies,
-                cookieHeader: client.currentCookieHeader
+                cookieHeader: client.currentCookieHeader,
+                scrollBottomNonce: scrollBottomNonce
             )
         } else {
             ScrollView {
@@ -870,6 +883,7 @@ private struct LiveWebTerminalView: View {
     let tabUid: Int
     let cookies: [HTTPCookie]
     let cookieHeader: String
+    let scrollBottomNonce: Int
 
     @State private var isLoading = true
 
@@ -880,6 +894,7 @@ private struct LiveWebTerminalView: View {
                 tabUid: tabUid,
                 cookies: cookies,
                 cookieHeader: cookieHeader,
+                scrollBottomNonce: scrollBottomNonce,
                 isLoading: $isLoading
             )
 
@@ -903,6 +918,7 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
     let tabUid: Int
     let cookies: [HTTPCookie]
     let cookieHeader: String
+    let scrollBottomNonce: Int
     @Binding var isLoading: Bool
 
     func makeCoordinator() -> Coordinator {
@@ -913,11 +929,36 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.websiteDataStore = .default()
+        let embedJS = """
+        (function(){
+          try { sessionStorage.setItem('gt.embed', 'ios'); } catch(e) {}
+          document.body && document.body.classList.add('embed-ios');
+          if (!document.getElementById('gt-ios-embed-css')) {
+            var s = document.createElement('style');
+            s.id = 'gt-ios-embed-css';
+            s.textContent = 'body.embed-ios{--hh:0px}body.embed-ios #top{display:none!important}';
+            (document.head || document.documentElement).appendChild(s);
+          }
+          if (!window.__gtScrollBottom) {
+            window.__gtScrollBottom = function() {
+              document.querySelectorAll('.pane-body').forEach(function(b) {
+                b.scrollTop = b.scrollHeight;
+                var vp = b.querySelector('.xterm-viewport');
+                if (vp) vp.scrollTop = vp.scrollHeight;
+              });
+            };
+          }
+        })();
+        """
+        cfg.userContentController.addUserScript(WKUserScript(source: embedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         let webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = UIColor(GodTermTheme.bg)
         webView.scrollView.backgroundColor = UIColor(GodTermTheme.bg)
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
 
         context.coordinator.loadAuthenticated(
             webView: webView,
@@ -935,6 +976,10 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
             if context.coordinator.lastTabUid != tabUid {
                 context.coordinator.lastTabUid = tabUid
                 uiView.evaluateJavaScript("window.__gtShowTab && window.__gtShowTab('t\(tabUid)')", completionHandler: nil)
+            }
+            if context.coordinator.lastScrollNonce != scrollBottomNonce {
+                context.coordinator.lastScrollNonce = scrollBottomNonce
+                uiView.evaluateJavaScript("window.__gtScrollBottom && window.__gtScrollBottom()", completionHandler: nil)
             }
         } else if context.coordinator.lastURL != url || context.coordinator.lastCookieHeader != cookieHeader {
             context.coordinator.loadAuthenticated(
@@ -954,6 +999,7 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
         var lastPort: Int?
         var lastTabUid: Int?
         var lastCookieHeader: String = ""
+        var lastScrollNonce: Int = 0
         var didFinishInitialLoad = false
 
         init(isLoading: Binding<Bool>) {

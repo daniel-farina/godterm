@@ -236,6 +236,10 @@ class Pane {
     this.cols = 0;
     this.rows = 0;
     this.ready = false;
+    this.follow = true;
+    this.unreadOut = false;
+    this.userScrolling = false;
+    this.snapping = false;
     this.el = h('div.pane', { 'data-i': i });
     this.name = h('span.pn', { draggable: 'true' }, 'Empty pane');
     this.dot = h('span.dot');
@@ -326,7 +330,21 @@ class Pane {
     } catch {}
 
     const unstick = () => { try { const v = t._core.viewport; if (v?._ignoreNextScrollEvent) v._ignoreNextScrollEvent = false; } catch {} };
-    this.host.addEventListener('wheel', unstick, { capture: true, passive: true });
+    this.host.addEventListener('wheel', (e) => {
+      unstick();
+      if (e.deltaY < 0) {
+        this.follow = false;
+        this.paintJump();
+      } else if (e.deltaY > 0) {
+        requestAnimationFrame(() => {
+          if (!this.scrolledBack()) {
+            this.follow = true;
+            this.unreadOut = false;
+            this.paintJump();
+          }
+        });
+      }
+    }, { capture: true, passive: true });
     this.host.addEventListener('pointerdown', unstick, { capture: true, passive: true });
     this.gpu();
     t.onData((d) => this.input(inputHook(d === '\r' && returnNewline() ? newlineFor(this.id) : d, this)));
@@ -355,9 +373,32 @@ class Pane {
         return true;
       });
     } catch {}
-    t.onScroll(() => { this.paintJump(); if (this.held && !this.scrolledBack()) this.unhold(); });
-    t.onWriteParsed(() => { this.paintJump(); this.showCursor(); });
-    t.buffer.onBufferChange(() => this.paintJump());
+    t.onScroll(() => {
+      if (this.snapping) return;
+      const buf = t.buffer.active;
+      if (this.follow && !this.userScrolling && buf.type === 'normal' && buf.viewportY < buf.baseY) {
+        this.snapping = true;
+        try { t.scrollToBottom(); } finally { this.snapping = false; }
+        return;
+      }
+      if (!this.scrolledBack()) {
+        this.follow = true;
+        this.unreadOut = false;
+      }
+      this.paintJump();
+      if (this.held && !this.scrolledBack()) this.unhold();
+    });
+    t.onWriteParsed(() => {
+      if (this.follow && !this.userScrolling) {
+        this.snapLatest();
+      }
+      this.paintJump();
+      this.showCursor();
+    });
+    t.buffer.onBufferChange(() => {
+      if (this.follow && !this.userScrolling) this.snapLatest();
+      this.paintJump();
+    });
   }
 
   gpu() {
@@ -435,7 +476,7 @@ class Pane {
     this.input(out, true);
 
     if (out !== txt) this.term.gtMirror?.reset();
-    if (this.term.buffer.active.viewportY < this.term.buffer.active.baseY) this.term.scrollToBottom();
+    this.scrollToLatest();
   }
 
   input(d, mirrored = false) {
@@ -446,6 +487,7 @@ class Pane {
 
     const pg = d === '\x1b[5~' ? 1 : d === '\x1b[6~' ? -1 : 0;
     if (pg && this.scrollPath() === 'app') {
+      if (pg > 0) this.follow = false;
       this.appBack = Math.max(0, (this.appBack || 0) + pg * Math.max(1, this.term.rows));
       dlog('term', `page ${pg > 0 ? 'up' : 'down'} to the app in ${this.id}, ${this.appBack} up now`);
       this.paintJump();
@@ -497,6 +539,9 @@ class Pane {
     this.downRows = 0;
     this.appBack = 0;
     this.held = false;
+    this.follow = true;
+    this.unreadOut = false;
+    this.userScrolling = false;
     const kept = this.swap(id || '');
     this.id = id || '';
     this.ready = false;
@@ -744,8 +789,7 @@ class Pane {
       const gen = (this.gen = (this.gen || 0) + 1);
       this.scanLocalUrl(m.data || '');
       this.term.write(plainSymbols(m.data || ''), () => {
-
-        if (this.gen === gen) this.term.scrollToBottom();
+        if (this.gen === gen) this.scrollToLatest();
         if (this.gen === gen && this.ready) { this.msg.hidden = true; this.wake(); }
         const b = this.term.buffer.active;
         dlog('term', `snapshot ${this.id} ${this.cols}x${this.rows}: ${b.type} buffer, ${b.baseY} history lines`);
@@ -770,7 +814,16 @@ class Pane {
     const chunk = concatOutputChunks(this.outQ, this.outBytes);
     this.outQ = [];
     this.outBytes = 0;
-    this.term.write(plainSymbols(chunk));
+    const shouldFollow = this.follow && !this.userScrolling;
+    this.term.write(plainSymbols(chunk), () => {
+      if (!this.term || !this.ready) return;
+      if (shouldFollow && this.follow && !this.userScrolling) {
+        this.snapLatest();
+      } else if (!this.follow && this.scrolledBack()) {
+        this.unreadOut = true;
+        this.paintJump();
+      }
+    });
   }
 
   output(bytes) {
@@ -850,9 +903,52 @@ class Pane {
     });
   }
 
+  outerScrolledUp() {
+    if (!this.body) return false;
+    const max = Math.max(0, this.body.scrollHeight - this.body.clientHeight);
+    return max > 10 && this.body.scrollTop < max - 10;
+  }
+
+  scrollBodyToLatest() {
+    const b = this.body;
+    if (!b) return;
+    const max = Math.max(0, b.scrollHeight - b.clientHeight);
+    if (max <= 1) return;
+    if (document.body.classList.contains('kb')) this.showCursor();
+    else b.scrollTop = max;
+  }
+
+  snapLatest() {
+    if (!this.term || this.snapping) return;
+    this.snapping = true;
+    try {
+      const buf = this.term.buffer.active;
+      if (buf.type === 'normal' && buf.viewportY < buf.baseY) this.term.scrollToBottom();
+      this.scrollBodyToLatest();
+    } finally {
+      this.snapping = false;
+    }
+  }
+
+  scrollToLatest() {
+    if (!this.term) return;
+    this.follow = true;
+    this.unreadOut = false;
+    if (this.appBack > 0 && this.scrollPath() === 'app') {
+      this.wheel(-this.appBack);
+      this.saidScroll(true);
+    }
+    this.snapLatest();
+    this.paintJump();
+    if (this.held && !this.scrolledBack()) this.unhold();
+  }
+
   scrolledBack() {
+    if (!this.term) return false;
     const buf = this.term.buffer.active;
-    return (buf.type === 'normal' && buf.viewportY < buf.baseY) || (this.appBack > 0 && this.scrollPath() === 'app');
+    return (buf.type === 'normal' && buf.viewportY < buf.baseY)
+      || this.outerScrolledUp()
+      || (this.appBack > 0 && this.scrollPath() === 'app');
   }
 
   unhold() {
@@ -1001,7 +1097,9 @@ class Pane {
     }
 
     this.clampPan();
+    if (this.follow && !this.userScrolling) this.snapLatest();
     this.showCursor();
+    this.paintJump();
     emit('pane-font', this);
   }
 
@@ -1013,6 +1111,7 @@ class Pane {
     this.host.style.cssText = top ? `top:${top}px` : '';
 
     this.body.classList.toggle('roomy', top >= 60);
+    if (this.follow && !this.userScrolling) this.scrollBodyToLatest();
   }
 
   showCursor() {
@@ -1143,24 +1242,36 @@ class Pane {
     let sx, sy, lx, ly, t0, moved, acc = 0, pinch = null, vel = 0, lt = 0, raf = 0, lpT = 0, sel = null;
     const dist = (e) => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
     const scrollPx = (dy) => {
-
+      if (dy > 0.5) this.follow = false;
       const before = b.scrollTop;
       b.scrollTop = before - dy;
+      const outerMoved = b.scrollTop !== before;
       dy -= before - b.scrollTop;
-      if (Math.abs(dy) < 0.01) return b.scrollTop !== before;
-      const ch = this.cell().h;
-      acc += dy;
-      const lines = Math.trunc(acc / ch);
-      if (!lines) return true;
-      acc -= lines * ch;
-
-      if (this.scrollPath() === 'app') {
-        this.wheel(lines, lx, ly);
-        return true;
+      let innerMoved = false;
+      if (Math.abs(dy) >= 0.01) {
+        const ch = this.cell().h;
+        acc += dy;
+        const lines = Math.trunc(acc / ch);
+        if (lines) {
+          acc -= lines * ch;
+          if (this.scrollPath() === 'app') {
+            this.wheel(lines, lx, ly);
+            innerMoved = true;
+          } else {
+            const buf = this.term.buffer.active, y0 = buf.viewportY;
+            this.term.scrollLines(-lines);
+            innerMoved = buf.viewportY !== y0;
+          }
+        } else {
+          innerMoved = true;
+        }
       }
-      const buf = this.term.buffer.active, y0 = buf.viewportY;
-      this.term.scrollLines(-lines);
-      return buf.viewportY !== y0;
+      if (!this.scrolledBack()) {
+        this.follow = true;
+        this.unreadOut = false;
+      }
+      this.paintJump();
+      return outerMoved || innerMoved;
     };
     const selectTo = (x, y) => {
       const c = this.cellAt(x, y), cols = this.term.cols;
@@ -1171,6 +1282,7 @@ class Pane {
     const opts = { passive: false, capture: true };
     b.addEventListener('touchstart', (e) => {
       cancelAnimationFrame(raf);
+      this.userScrolling = false;
       clearTimeout(lpT);
       e.stopPropagation();
       if (e.touches.length === 2) {
@@ -1207,7 +1319,7 @@ class Pane {
       }
       if (e.touches.length !== 1) return;
       const x = e.touches[0].clientX, y = e.touches[0].clientY, now = performance.now();
-      if (Math.abs(x - sx) + Math.abs(y - sy) > 8) { moved = true; clearTimeout(lpT); }
+      if (Math.abs(x - sx) + Math.abs(y - sy) > 8) { moved = true; this.userScrolling = true; clearTimeout(lpT); }
       if (sel) { selectTo(x, y); lx = x; ly = y; return; }
       if (!moved) return;
       b.scrollLeft -= x - lx;
@@ -1236,7 +1348,7 @@ class Pane {
         return;
       }
 
-      const said = () => moved && this.saidScroll();
+      const said = () => { this.userScrolling = false; if (moved) this.saidScroll(); };
       if (performance.now() - lt > 80) { said(); return; }
       let v = vel * 16;
       const step = () => { if (Math.abs(v) < 0.5 || !scrollPx(v)) { said(); return; } v *= 0.95; raf = requestAnimationFrame(step); };
@@ -1244,7 +1356,7 @@ class Pane {
       else said();
     };
     b.addEventListener('touchend', end, opts);
-    b.addEventListener('touchcancel', (e) => { clearTimeout(lpT); pinch = null; sel = null; e.stopPropagation(); }, opts);
+    b.addEventListener('touchcancel', (e) => { clearTimeout(lpT); this.userScrolling = false; pinch = null; sel = null; e.stopPropagation(); }, opts);
   }
 
   copyHint(show = true) {
@@ -1264,16 +1376,17 @@ class Pane {
 
   paintJump() {
     if (!this.term) return;
-    const buf = this.term.buffer.active;
-    const up = this.ready && ((buf.type === 'normal' && buf.viewportY < buf.baseY) || (this.appBack > 0 && this.scrollPath() === 'app'));
+    const up = this.ready && (!this.follow || this.scrolledBack());
     if (!this.jump) {
-      this.jump = h('button.jump', { type: 'button', 'aria-label': 'Jump to the end', title: 'Jump to the end', hidden: true, onclick: (e) => {
+      this.jumpLabel = h('span.jump-tx', {}, 'Latest');
+      this.jump = h('button.jump', { type: 'button', 'aria-label': 'Scroll to bottom', title: 'Scroll to bottom', hidden: true, onclick: (e) => {
         e.stopPropagation();
-        if (this.appBack > 0 && this.scrollPath() === 'app') { this.wheel(-this.appBack); this.saidScroll(true); } else this.term.scrollToBottom();
-      } });
-      this.jump.innerHTML = icon('down');
+        this.scrollToLatest();
+      } }, h('span.jump-ic', { html: icon('down') }), this.jumpLabel);
       this.body.append(this.jump);
     }
+    this.jump.classList.toggle('new', !!this.unreadOut);
+    if (this.jumpLabel) this.jumpLabel.textContent = this.unreadOut ? 'New output' : 'Bottom';
     if (this.jump.hidden === up) this.jump.hidden = !up;
   }
 
