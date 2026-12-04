@@ -7,6 +7,18 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Multiple Named Shells per Tab (up to 4)**: open, switch, double-click to rename, and close multiple persistent PTY shells inside any tab (`Shell 1`, `Server`, `Tests`, `+`), mirrored in `tab_terminal` MCP actions (`new_shell`, `list_shells`, `rename_shell`, `shell_id`).
+- **1-Click `Ask Agent` / `Send Error` button**: send selected shell text — or the last 35 lines of shell output — straight to the tab's agent with one click (automatically highlighting in coral as `Send Error` when a command fails).
+- **Keyboard Shortcuts (`Cmd+J` / `Ctrl+Shift+\``)**: toggle the focused tab's shared shell drawer open/closed instantly from anywhere.
+- **Live OSC-7 `cwd`, Active Process & Error Indicator**: the top-right `>_ Shell` pill updates live with the running process name (e.g., `vite`, `cargo`, `Shell (2)`), tracks live `cwd`, and flashes red if a command fails while the drawer is collapsed.
+- **Secret Redaction & High-Risk Command Guardrail**: automatically scrubs API keys, Bearer tokens, and secret env vars before persisting to `~/.godterm/tab-terminals/`, and blocks destructive agent shell commands (`rm -rf /`, `git push --force`, `git reset --hard`, `DROP TABLE`, etc.) unless explicitly confirmed (`confirm: true`).
+- **Smart Prompt Context (`Auto-ctx`)**: when enabled, manually running commands in the tab's shell automatically attaches a compact 1-line note on your next agent prompt so the agent is proactively aware without manual reminders.
+
 ## [0.5.3] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

@@ -377,7 +377,7 @@ fn read_loop<S: Read + Write>(
                 if kind == KIND_INPUT {
                     on_input(hub, c, st, uid, data);
                 } else if kind == KIND_SHELL {
-                    crate::tab_shell::write_binary_input(uid, data);
+                    crate::tab_shell::write_binary_input(c.id, uid, data);
                 } else if kind == KIND_MIC {
                     on_mic(c, st, data);
                 } else if kind == KIND_MIC_REC {

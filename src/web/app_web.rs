@@ -467,6 +467,7 @@ impl App {
             "embedded_browser": self.cfg.web.embedded_browser,
             "embedded_open": crate::embedded::live_uids(),
             "shell_open": crate::tab_shell::live_uids(),
+            "shell_meta": crate::tab_shell::meta_map(),
             "claude_desktop": crate::app_claude_desktop::installed(),
             "moved": self
                 .moved_ids

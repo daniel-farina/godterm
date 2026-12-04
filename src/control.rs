@@ -969,8 +969,8 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "tab_terminal",
-        description: "This tab's shared interactive PTY terminal, visible to the user via the top-right Shell pill in the pane header. Both you and the user share the same live shell session in this tab's project folder, and all commands and output are saved locally so you can inspect anything the user ran manually as well as run interactive commands yourself. action: open (starts/attaches the shell in this tab's folder; optional cwd, cols, rows), run (runs `command` in the live shell and waits up to `wait_ms`, default 2500ms, max 30000ms), send (sends raw `text` and/or named `key` such as Enter, Tab, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, Up, Down), read (reads the live terminal screen, cursor, and recent user+agent commands/output; optional `lines`), history (reads the locally saved command events and clean output log even after close; optional `limit`, `max_chars`, `search`), status (returns running state, cwd, recent commands, and local history file paths), close (stops the shell process while keeping the local history file intact).",
-        schema: || props(json!({"action": {"type": "string", "enum": ["open", "run", "send", "read", "history", "status", "close"]}, "command": {"type": "string"}, "text": {"type": "string"}, "key": {"type": "string"}, "cwd": {"type": "string"}, "wait_ms": {"type": "integer"}, "lines": {"type": "integer"}, "limit": {"type": "integer"}, "max_chars": {"type": "integer"}, "search": {"type": "string"}, "cols": {"type": "integer"}, "rows": {"type": "integer"}}), &["action"]),
+        description: "This tab's shared interactive PTY terminal(s), visible to the user via the top-right Shell pill in the pane header. Both you and the user share the same live shell session(s) (up to 4 named shells per tab) in this tab's project folder, and all commands and output are saved locally with secret redaction so you can inspect anything the user ran manually as well as run interactive commands yourself. action: open (starts/attaches shell `shell_id`, default 1; optional name, cwd, cols, rows), new_shell (spawns an additional named shell in this tab, e.g. for a dev server while keeping Shell 1 free), list_shells (lists open shells and recent user commands), rename_shell (`shell_id`, `name`), run (runs `command` in the live shell and waits up to `wait_ms`, default 2500ms, max 30000ms; high-risk destructive commands return needs_confirmation and require explicit user confirmation + `confirm: true`), send (sends raw `text` and/or named `key` such as Enter, Tab, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, Up, Down), read (reads the live terminal screen, cursor, live cwd, and recent user+agent commands/output; optional `shell_id`, `lines`), history (reads the locally saved command events and redacted output log even after close; optional `shell_id`, `limit`, `max_chars`, `search`), status (returns running state, live cwd, title, shells list, recent user commands, and local history file paths), close (stops `shell_id` while keeping local history intact).",
+        schema: || props(json!({"action": {"type": "string", "enum": ["open", "new_shell", "list_shells", "rename_shell", "run", "send", "read", "history", "status", "close"]}, "shell_id": {"type": "integer"}, "name": {"type": "string"}, "command": {"type": "string"}, "confirm": {"type": "boolean"}, "text": {"type": "string"}, "key": {"type": "string"}, "cwd": {"type": "string"}, "wait_ms": {"type": "integer"}, "lines": {"type": "integer"}, "limit": {"type": "integer"}, "max_chars": {"type": "integer"}, "search": {"type": "string"}, "cols": {"type": "integer"}, "rows": {"type": "integer"}}), &["action"]),
     },
     Tool {
         name: "embedded_browser",
@@ -2163,7 +2163,10 @@ impl App {
             "browser_status" => &[],
             "tab_terminal" => &[
                 "action",
+                "shell_id",
+                "name",
                 "command",
+                "confirm",
                 "text",
                 "key",
                 "cwd",

@@ -7,7 +7,7 @@ import { paintAvatar } from './avatar.js';
 import { emailOf, setEmailsOn } from './emails.js';
 import { ownTextarea } from './textinput.js';
 import { Ebv, ebvAvailable, ebvShown, toggleEbv, openEbvUrl } from './ebv.js';
-import { TabShell, shellShown, shellRunning, toggleShell, SHELL_ICON_SVG } from './shell.js';
+import { TabShell, shellShown, shellRunning, toggleShell, SHELL_ICON_SVG, pillLabelFor, decoratePromptWithShellContext } from './shell.js';
 import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
 
@@ -259,15 +259,15 @@ class Pane {
     this.takeBtn = h('button.ib', { title: 'Take size: resize the tab to this pane', 'data-i': 'max', 'aria-pressed': 'false', onclick: () => this.toggleTake() });
     this.readerBtn = h('button.ib.rdr-tog', { type: 'button', title: 'Chat view: switch between readable chat transcript and live terminal', 'aria-label': 'Chat view', 'aria-pressed': 'false', 'data-i': 'reader', onclick: () => this.toggleReader() });
     this.ebvBtn = h('button.ib', { type: 'button', hidden: true, title: 'Embedded browser beside the terminal', 'aria-label': 'Embedded browser', 'aria-pressed': 'false', 'data-i': 'globe', onclick: () => toggleEbv(this.id) });
+    this.shellBtnTx = h('span', {}, 'Shell');
     this.shellBtn = h('button.shell-pill', {
       type: 'button',
       hidden: true,
-      title: 'Open shared shell terminal inside this tab (accessible to both you and the agent; history saved locally)',
+      title: 'Open shared shell terminal inside this tab (Cmd+J / Ctrl+Shift+`) — shared with agent, history saved locally',
       'aria-label': 'Open tab shell terminal',
       'aria-pressed': 'false',
       onclick: (e) => { e.stopPropagation(); toggleShell(this.id); },
-      html: SHELL_ICON_SVG + '<span>Shell</span><i class="sh-pdot" aria-hidden="true"></i>',
-    });
+    }, h('span', { style: 'display:inline-grid;place-items:center', html: SHELL_ICON_SVG }), this.shellBtnTx, h('i.sh-pdot', { 'aria-hidden': 'true' }));
     this.prevUrls = new Map();
     this.prevBtn = h('button.prev-pill', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const p = this.prevUrls.get(this.id); if (p) openEbvUrl(this.id, p.url); } });
     this.shBtn = h('button.ib.sh', { type: 'button', hidden: true, 'data-i': 'shieldalert', onclick: (e) => { e.stopPropagation(); sharingSheet(this.id); } });
@@ -523,8 +523,9 @@ class Pane {
   async pasteThenEnter(text) {
     const id = this.id;
     if (!id) return;
-    this.paste(text);
-    const tail = String(text).replace(/\s+/g, ' ').trim().slice(-20);
+    const enriched = decoratePromptWithShellContext(id, String(text));
+    this.paste(enriched);
+    const tail = enriched.replace(/\s+/g, ' ').trim().slice(-20);
     const t0 = performance.now();
     while (performance.now() - t0 < 1500) {
       await new Promise((r) => setTimeout(r, 60));
@@ -584,10 +585,14 @@ class Pane {
   shellPaint() {
     const has = !!this.id;
     const shown = has && shellShown(this.id);
-    const live = has && (shellRunning(this.id) || !!this.shell?.running);
+    const info = has ? pillLabelFor(this.id) : { text: 'Shell', live: false, failed: false };
+    const live = info.live || (has && !!this.shell?.running);
+    const failed = info.failed || (has && !!this.shell?.failed);
     this.shellBtn.hidden = !has;
     this.shellBtn.setAttribute('aria-pressed', shown ? 'true' : 'false');
     this.shellBtn.classList.toggle('live', live);
+    this.shellBtn.classList.toggle('err', failed);
+    if (this.shellBtnTx) this.shellBtnTx.textContent = info.text;
     emit('shell-mode', this, shown, live);
   }
 

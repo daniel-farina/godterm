@@ -72,6 +72,7 @@ export function helpSheet() {
       desk ? R(['←', '→'], 'On the list\'s edge handle: narrower or wider (double click resets)') : null,
     ]),
     ...G('The terminal', [
+      R([mac ? 'Cmd' : 'Ctrl+Shift', mac ? 'J' : '`'], 'Toggle this tab\'s shared shell drawer'),
       R(['Shift', 'Enter'], 'A new line in the prompt (Enter alone submits)'),
       R([mac ? 'Cmd' : 'Ctrl', 'V'], 'Paste; a copied screenshot goes to the tab as an image'),
       desk ? R(['Wheel'], 'Scroll back; an app that scrolls itself gets the notches') : null,
@@ -85,6 +86,14 @@ export function helpSheet() {
 
 export function initKeys() {
   addEventListener('keydown', (e) => {
+    const shellHot = (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j')
+      || (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'Backquote');
+    if (shellHot) {
+      e.preventDefault();
+      e.stopPropagation();
+      window.__gtToggleShell?.();
+      return;
+    }
     const tick = e.code === 'Backquote' && e.ctrlKey && !e.altKey && !e.metaKey;
     if (e.key === 'F6' || tick) { e.preventDefault(); e.stopPropagation(); cycle(e.shiftKey ? -1 : 1); return; }
     if (e.key === 'Escape' && e.shiftKey && inTerm(e.target)) { e.preventDefault(); e.stopPropagation(); leaveTerm(); return; }
