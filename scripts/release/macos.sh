@@ -67,7 +67,9 @@ for v in "${VARIANTS[@]}"; do
   C="$APP/Contents"
   mkdir -p "$C/MacOS" "$C/Resources"
   cp "$OUT/bin/launcher-$v" "$C/MacOS/GodTerm"
-  cp "$OUT/bin/godterm-$v" "$C/MacOS/godterm"
+  # Use a distinct filename (`godterm-cli`) so case-insensitive APFS never
+  # lets the CLI overwrite `Contents/MacOS/GodTerm` (the app launcher).
+  cp "$OUT/bin/godterm-$v" "$C/MacOS/godterm-cli"
   [[ -n "$HAVE_SPEECH" ]] && cp "$OUT/bin/godterm-speech-$v" "$C/MacOS/godterm-speech"
   cp "$ROOT/assets/godterm.icns" "$C/Resources/godterm.icns"
   cp "$PKG/launch.sh" "$PKG/run.sh" "$C/Resources/"
@@ -79,7 +81,7 @@ for v in "${VARIANTS[@]}"; do
   printf 'APPL????' > "$C/PkgInfo"
   xattr -cr "$APP"
   [[ -n "$HAVE_SPEECH" ]] && sign "$C/MacOS/godterm-speech" dev.godterm.speech "$PKG/speech.entitlements"
-  sign "$C/MacOS/godterm" dev.godterm.cli "$PKG/cli.entitlements"
+  sign "$C/MacOS/godterm-cli" dev.godterm.cli "$PKG/cli.entitlements"
   sign "$APP" "$BUNDLE_ID" "$PKG/app.entitlements"
   codesign --verify --deep --strict "$APP"
 
@@ -168,11 +170,14 @@ for v in "${VARIANTS[@]}"; do
   codesign --verify --deep --strict "$APP" && echo "codesign app: ok"
   codesign --verify --strict "$DMG" && echo "codesign dmg: ok"
   codesign --verify --strict "$OUT/$v/godterm-$VERSION-macos-$v/godterm" && echo "codesign cli: ok"
-  echo "archs: $(lipo -archs "$APP/Contents/MacOS/godterm")"
+  test ! "$APP/Contents/MacOS/GodTerm" -ef "$APP/Contents/MacOS/godterm-cli" \
+    || die "GodTerm launcher and godterm-cli collided on case-insensitive FS"
+  echo "launcher archs: $(lipo -archs "$APP/Contents/MacOS/GodTerm")"
+  echo "archs: $(lipo -archs "$APP/Contents/MacOS/godterm-cli")"
   case "$v" in
-    x86_64) arch -x86_64 "$APP/Contents/MacOS/godterm" --version ;;
-    arm64) arch -arm64 "$APP/Contents/MacOS/godterm" --version ;;
-    *) "$APP/Contents/MacOS/godterm" --version; arch -x86_64 "$APP/Contents/MacOS/godterm" --version ;;
+    x86_64) arch -x86_64 "$APP/Contents/MacOS/godterm-cli" --version ;;
+    arm64) arch -arm64 "$APP/Contents/MacOS/godterm-cli" --version ;;
+    *) "$APP/Contents/MacOS/godterm-cli" --version; arch -x86_64 "$APP/Contents/MacOS/godterm-cli" --version ;;
   esac
   if [[ -z "${SKIP_NOTARIZE:-}" ]]; then
     spctl -a -vvv -t exec "$APP" 2>&1 | sed 's/^/spctl app: /'

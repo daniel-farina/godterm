@@ -1,6 +1,6 @@
 #!/bin/sh
 res="$(cd "$(dirname "$0")" && pwd)"
-bin="$(cd "$res/../MacOS" && pwd)/godterm"
+bin="$(cd "$res/../MacOS" && pwd)/godterm-cli"
 run="$res/run.sh"
 bounds="$(env -u CLAUDECODE "$bin" window place 2>/dev/null | head -1)"
 set -- $bounds

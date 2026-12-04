@@ -1163,8 +1163,14 @@ pub fn install(
             rec.kind = "bundle".into();
             rec.target = Some(app.clone());
             rec.previous_path = Some(old);
+            let cli = app.join("Contents/MacOS/godterm-cli");
+            let program = if cli.is_file() {
+                cli
+            } else {
+                app.join("Contents/MacOS/GodTerm")
+            };
             Next {
-                program: app.join("Contents/MacOS/GodTerm"),
+                program,
                 before: None,
             }
         }

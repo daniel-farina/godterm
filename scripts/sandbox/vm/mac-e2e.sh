@@ -175,12 +175,9 @@ EOF
     vstep 1.app-version 30 "GodTerm.app binary --version" <<EOF
 B=/Applications/GodTerm.app/Contents/MacOS
 ls -la \$B
-# The cask links Contents/MacOS/godterm; the bundle's executable is GodTerm.
-# On a case sensitive volume that path would not exist.
-if [ ! -e "\$B/godterm" ] || ! ls \$B | grep -qx godterm; then
-  echo "NOTE: no Contents/MacOS/godterm by exact name (only via case insensitive APFS): \$(ls \$B | tr '\n' ' ')"
-fi
-v=\$(\$B/GodTerm --version); echo "\$v"
+# Both the launcher (GodTerm) and bundled CLI (godterm-cli) must coexist distinctly.
+test -x "\$B/GodTerm" && test -x "\$B/godterm-cli" && test ! "\$B/GodTerm" -ef "\$B/godterm-cli"
+v=\$(\$B/godterm-cli --version); echo "\$v"
 echo "\$v" | grep -q "^godterm $EXPECT_VERSION "
 EOF
   else

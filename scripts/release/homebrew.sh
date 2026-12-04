@@ -93,7 +93,7 @@ cask "godterm" do
   container type: :dmg
 
   app "GodTerm.app"
-  binary "#{appdir}/GodTerm.app/Contents/MacOS/godterm"
+  binary "#{appdir}/GodTerm.app/Contents/MacOS/godterm-cli", target: "godterm"
 
   zap trash: "~/.godterm"
 
