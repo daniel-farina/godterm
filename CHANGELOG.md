@@ -7,6 +7,16 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Sidebar dock harness & model caption strip**: toggling, hovering, or focusing any provider ring in the bottom-left dock now displays the active harness/model name and tab count (e.g. `Qwen4 · Claude · 1 tab`, `Antigravity · 12 tabs`, `All providers · 15 tabs`) with a matching accent indicator dot.
+
+### Changed
+- **Updated README & project visuals**: replaced legacy CLI screenshots with a high-DPI GodTerm Web UI showcase and a supported harnesses logo banner covering Claude Code, OpenAI Codex, Google Antigravity, Grok Build, Cursor CLI, OpenCode, and Local Qwen4.
+
 ## [0.5.0] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
