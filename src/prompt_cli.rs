@@ -456,7 +456,7 @@ pub fn exit_session_id(h: Harness, screen: &str) -> Option<String> {
         Harness::Cursor => after(l, "--resume="),
         Harness::Antigravity => after(l, "--conversation="),
         Harness::OpenCode => after(l, "opencode -s ").or_else(|| after(l, "opencode --session ")),
-        Harness::Claude | Harness::Grok => None,
+        Harness::Claude | Harness::Grok | Harness::Qwen => None,
     })
 }
 
@@ -478,10 +478,6 @@ impl crate::app::App {
             }
         }
     }
-}
-
-fn braille(c: char) -> bool {
-    ('\u{2800}'..='\u{28ff}').contains(&c)
 }
 
 pub fn activity_for(h: Harness, text: &str) -> Option<Activity> {
@@ -517,11 +513,7 @@ pub fn activity_for(h: Harness, text: &str) -> Option<Activity> {
             if parse_prompt_for(h, text).is_some() || text.contains("Do you trust the contents") {
                 Activity::Permission
             } else if text.contains("esc to cancel") {
-                if any(&|l| l.chars().next().is_some_and(braille)) {
-                    Activity::Working
-                } else {
-                    Activity::Permission
-                }
+                Activity::Working
             } else if text.contains("? for shortcuts") || any(&|l| l == ">" || l.starts_with("> "))
             {
                 Activity::Ready
@@ -539,7 +531,7 @@ pub fn activity_for(h: Harness, text: &str) -> Option<Activity> {
         } else {
             Activity::Starting
         }),
-        Harness::Claude | Harness::Grok => None,
+        Harness::Claude | Harness::Grok | Harness::Qwen => None,
     }
 }
 
@@ -750,6 +742,12 @@ mod tests {
         ] {
             assert!(parse_prompt_for(h, &screen(n)).is_none(), "{n}");
         }
+
+        // Antigravity running a background task shows "esc to cancel" without a braille spinner:
+        // must report Working, NOT a false-positive Permission prompt.
+        let bg = "\n> \n• [22:00:07] tart run godterm-demo running\nesc to cancel    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks\n";
+        assert!(parse_prompt_for(h, bg).is_none());
+        assert_eq!(activity_for(h, bg), Some(Activity::Working));
     }
 
     #[test]

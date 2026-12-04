@@ -4,7 +4,6 @@ mod add_account;
 mod admin;
 mod antigravity;
 mod app;
-mod cursor;
 mod app_accounts;
 mod app_admin;
 mod app_archive;
@@ -70,6 +69,7 @@ mod app_voice;
 mod app_voices;
 mod app_wake;
 mod app_workstatus;
+mod approval_policy;
 mod archive;
 #[cfg(test)]
 mod archive_tests;
@@ -103,6 +103,7 @@ mod config;
 mod confirm_click_tests;
 mod control;
 mod creds;
+mod cursor;
 mod datapath;
 mod demo;
 mod demo_agent;
@@ -157,6 +158,7 @@ mod login_screen;
 mod loops;
 mod lost_sessions;
 mod mcp;
+mod mcp_sync;
 mod md;
 mod media_keys;
 #[cfg(target_os = "macos")]
@@ -189,6 +191,8 @@ mod panel_view_tests;
 mod panel_views;
 #[cfg(test)]
 mod panel_win_tests;
+mod quota_router;
+mod qwen4;
 #[cfg(test)]
 mod scroll_click_tests;
 mod supervisor;
@@ -206,8 +210,8 @@ mod wheel_mode_tests;
 mod app_git;
 mod app_gitcfg;
 mod app_gitpanel;
-mod app_relink;
 mod app_glowline;
+mod app_relink;
 mod app_routes;
 #[cfg(test)]
 mod brainstorm_tests;
@@ -222,6 +226,9 @@ mod git_map;
 mod git_ops;
 mod git_panel;
 mod git_scan;
+mod glowline;
+#[cfg(test)]
+mod glowline_tests;
 #[cfg(test)]
 mod jobs_tests;
 #[cfg(test)]
@@ -257,9 +264,6 @@ mod remote_keep_tests;
 #[cfg(test)]
 mod remote_tests;
 mod risk;
-mod glowline;
-#[cfg(test)]
-mod glowline_tests;
 mod routes;
 #[cfg(all(test, unix))]
 mod routes_tests;
@@ -473,7 +477,9 @@ fn main() -> Result<()> {
     let headless_flag = std::env::args().any(|a| a == "--headless");
     let mut args: Vec<String> = std::env::args()
         .skip(1)
-        .filter(|a| a != "--test-control" && a != "--control-rw" && a != "--web" && a != "--headless")
+        .filter(|a| {
+            a != "--test-control" && a != "--control-rw" && a != "--web" && a != "--headless"
+        })
         .collect();
     if let Some(i) = args.iter().position(|a| a == "--web-port") {
         args.drain(i..(i + 2).min(args.len()));
@@ -541,13 +547,17 @@ fn main() -> Result<()> {
     };
     if launches {
         migrate::auto();
-    } else if migrate::pending() && !matches!(arg.as_deref(), Some("migrate" | "mcp" | "window" | "app-mode" | "gui-url" | "refresh-chrome-profiles")) {
+    } else if migrate::pending()
+        && !matches!(
+            arg.as_deref(),
+            Some("migrate" | "mcp" | "window" | "app-mode" | "gui-url" | "refresh-chrome-profiles")
+        )
+    {
         eprintln!("godterm: migration pending, run godterm");
     }
     match arg.as_deref() {
         Some("refresh-chrome-profiles") => {
-            let (profiles, err) =
-                browser::chrome_extensions_checked(&browser::chrome_root());
+            let (profiles, err) = browser::chrome_extensions_checked(&browser::chrome_root());
             if err.is_some() && profiles.is_empty() {
                 std::process::exit(2);
             }
@@ -748,6 +758,7 @@ fn main() -> Result<()> {
         Some("web-log") => web::clientlog::command(&args[1..]),
         Some("login") => web::login::command(&args[1..]),
         Some("sync") => sync::cli::command(&args[1..]),
+        Some("sync-mcps") => mcp_sync::command(&args[1..]),
         Some("status") => print_status(false),
         Some("usage") => print_status(true),
         Some("help" | "-h" | "--help") => {

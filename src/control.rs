@@ -329,7 +329,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Open a new claude tab on an account and, with prompt, give its claude that task. name: a short task name; the tab gets a new folder of that name. dir: a folder (path or recent project name) instead; a path that does not exist yet is created when its parent folder exists under the home folder (its say: \"Created ~/x and opened a session there on Account 4.\"); when the parent is missing too it returns an error naming it: ask the user once, and on yes call again with create true. Waits until the tab is ready and the prompt is accepted; returns the tab id and the delivery status. A prompt that asks the tab's agent something for the user (or expect_reply true) is followed: GodTerm tells the user its first reply when it comes. The result says will_report: promise to report back only when it is true. images: attached images to give the new tab with its prompt.",
         schema: || {
             props(
-                json!({"account": account_prop(), "name": {"type": "string"}, "dir": {"type": "string"}, "create": {"type": "boolean", "description": "The user said yes to creating dir and its missing parents"}, "prompt": {"type": "string"}, "images": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Images the user attached that this prompt is about: their numbers (1 for image 1) from the user's messages of the last 30 minutes, or image file paths. Only the images the user means for this tab."}, "expect_reply": {"type": "boolean", "description": "The prompt asks the new tab's agent a question for the user: its answer is reported (default: true when the prompt or the user's request is a question)"}, "count": {"type": "integer", "description": "Open this many such tabs at once (1 to 10), each in its own folder name-1, name-2..."}, "fresh": {"type": "boolean", "description": "The user clearly asked for a new blank session in the folder of a tab that failed to resume (otherwise fix that tab with fix_resume)"}}),
+                json!({"account": account_prop(), "name": {"type": "string"}, "dir": {"type": "string"}, "create": {"type": "boolean", "description": "The user said yes to creating dir and its missing parents"}, "worktree": {"type": "boolean", "description": "Create an isolated git worktree for this tab beside the repo so multiple agents can work in parallel without file collisions"}, "worktree_branch": {"type": "string", "description": "Optional branch name when worktree is true"}, "prompt": {"type": "string"}, "images": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Images the user attached that this prompt is about: their numbers (1 for image 1) from the user's messages of the last 30 minutes, or image file paths. Only the images the user means for this tab."}, "expect_reply": {"type": "boolean", "description": "The prompt asks the new tab's agent a question for the user: its answer is reported (default: true when the prompt or the user's request is a question)"}, "count": {"type": "integer", "description": "Open this many such tabs at once (1 to 10), each in its own folder name-1, name-2..."}, "fresh": {"type": "boolean", "description": "The user clearly asked for a new blank session in the folder of a tab that failed to resume (otherwise fix that tab with fix_resume)"}}),
                 &[],
             )
         },
@@ -409,13 +409,41 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_browsers",
-        description: "The browsers connected to BrowserSkill (bsk), the local tool that lets agents drive the user's own Chrome: each with instance_id, label, browser and extension version, open sessions, version_skew and unresponsive flags. The label is free text the user typed in the extension popup, NOT the Chrome profile name; profile_dir says which Chrome profile a browser is when the user linked it or its label names one (match: linked, label, only browser), else it is null: ask the user which browser when unclear. The instance_id goes to `bsk session start --browser <id>`. Read only and passive (it never starts the daemon or touches a browser); a first call may answer state checking: call again in a few seconds.",
-        schema: || props(json!({}), &[]),
+        description: "The browsers connected to BrowserSkill (bsk), the local tool that lets agents drive the user's own Chrome: each with instance_id, label, browser and extension version, open sessions, version_skew and unresponsive flags. The label is free text the user typed in the extension popup, NOT the Chrome profile name; profile_dir says which Chrome profile a browser is when the user linked it or its label names one (match: linked, label, only browser), else it is null: ask the user which browser when unclear. The instance_id goes to `bsk session start --browser <id>`. Passive by default; for a tab with a bound_profile whose Chrome window is closed (state ready, browsers empty), pass launch: true (and optional profile: a bound profile_dir) to open that bound Chrome profile and wait briefly for BrowserSkill to connect.",
+        schema: || props(json!({
+            "launch": {"type": "boolean", "description": "If true and this tab's bound Chrome profile is ready but not connected, launch that bound Chrome profile and wait briefly for BrowserSkill to connect."},
+            "profile": {"type": "string", "description": "Optional bound Chrome profile folder name (must already be bound to this tab) to launch when launch is true."}
+        }), &[]),
     },
     Tool {
         name: "browser_status",
         description: "BrowserSkill (bsk) status, read only: whether bsk is installed and its version, the daemon (running or not, pid, port, uptime), `bsk doctor` summary and problems, connected browsers, which Chrome profiles have the BrowserSkill extension (installed, enabled), whether the skill is installed per harness and per GodTerm account. Passive and rate limited: it reports the last look (checked_secs_ago) and never starts, stops or updates the daemon. To install the skill into accounts use install_browser_skill.",
         schema: || props(json!({}), &[]),
+    },
+    Tool {
+        name: "qwen4_status",
+        description: "Check local Qwen4 deployment status: hardware/OS, Claude Code / OpenCode / Qwen Code CLI status, local oMLX/vLLM/llama-server runtime, model weights, server health at http://127.0.0.1:8092, readiness per harness, and any active setup job logs.",
+        schema: || props(json!({"harness": {"type": "string", "enum": ["claude", "opencode", "qwen_code"]}}), &[]),
+    },
+    Tool {
+        name: "qwen4_setup_status",
+        description: "Poll live status and log output of a running or finished Qwen4 installation job.",
+        schema: || props(json!({}), &[]),
+    },
+    Tool {
+        name: "qwen4_start",
+        description: "Start the detached local Qwen4 inference server (oMLX on macOS Apple Silicon, or configured Linux/Windows launcher) and wait briefly for /v1/models health.",
+        schema: || props(json!({}), &[]),
+    },
+    Tool {
+        name: "qwen4_install",
+        description: "Launch a tracked background installation & configuration job for local Qwen4 (CLI harness, oMLX/vLLM runtime, model weights, ~/.omlx config, detached server).",
+        schema: || props(json!({"harness": {"type": "string", "enum": ["claude", "opencode", "qwen_code"]}, "only_cli": {"type": "boolean"}}), &[]),
+    },
+    Tool {
+        name: "qwen4_ensure_account",
+        description: "Ensure a local Qwen4 account is configured for the chosen harness (claude, opencode, or qwen_code) so a Qwen4 tab can be launched in 1 click.",
+        schema: || props(json!({"harness": {"type": "string", "enum": ["claude", "opencode", "qwen_code"]}}), &[]),
     },
     Tool {
         name: "tab_browser",
@@ -434,8 +462,8 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "link_browser",
-        description: "The web app's \"This is <profile>\" button on a connected browser: links a BrowserSkill browser's label to a Chrome profile folder (no profile: unlinks it), saved in [browser] links. Only the user's own press in the web app, refused for anyone else; ask the user which profile a browser is instead.",
-        schema: || props(json!({"label": {"type": "string"}, "profile": {"type": "string"}, "tab": {"type": "string"}}), &["label"]),
+        description: "The web app's \"This is <profile>\" button on a connected browser: links a BrowserSkill browser's label or instance_id to a Chrome profile folder (no profile: unlinks it), saved in [browser] links. Only the user's own press in the web app, refused for anyone else; ask the user which profile a browser is instead.",
+        schema: || props(json!({"label": {"type": "string"}, "instance_id": {"type": "string"}, "profile": {"type": "string"}, "tab": {"type": "string"}}), &[]),
     },
     Tool {
         name: "install_browser_skill",
@@ -923,6 +951,21 @@ pub const TOOLS: &[Tool] = &[
         name: "set_tab_avatar",
         description: "A tab's avatar, the round picture in its tab row (every tab has a generated pixel avatar by default). Set it to the project's logo once you know the project: from_project true picks the logo, icon, favicon or og image in the tab's folder (or its repository root); or path: an image file (PNG, JPEG, GIF, WebP or plain SVG, at most 512 KB) inside the tab's folder. regenerate true gives the generated pixel avatar a new look; clear true goes back to the default one. An agent can change only its own tab's avatar.",
         schema: || props(json!({"tab": tab_prop(), "account": account_prop(), "from_project": {"type": "boolean"}, "path": {"type": "string"}, "regenerate": {"type": "boolean"}, "clear": {"type": "boolean"}}), &[]),
+    },
+    Tool {
+        name: "list_sibling_tabs",
+        description: "List open GodTerm tabs (id, name, account, harness, folder, state, is_self) so a tab agent can discover sibling tabs for cross-tab messaging or handoffs. Optional filter matches name, folder, account or id.",
+        schema: || props(json!({"filter": {"type": "string"}}), &[]),
+    },
+    Tool {
+        name: "send_tab_message",
+        description: "Send a message or handoff prompt from this tab to another open GodTerm tab. target: another tab's id (like t1234 from list_sibling_tabs) or unique tab name. message: the instruction or question to deliver (GodTerm automatically tags it with this tab's name and id so the recipient knows who sent it and can reply back).",
+        schema: || props(json!({"target": {"type": "string"}, "message": {"type": "string"}}), &["target", "message"]),
+    },
+    Tool {
+        name: "read_sibling_tab",
+        description: "Read another open GodTerm tab's status and recent turns (or latest screen lines if no transcript yet) to inspect its progress or read a reply. target: tab id (like t1234) or unique tab name. turns: number of recent turns (1-10, default 4).",
+        schema: || props(json!({"target": {"type": "string"}, "turns": {"type": "integer"}}), &["target"]),
     },
     Tool {
         name: "embedded_browser",
@@ -2111,7 +2154,8 @@ impl App {
                 "until",
             ],
             "delete_job" => &["job", "id"],
-            "list_browsers" | "browser_status" => &[],
+            "list_browsers" => &["launch", "profile"],
+            "browser_status" => &[],
             "embedded_browser" => &[
                 "action",
                 "id",
@@ -2142,6 +2186,9 @@ impl App {
                 "height",
             ],
             "set_tab_avatar" => &["tab", "from_project", "path", "clear"],
+            "list_sibling_tabs" => &["filter"],
+            "send_tab_message" => &["target", "message"],
+            "read_sibling_tab" => &["target", "turns"],
             _ => &[
                 "tab",
                 "loop",
@@ -2188,7 +2235,8 @@ impl App {
             "list_jobs" => {
                 a.insert("_only_uid".into(), json!(uid));
             }
-            "list_browsers" | "browser_status" | "embedded_browser" => {}
+            "list_browsers" | "browser_status" | "embedded_browser" | "list_sibling_tabs"
+            | "send_tab_message" | "read_sibling_tab" => {}
             "set_tab_avatar" => {
                 a.insert("tab".into(), json!(own));
             }
@@ -3948,12 +3996,7 @@ impl App {
                         let a = self.panes[sl].account?;
                         let sid = tab.session_id.as_deref()?;
                         let cdir = self.cfg.accounts[a].config_dir();
-                        crate::handoff::source_transcript(
-                            harness,
-                            &cdir,
-                            &tab.cwd,
-                            sid,
-                        )
+                        crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
                     });
                     let turns: Vec<Value> = path
                         .as_deref()
@@ -4371,18 +4414,20 @@ impl App {
                     (!images.is_empty()).then(|| "Look at the attached image.".to_string())
                 });
                 let prompt = prompt.map(|p| self.with_images(slot, &p, &images));
+                let want_worktree = args["worktree"].as_bool() == Some(true);
+                let wt_branch_hint = s("worktree_branch").filter(|b| !b.trim().is_empty());
                 let mut uids = vec![];
                 let mut ids = vec![];
                 let mut opened = vec![];
                 for k in 0..count {
-                    let name = s("name").filter(|n| !n.trim().is_empty()).map(|n| {
+                    let mut name = s("name").filter(|n| !n.trim().is_empty()).map(|n| {
                         if count > 1 {
                             format!("{n}-{}", k + 1)
                         } else {
                             n
                         }
                     });
-                    let dir = if count == 1 || s("dir").is_some() {
+                    let base_dir = if count == 1 || s("dir").is_some() {
                         folder.clone()
                     } else {
                         if k == 0 {
@@ -4390,6 +4435,23 @@ impl App {
                         }
                         self.assistant_folder(acct, name.as_deref())
                             .map_err(|e| format!("{e:#}"))?
+                    };
+                    let dir = if want_worktree {
+                        let hint = wt_branch_hint.as_deref().or(name.as_deref()).map(|h| {
+                            if count > 1 {
+                                format!("{h}-{}", k + 1)
+                            } else {
+                                h.to_string()
+                            }
+                        });
+                        let (wt_path, wt_branch) =
+                            crate::git_ops::create_worktree(&base_dir, hint.as_deref())?;
+                        if name.is_none() {
+                            name = Some(wt_branch);
+                        }
+                        wt_path
+                    } else {
+                        base_dir
                     };
                     self.open_tab(slot, crate::picker::PickAction::NewIn(dir.clone()));
                     let ti = self.panes[slot].active;
@@ -4441,6 +4503,44 @@ impl App {
             "list_archived" => return self.list_archived_json(args),
             "list_jobs" => return self.list_jobs_json(args),
             "list_browsers" | "browser_status" => return self.browser_tool(tool),
+            "qwen4_status" | "qwen4_setup_status" => {
+                if let Some(h) = s("harness") {
+                    let mut p = crate::qwen4::load_prefs();
+                    p.harness = crate::qwen4::QwenHarness::of(&h);
+                    let _ = crate::qwen4::save_prefs(&p);
+                }
+                let st = crate::qwen4::status_json(&self.cfg);
+                return Ok(ok(st));
+            }
+            "qwen4_start" => {
+                let st = crate::qwen4::start_server(&self.cfg)?;
+                return Ok(ok(serde_json::to_value(st).unwrap_or_else(|_| json!({}))));
+            }
+            "qwen4_install" => {
+                let qh = s("harness")
+                    .map(|h| crate::qwen4::QwenHarness::of(&h))
+                    .unwrap_or_else(|| crate::qwen4::load_prefs().harness);
+                let only_cli = args["only_cli"].as_bool() == Some(true);
+                let job = crate::qwen4::install_and_configure(&self.cfg, qh, only_cli);
+                let mut v = crate::qwen4::status_json(&self.cfg);
+                v["setup_job"] = serde_json::to_value(job).unwrap_or_else(|_| json!({}));
+                return Ok(ok(v));
+            }
+            "qwen4_ensure_account" => {
+                let qh = s("harness")
+                    .map(|h| crate::qwen4::QwenHarness::of(&h))
+                    .unwrap_or_else(|| crate::qwen4::load_prefs().harness);
+                let (idx, acct) = self.ensure_qwen4_account(qh)?;
+                return Ok(ok(json!({
+                    "account": idx + 1,
+                    "name": acct.name,
+                    "label": acct.display(),
+                    "harness": "qwen",
+                    "qwen_harness": qh.id(),
+                    "qwen_pill": qh.pill(),
+                    "say": format!("Ready to open Qwen4 ({})", qh.label()),
+                })));
+            }
             "tab_browser" => return self.tab_browser_tool(args),
             "open_desktop" => return self.open_desktop_tool(args),
             "open_in_claude_desktop" => return self.open_in_claude_desktop_tool(args),
@@ -5397,10 +5497,9 @@ impl App {
                                     to.join(rel)
                                 } else {
                                     to.join("sessions").join(
-                                        r.info
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_else(|| std::ffi::OsStr::new("rollout.jsonl")),
+                                        r.info.path.file_name().unwrap_or_else(|| {
+                                            std::ffi::OsStr::new("rollout.jsonl")
+                                        }),
                                     )
                                 };
                                 if let Some(parent) = dst.parent() {
@@ -6070,6 +6169,7 @@ impl App {
 
     pub fn state_json(&self) -> Value {
         let now = chrono::Utc::now();
+        let recommended = self.recommended_accounts_by_harness();
         json!({
             "modes": self.modes_line().trim(),
 
@@ -6122,6 +6222,8 @@ impl App {
                 "next_reset_that_unblocks": self.accounts[a].binding().filter(|b| b.0 < 2.0).and_then(|b| b.2).map(|t| t.with_timezone(&chrono::Local).format("%a %b %-d %H:%M").to_string()),
                 "tabs": self.panes.iter().filter(|p| p.account == Some(a)).map(|p| p.tabs.len()).sum::<usize>(),
                 "assistant_runs_here": self.assistant.brain.as_ref().and_then(|b| b.account) == Some(a),
+                "quota_forecast": self.account_forecast(a),
+                "recommended": recommended.get(&self.cfg.accounts[a].harness()) == Some(&a),
             })).collect::<Vec<_>>(),
             "tabs": self.all_tabs().into_iter().map(|(s, t)| self.tab_json(s, t)).collect::<Vec<_>>(),
             "loops": self.loops.iter().map(|r| json!({
@@ -6646,13 +6748,15 @@ pub const READ_ONLY: &[&str] = &[
     "list_jobs",
     "list_browsers",
     "browser_status",
+    "qwen4_status",
+    "qwen4_setup_status",
     "learning_history",
     "get_system_prompt",
     "prompt_history",
 ];
 
 pub fn reply_wait(tool: &str) -> Duration {
-    if tool == "enable_remote_control" || tool == "sync_plan" {
+    if tool == "enable_remote_control" || tool == "sync_plan" || tool == "qwen4_start" {
         Duration::from_secs(60)
     } else {
         Duration::from_secs(20)

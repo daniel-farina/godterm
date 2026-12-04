@@ -480,3 +480,51 @@ fn machine_names() {
         "20261025"
     )));
 }
+
+#[test]
+fn create_worktree_isolates_branch_beside_repo() {
+    let base = std::env::temp_dir().join(format!("gt-wt-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("demo-app");
+    std::fs::create_dir_all(&repo).unwrap();
+    init(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    let ctx = Ctx::new(&repo);
+    assert!(std::process::Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "config", "user.name", "Test"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "config",
+            "user.email",
+            "test@godterm.dev"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    commit(&ctx, "Initial commit", true).unwrap();
+
+    let (wt1, b1) = create_worktree(&repo, Some("feat/auth flow")).unwrap();
+    assert_eq!(b1, "feat/auth-flow");
+    assert!(
+        wt1.join("README.md").is_file(),
+        "worktree should have repo files"
+    );
+    assert_eq!(branch(&Ctx::new(&wt1)).as_deref(), Some("feat/auth-flow"));
+    assert!(
+        wt1.to_string_lossy().contains(".godterm-worktrees"),
+        "{wt1:?}"
+    );
+
+    // Calling again with the same hint auto-suffixes (-2) without colliding.
+    let (wt2, b2) = create_worktree(&repo, Some("feat/auth flow")).unwrap();
+    assert_eq!(b2, "feat/auth-flow-2");
+    assert_ne!(wt1, wt2);
+    assert!(wt2.join("README.md").is_file());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

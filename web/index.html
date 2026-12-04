@@ -77,7 +77,7 @@
   </div>
   <div class="side-opts">
    <label><span>Sort</span><select id="tsort" aria-label="Sort tabs"><option value="pos">Tab order</option><option value="recent">Recent activity</option><option value="oldest">Least recent</option><option value="name">Name</option><option value="state">State</option><option value="folder">Folder</option></select></label>
-   <label><span>Group</span><select id="tgroup" aria-label="Group tabs by"><option value="account">Account</option><option value="harness">Agent</option><option value="folder">Folder</option><option value="state">Status</option><option value="none">None</option></select></label>
+   <label><span>Group</span><select id="tgroup" aria-label="Group tabs by"><option value="account">Account</option><option value="project">Project</option><option value="harness">Agent</option><option value="folder">Folder</option><option value="state">Status</option><option value="none">None</option></select></label>
   </div>
   <div class="chips" id="chips"></div>
   <div id="list" role="list"></div>
@@ -92,6 +92,11 @@
   <aside id="tabpanel" aria-label="This tab's options" hidden><div id="tp-body"></div></aside>
   <div id="vbar" role="toolbar" aria-label="Voice"></div>
   <div id="sbar" role="toolbar" aria-label="This tab's status" hidden></div>
+  <form id="mcomp" aria-label="Quick message composer">
+   <button type="button" class="ib" id="mcomp-img" aria-label="Attach image" title="Attach image" data-i="image"></button>
+   <textarea id="mcomp-ta" rows="1" placeholder="Type a message…" aria-label="Message to active tab" enterkeyhint="send" autocomplete="on" autocorrect="on" spellcheck="true"></textarea>
+   <button type="submit" id="mcomp-send" aria-label="Send message">Send</button>
+  </form>
   <div id="keyrow">
    <div id="keybar" role="toolbar" aria-label="Keys"></div>
    <button type="button" id="b-ksend" aria-label="Send: Enter into the tab">Send</button>

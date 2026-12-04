@@ -212,7 +212,9 @@ impl Hub {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let r = remote::status(&*run, self.port);
-                if !r.url.is_empty() && self.login.remote().is_none() {
+                if !r.url.is_empty()
+                    && self.login.remote().as_ref().map(|x| x.0.as_str()) != Some(r.url.as_str())
+                {
                     let _ = self.login.set_remote_url(&r.url);
                 }
                 http::json(s, "200 OK", &json!({"ok": true, "remote": r.json()}), &[])
@@ -304,16 +306,16 @@ impl Hub {
                 http::json(s, "200 OK", &json!({"ok": true, "recovery": code}), &[])
             }
             (false, "pair") => {
-                if self.login.remote().is_none() {
-                    let run = self
-                        .ts_run
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let r = remote::status(&*run, self.port);
-                    if !r.url.is_empty() {
-                        let _ = self.login.set_remote_url(&r.url);
-                    }
+                let run = self
+                    .ts_run
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let r = remote::status(&*run, self.port);
+                if !r.url.is_empty()
+                    && self.login.remote().as_ref().map(|x| x.0.as_str()) != Some(r.url.as_str())
+                {
+                    let _ = self.login.set_remote_url(&r.url);
                 }
                 let Some((origin, _)) = self.login.remote() else {
                     return err(s, "400 Bad Request", "create the remote address first");

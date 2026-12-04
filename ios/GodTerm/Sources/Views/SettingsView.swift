@@ -1,0 +1,166 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject private var client: GodTermClient
+    @EnvironmentObject private var voice: VoiceManager
+    @AppStorage("godterm.haptics") private var hapticsEnabled = true
+    @AppStorage("godterm.autoReconnect") private var autoReconnect = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Connection") {
+                    HStack {
+                        Label(client.activeHost?.name ?? "None", systemImage: "laptopcomputer")
+                        Spacer()
+                        Text(client.status.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(
+                                client.isDemo || client.status.isReconnecting
+                                    ? GodTermTheme.sand
+                                    : GodTermTheme.sage
+                            )
+                    }
+
+                    if let host = client.activeHost {
+                        HStack {
+                            Text("Host")
+                                .foregroundStyle(GodTermTheme.dim)
+                            Spacer()
+                            Text(host.displayHost)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(GodTermTheme.fg)
+                        }
+                    }
+
+                    if !client.serverVersion.isEmpty {
+                        HStack {
+                            Text("Server Version")
+                                .foregroundStyle(GodTermTheme.dim)
+                            Spacer()
+                            Text(client.serverVersion)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(GodTermTheme.fg)
+                        }
+                    }
+
+                    if !client.isDemo {
+                        Button {
+                            client.retryReconnect()
+                        } label: {
+                            Label("Reconnect Now", systemImage: "arrow.clockwise")
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        client.disconnect()
+                    } label: {
+                        Label(client.isDemo ? "Exit Demo & Pair Mac" : "Disconnect Host", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                }
+
+                if !client.accounts.isEmpty {
+                    Section("Connected Accounts & Quotas") {
+                        ForEach(client.accounts) { acc in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    HarnessBadgeView(harness: acc.harness, boxSize: 28, cornerRadius: 8)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(acc.label)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(GodTermTheme.fg)
+                                            if !acc.loggedIn {
+                                                Text("Signed Out")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(GodTermTheme.coral)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+                                            }
+                                        }
+                                        HStack(spacing: 6) {
+                                            Text(GodTermTheme.harnessDisplayName(acc.harness))
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(GodTermTheme.harnessColor(acc.harness))
+                                            if !acc.email.isEmpty {
+                                                Text("· \(acc.email)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(GodTermTheme.dim)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    Text("\(acc.tabsCount) \(acc.tabsCount == 1 ? "tab" : "tabs")")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(GodTermTheme.faint)
+                                }
+
+                                if let p5 = acc.pct5hLeft {
+                                    HStack(spacing: 8) {
+                                        Text("5h")
+                                            .font(.caption2.monospaced().weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.faint)
+                                            .frame(width: 22, alignment: .leading)
+                                        QuotaMeterBar(leftPct: p5, height: 6)
+                                        Text("\(p5)% left")
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.quotaColor(leftPct: p5))
+                                            .frame(width: 54, alignment: .trailing)
+                                    }
+                                }
+
+                                if let p7 = acc.pct7dLeft {
+                                    HStack(spacing: 8) {
+                                        Text("7d")
+                                            .font(.caption2.monospaced().weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.faint)
+                                            .frame(width: 22, alignment: .leading)
+                                        QuotaMeterBar(leftPct: p7, height: 6)
+                                        Text("\(p7)% left")
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.quotaColor(leftPct: p7))
+                                            .frame(width: 54, alignment: .trailing)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+
+                Section("Preferences") {
+                    Toggle("Auto-Reconnect on Launch", isOn: $autoReconnect)
+                    Toggle("Speak Assistant Replies", isOn: $voice.speakReplies)
+                    Toggle("Haptic Feedback", isOn: $hapticsEnabled)
+                }
+
+                Section("About & Legal") {
+                    Link(destination: URL(string: "https://godterm.com")!) {
+                        Label("GodTerm Website", systemImage: "globe")
+                    }
+                    Link(destination: URL(string: "https://godterm.com/support")!) {
+                        Label("Support & Setup Guide", systemImage: "questionmark.circle")
+                    }
+                    Link(destination: URL(string: "https://godterm.com/privacy")!) {
+                        Label("Privacy Policy", systemImage: "hand.raised.fill")
+                    }
+                    HStack {
+                        Text("App Version")
+                            .foregroundStyle(GodTermTheme.dim)
+                        Spacer()
+                        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+                        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2"
+                        Text("\(ver) (\(build))")
+                            .foregroundStyle(GodTermTheme.fg)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(GodTermTheme.bg.ignoresSafeArea())
+            .navigationTitle("Settings")
+        }
+    }
+}

@@ -523,10 +523,7 @@ pub fn chrome_extensions_checked(root: &Path) -> (Vec<ProfileExt>, Option<String
                                     .into(),
                                 gaia_name: String::new(),
                             },
-                            installed: v
-                                .get("installed")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            installed: v.get("installed").and_then(Value::as_bool).unwrap_or(false),
                             enabled: v.get("enabled").and_then(Value::as_bool),
                         })
                     })
@@ -707,4 +704,298 @@ pub fn collect(env: &Env, accounts: &[AccountRef]) -> Snapshot {
         snap.harnesses = parse_harnesses(&out);
     }
     snap
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+pub(crate) fn snappy_decompress(input: &[u8]) -> Option<Vec<u8>> {
+    const MAX_OUT: usize = 4 * 1024 * 1024;
+    let mut pos = 0usize;
+    let expected = usize::try_from(read_varint(input, &mut pos)?).ok()?;
+    if expected > MAX_OUT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected);
+    while pos < input.len() {
+        let tag = input[pos];
+        pos += 1;
+        match tag & 0x03 {
+            0 => {
+                let code = (tag >> 2) as usize;
+                let len = if code < 60 {
+                    code + 1
+                } else {
+                    let n = code - 59;
+                    if pos + n > input.len() {
+                        return None;
+                    }
+                    let mut v = 0usize;
+                    for i in 0..n {
+                        v |= (input[pos + i] as usize) << (8 * i);
+                    }
+                    pos += n;
+                    v + 1
+                };
+                if pos + len > input.len() || out.len() + len > expected {
+                    return None;
+                }
+                out.extend_from_slice(&input[pos..pos + len]);
+                pos += len;
+            }
+            1 => {
+                if pos >= input.len() {
+                    return None;
+                }
+                let len = (((tag >> 2) & 0x07) as usize) + 4;
+                let offset = (((tag >> 5) as usize) << 8) | (input[pos] as usize);
+                pos += 1;
+                if offset == 0 || offset > out.len() || out.len() + len > expected {
+                    return None;
+                }
+                for _ in 0..len {
+                    let b = out[out.len() - offset];
+                    out.push(b);
+                }
+            }
+            2 => {
+                if pos + 2 > input.len() {
+                    return None;
+                }
+                let len = ((tag >> 2) as usize) + 1;
+                let offset = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+                pos += 2;
+                if offset == 0 || offset > out.len() || out.len() + len > expected {
+                    return None;
+                }
+                for _ in 0..len {
+                    let b = out[out.len() - offset];
+                    out.push(b);
+                }
+            }
+            _ => {
+                if pos + 4 > input.len() {
+                    return None;
+                }
+                let len = ((tag >> 2) as usize) + 1;
+                let offset = u32::from_le_bytes([
+                    input[pos],
+                    input[pos + 1],
+                    input[pos + 2],
+                    input[pos + 3],
+                ]) as usize;
+                pos += 4;
+                if offset == 0 || offset > out.len() || out.len() + len > expected {
+                    return None;
+                }
+                for _ in 0..len {
+                    let b = out[out.len() - offset];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    (out.len() == expected).then_some(out)
+}
+
+fn read_ldb_block(file: &[u8], offset: u64, size: u64) -> Option<Vec<u8>> {
+    let start = usize::try_from(offset).ok()?;
+    let len = usize::try_from(size).ok()?;
+    let end = start.checked_add(len)?;
+    if end + 5 > file.len() {
+        return None;
+    }
+    let raw = &file[start..end];
+    match file[end] {
+        0 => Some(raw.to_vec()),
+        1 => snappy_decompress(raw),
+        _ => None,
+    }
+}
+
+fn extract_ldb_bytes(file: &[u8], out: &mut Vec<u8>) {
+    const MAGIC: [u8; 8] = [0x57, 0xfb, 0x80, 0x8b, 0x24, 0x75, 0x47, 0xdb];
+    if file.len() < 48 || file[file.len() - 8..] != MAGIC {
+        out.extend_from_slice(file);
+        return;
+    }
+    let footer = &file[file.len() - 48..file.len() - 8];
+    let mut fp = 0usize;
+    let Some(_meta_off) = read_varint(footer, &mut fp) else {
+        out.extend_from_slice(file);
+        return;
+    };
+    let Some(_meta_sz) = read_varint(footer, &mut fp) else {
+        out.extend_from_slice(file);
+        return;
+    };
+    let Some(idx_off) = read_varint(footer, &mut fp) else {
+        out.extend_from_slice(file);
+        return;
+    };
+    let Some(idx_sz) = read_varint(footer, &mut fp) else {
+        out.extend_from_slice(file);
+        return;
+    };
+    let Some(index) = read_ldb_block(file, idx_off, idx_sz) else {
+        out.extend_from_slice(file);
+        return;
+    };
+    if index.len() < 4 {
+        return;
+    }
+    let n_restarts =
+        u32::from_le_bytes(index[index.len() - 4..].try_into().unwrap_or([0; 4])) as usize;
+    let entries_end = index.len().saturating_sub(4 + n_restarts.saturating_mul(4));
+    let mut p = 0usize;
+    while p < entries_end {
+        let Some(_shared) = read_varint(&index, &mut p) else {
+            break;
+        };
+        let Some(non_shared) = read_varint(&index, &mut p).and_then(|v| usize::try_from(v).ok())
+        else {
+            break;
+        };
+        let Some(val_len) = read_varint(&index, &mut p).and_then(|v| usize::try_from(v).ok())
+        else {
+            break;
+        };
+        if p + non_shared + val_len > entries_end {
+            break;
+        }
+        p += non_shared;
+        let val = &index[p..p + val_len];
+        p += val_len;
+        let mut vp = 0usize;
+        if let (Some(boff), Some(bsz)) = (read_varint(val, &mut vp), read_varint(val, &mut vp)) {
+            if let Some(block) = read_ldb_block(file, boff, bsz) {
+                out.extend_from_slice(&block);
+                out.push(b'\n');
+            }
+        }
+    }
+}
+
+fn read_extension_storage(profile_dir: &Path) -> Vec<u8> {
+    const MAX_FILE: u64 = 2 * 1024 * 1024;
+    let dirs = [
+        profile_dir
+            .join("Local Extension Settings")
+            .join(EXTENSION_ID),
+        profile_dir
+            .join("Sync Extension Settings")
+            .join(EXTENSION_ID),
+        profile_dir.join("IndexedDB").join(format!(
+            "chrome-extension_{EXTENSION_ID}_0.indexeddb.leveldb"
+        )),
+    ];
+    let mut blob = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if !matches!(ext, "log" | "ldb") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_FILE {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if ext == "ldb" {
+                extract_ldb_bytes(&bytes, &mut blob);
+            } else {
+                blob.extend_from_slice(&bytes);
+                blob.push(b'\n');
+            }
+        }
+    }
+    blob
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Automatically maps connected BrowserSkill browsers (`instance_id` -> `profile_dir`)
+/// by inspecting Chrome's per-profile extension storage for `EXTENSION_ID`.
+/// Matches only when an `instance_id` or non-empty `label` appears in exactly one profile.
+pub fn detect_profile_links(
+    root: &Path,
+    profiles: &[ProfileExt],
+    browsers: &[Browser],
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if browsers.is_empty() || profiles.is_empty() {
+        return out;
+    }
+    let blobs: Vec<(&str, Vec<u8>)> = profiles
+        .iter()
+        .filter(|p| p.installed && p.enabled != Some(false))
+        .map(|p| {
+            let dir = root.join(&p.profile.dir);
+            (p.profile.dir.as_str(), read_extension_storage(&dir))
+        })
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    if blobs.is_empty() {
+        return out;
+    }
+    for b in browsers {
+        let id = b.instance_id.trim();
+        if id.len() >= 6 {
+            let hits: Vec<&str> = blobs
+                .iter()
+                .filter(|(_, blob)| contains_ascii_ci(blob, id.as_bytes()))
+                .map(|(dir, _)| *dir)
+                .collect();
+            if hits.len() == 1 {
+                out.insert(id.to_string(), hits[0].to_string());
+                continue;
+            }
+        }
+        let label = b.label.trim();
+        if !label.is_empty() {
+            let hits: Vec<&str> = blobs
+                .iter()
+                .filter(|(_, blob)| contains_bytes(blob, label.as_bytes()))
+                .map(|(dir, _)| *dir)
+                .collect();
+            if hits.len() == 1 {
+                out.insert(id.to_string(), hits[0].to_string());
+            }
+        }
+    }
+    out
 }

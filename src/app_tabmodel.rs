@@ -330,7 +330,7 @@ fn grok_status_segment(screen: &str) -> Option<String> {
 pub fn screen_model(h: Harness, screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     match h {
-        Harness::Claude => {
+        Harness::Claude | Harness::Qwen => {
             let i = lines.iter().position(|l| l.contains("Claude Code v"))?;
             let next = lines.get(i + 1)?;
             let head = next.split('·').next()?;
@@ -360,7 +360,7 @@ pub fn screen_model(h: Harness, screen: &str) -> Option<String> {
 pub fn screen_effort(h: Harness, screen: &str) -> Option<String> {
     let known = |w: &str| EFFORTS.contains(&w).then(|| w.to_string());
     match h {
-        Harness::Claude => screen.lines().rev().find_map(|l| {
+        Harness::Claude | Harness::Qwen => screen.lines().rev().find_map(|l| {
             let i = l.find("· /effort")?;
             known(l[..i].split_whitespace().last()?)
         }),
@@ -392,7 +392,7 @@ pub fn input_empty(h: Harness, screen: &vt100::Screen) -> Option<bool> {
         })
     };
     match h {
-        Harness::Claude => {
+        Harness::Claude | Harness::Qwen => {
             for r in (1..rows).rev() {
                 let t = row_text(r);
                 let Some(col) = t.find('❯') else { continue };
@@ -672,7 +672,7 @@ impl App {
         let screen = self.tab_screen(s, t);
         let effort = screen_effort(h, &screen);
         let from_file = match h {
-            Harness::Claude => match self.transcript_path(s, t) {
+            Harness::Claude | Harness::Qwen => match self.transcript_path(s, t) {
                 Some(p) => {
                     let stamp = crate::takeover::stamp(&p);
                     if self.panes[s].tabs[t].model_stamp == Some(stamp) {
@@ -688,7 +688,7 @@ impl App {
         };
         let tab_model = self.panes[s].tabs[t].model.clone();
         let found = match h {
-            Harness::Claude => from_file.clone().or(tab_model).or_else(|| {
+            Harness::Claude | Harness::Qwen => from_file.clone().or(tab_model).or_else(|| {
                 screen_model(h, &screen).or_else(|| {
                     let a = self.panes[s].account?;
                     settings_model(&self.cfg.accounts.get(a)?.config_dir())
@@ -712,7 +712,7 @@ impl App {
                 .map(|i| models[i].arg == arg);
             if says == Some(true) || at.elapsed() >= TRUST_SENT {
                 tab.model_set = None;
-            } else if from_file.is_none() && h == Harness::Claude {
+            } else if from_file.is_none() && matches!(h, Harness::Claude | Harness::Qwen) {
                 tab.model_stamp = None;
             }
         }

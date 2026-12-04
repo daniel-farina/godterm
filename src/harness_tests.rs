@@ -730,14 +730,21 @@ fn the_move_tool_moves_across_providers_with_context_handoff() {
     let v = app.control_call("move_tab", &json!({"tab": format!("t{uid}"), "to": 2}));
     assert_eq!(v["ok"], json!(true), "{v}");
     assert_eq!(app.pending_moves.len(), 1);
-    assert!(app.pending_moves[0].handoff, "cross-provider move uses handoff");
+    assert!(
+        app.pending_moves[0].handoff,
+        "cross-provider move uses handoff"
+    );
     let target_uid = app.pending_moves[0].target_uid;
     let delivery = app
         .deliveries
         .iter()
         .find(|d| d.uid == target_uid)
         .expect("handoff prompt queued on new tab");
-    assert!(delivery.text.contains("Migrate API routes to v2"), "{}", delivery.text);
+    assert!(
+        delivery.text.contains("Migrate API routes to v2"),
+        "{}",
+        delivery.text
+    );
     assert!(
         delivery.text.contains("Migrated users and billing routes."),
         "{}",

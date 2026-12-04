@@ -139,6 +139,10 @@ pub fn linked_dir<'a>(links: &'a Links, label: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+pub fn linked_browser_dir<'a>(links: &'a Links, b: &Browser) -> Option<&'a str> {
+    linked_dir(links, &b.instance_id).or_else(|| linked_dir(links, &b.label))
+}
+
 fn label_names(label: &str, p: &ChromeProfile) -> bool {
     let same = |a: &str, b: &str| !b.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim());
     [&p.name, &p.dir, &p.user_name, &p.gaia_name]
@@ -153,7 +157,7 @@ pub fn match_browsers(
     this_enabled: bool,
     links: &Links,
 ) -> (Vec<Browser>, &'static str) {
-    let linked = |b: &Browser| linked_dir(links, &b.label);
+    let linked = |b: &Browser| linked_browser_dir(links, b);
     let by_link: Vec<Browser> = all
         .iter()
         .filter(|b| linked(b) == Some(p.dir.as_str()))
@@ -189,7 +193,7 @@ pub fn assign_browsers(
         .collect();
     all.iter()
         .map(|b| {
-            if let Some(d) = linked_dir(links, &b.label) {
+            if let Some(d) = linked_browser_dir(links, b) {
                 return (b.clone(), Some(d.to_string()), "linked");
             }
             let named: Vec<&ProfileExt> = profiles
@@ -845,6 +849,24 @@ impl App {
         true
     }
 
+    pub(crate) fn effective_browser_links(
+        &self,
+        profiles: &[ProfileExt],
+        browsers: &[Browser],
+    ) -> Links {
+        let mut links = self.cfg.browser.links.clone();
+        let root = self
+            .browser_env()
+            .map(|e| e.chrome_root)
+            .unwrap_or_else(browser::chrome_root);
+        for (id, dir) in browser::detect_profile_links(&root, profiles, browsers) {
+            if linked_dir(&links, &id).is_none() {
+                links.insert(id, dir);
+            }
+        }
+        links
+    }
+
     pub fn link_browser_label(&mut self, label: &str, dir: Option<&str>) -> Result<bool, String> {
         let label = label.trim();
         if label.is_empty() {
@@ -1411,7 +1433,12 @@ impl App {
         })
     }
 
-    pub(crate) fn browser_tool_for(&mut self, uid: u64, tool: &str) -> Result<Value, String> {
+    pub(crate) fn browser_tool_for(
+        &mut self,
+        uid: u64,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
         let base = self.browser_tool(tool)?;
         let dirs = self.tab_browser_dirs(uid);
         if dirs.is_empty() {
@@ -1436,10 +1463,95 @@ impl App {
             .iter()
             .filter(|p| ext_state(p) == ExtState::Enabled)
             .count();
-        let all = self
+        #[allow(unused_mut)]
+        let mut all = self
             .browser_connected()
             .unwrap_or_else(|| snap.browsers.clone());
-        let links = self.cfg.browser.links.clone();
+        #[allow(unused_mut)]
+        let mut links = self.effective_browser_links(&profiles, &all);
+
+        let want_launch = tool == "list_browsers" && args["launch"].as_bool() == Some(true);
+        let mut launched = false;
+        #[allow(unused_mut)]
+        let mut launched_match: Option<(String, Browser)> = None;
+        if want_launch {
+            let target_dir = match args["profile"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(d) => {
+                    let c = clean(d).ok_or("not a Chrome profile folder name")?;
+                    if !dirs.contains(&c) {
+                        return Err("that profile is not one of this tab's bound browsers".into());
+                    }
+                    c
+                }
+                None => dirs[0].clone(),
+            };
+            let ext = profiles.iter().find(|p| p.profile.dir == target_dir);
+            let profile = ext.map(|p| p.profile.clone()).unwrap_or(ChromeProfile {
+                dir: target_dir.clone(),
+                name: target_dir.clone(),
+                ..Default::default()
+            });
+            let state = button_state(Some(&target_dir), &profiles);
+            let (cur_matched, _) =
+                match_browsers(&all, &profile, enabled, state == BtnState::Ready, &links);
+            if state == BtnState::Ready && cur_matched.is_empty() {
+                #[allow(unused_variables)]
+                let before: std::collections::HashSet<String> =
+                    all.iter().map(|b| b.instance_id.clone()).collect();
+                if open_chrome("chrome://newtab", Some(&target_dir)) {
+                    launched = true;
+                    #[cfg(not(test))]
+                    {
+                        if let Some(env) = self.browser_env() {
+                            for _ in 0..12 {
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                                let q = quick(&env, true);
+                                if let Some(bs) = q.browsers {
+                                    all = bs;
+                                    let (m, _) =
+                                        match_browsers(&all, &profile, enabled, true, &links);
+                                    if !m.is_empty() {
+                                        break;
+                                    }
+                                    if let Some(fresh) = all
+                                        .iter()
+                                        .find(|b| !before.contains(&b.instance_id))
+                                        .cloned()
+                                    {
+                                        if !fresh.instance_id.trim().is_empty()
+                                            && linked_dir(&links, &fresh.instance_id).is_none()
+                                        {
+                                            let _ = self.link_browser_label(
+                                                &fresh.instance_id,
+                                                Some(&target_dir),
+                                            );
+                                            links = self.cfg.browser.links.clone();
+                                        }
+                                        if !fresh.label.trim().is_empty()
+                                            && linked_dir(&links, &fresh.label).is_none()
+                                        {
+                                            let _ = self.link_browser_label(
+                                                &fresh.label,
+                                                Some(&target_dir),
+                                            );
+                                            links = self.cfg.browser.links.clone();
+                                        }
+                                        launched_match = Some((target_dir.clone(), fresh));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        self.browser_quick(true);
+                    }
+                }
+            }
+        }
+
         struct One<'a> {
             profile: ChromeProfile,
             ext: Option<&'a ProfileExt>,
@@ -1457,8 +1569,16 @@ impl App {
                     ..Default::default()
                 });
                 let state = button_state(Some(dir), &profiles);
-                let (matched, how) =
+                let (mut matched, mut how) =
                     match_browsers(&all, &profile, enabled, state == BtnState::Ready, &links);
+                if matched.is_empty() {
+                    if let Some((ldir, lb)) = &launched_match {
+                        if ldir == dir {
+                            matched.push(lb.clone());
+                            how = "launched";
+                        }
+                    }
+                }
                 One {
                     profile,
                     ext,
@@ -1546,18 +1666,47 @@ impl App {
         };
         let first = &ones[0];
         let bound = bound_profiles[0].clone();
+        let say = if launched && browsers.is_empty() {
+            format!(
+                "Opened Chrome profile {}. Wait a moment for BrowserSkill to connect, then call list_browsers again.",
+                first.profile.name
+            )
+        } else {
+            say
+        };
+        let providers = json!([
+            {
+                "id": "browserskill",
+                "name": "BrowserSkill (bsk)",
+                "role": "Real Chrome with the user's signed-in accounts (Gmail, X, dashboards)",
+                "active": !dirs.is_empty(),
+                "tool": "list_browsers + bsk CLI",
+            },
+            {
+                "id": "embedded_browser",
+                "name": "Embedded browser",
+                "role": "Isolated throwaway Chrome beside the terminal for localhost, dev servers & public pages (no logins)",
+                "active": self.cfg.web.embedded_browser,
+                "tool": "embedded_browser",
+            },
+        ]);
         let mut result = if tool == "list_browsers" {
             json!({
+                "provider": "browserskill",
+                "providers": providers,
                 "daemon": snap.daemon.word(),
                 "bound_profile": bound,
                 "bound_profiles": bound_profiles,
                 "browsers": browsers,
                 "count": browsers.len(),
                 "match": first.how,
+                "launched": launched,
                 "checked_secs_ago": snap.age_secs(),
             })
         } else {
             let mut v = snap.to_json();
+            v["provider"] = json!("browserskill");
+            v["providers"] = providers;
             v["chrome_profiles"] = json!(ones
                 .iter()
                 .filter_map(|o| o.ext.map(ProfileExt::to_json))
@@ -1651,7 +1800,8 @@ impl App {
                 }
                 self.browser_quick(true);
                 self.browser_refresh(true);
-                "Check your Mac to click Allow (or enable GodTerm in Privacy & Security)".to_string()
+                "Check your Mac to click Allow (or enable GodTerm in Privacy & Security)"
+                    .to_string()
             }
             "open" => {
                 let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
@@ -1700,17 +1850,34 @@ impl App {
         if !self.web_caller {
             return Err("link_browser is the user's own button in the web app's Browser section; ask the user which profile a browser is".into());
         }
-        let label = args["label"].as_str().unwrap_or("");
+        let label = args["label"].as_str().unwrap_or("").trim();
+        let instance_id = args["instance_id"].as_str().unwrap_or("").trim();
+        let key = if !label.is_empty() {
+            label
+        } else if !instance_id.is_empty() {
+            instance_id
+        } else {
+            return Err("provide a browser label or instance_id to link".into());
+        };
         let dir = args["profile"].as_str();
-        let changed = self.link_browser_label(label, dir)?;
-        let label = label.trim();
+        let mut changed = self.link_browser_label(key, dir)?;
+        if !instance_id.is_empty() && instance_id != key {
+            if let Ok(c) = self.link_browser_label(instance_id, dir) {
+                changed |= c;
+            }
+        }
+        let shown = if !label.is_empty() {
+            label
+        } else {
+            instance_id
+        };
         let say = match (dir.filter(|d| !d.trim().is_empty()), changed) {
             (_, false) => "Nothing changed".to_string(),
             (Some(d), _) => format!(
-                "\"{label}\" is {}",
+                "\"{shown}\" is {}",
                 self.profile_name(d.trim()).unwrap_or_else(|| d.to_string())
             ),
-            (None, _) => format!("\"{label}\" is not linked to a profile now"),
+            (None, _) => format!("\"{shown}\" is not linked to a profile now"),
         };
         let mut r = json!({"say": say, "links": self.cfg.browser.links});
         if let Ok((s, t)) = self.one_tab(args) {
@@ -1737,11 +1904,11 @@ impl App {
             }
         }
         let dirs = self.tab_browser_dirs(uid);
-        let links = self.cfg.browser.links.clone();
         let all = self
             .browser_connected()
             .or_else(|| snap.as_ref().map(|s| s.browsers.clone()))
             .unwrap_or_default();
+        let links = self.effective_browser_links(&profiles, &all);
         let assigned = assign_browsers(&all, &profiles, &links);
         let name_of = |d: &str| {
             profiles
@@ -1825,13 +1992,13 @@ impl App {
 fn one_say(state: BtnState, matched: &[Browser], none_connected: bool, name: &str) -> String {
     match (state, matched.first()) {
         (BtnState::Ready, Some(b)) => format!(
-            "Use only this browser: `bsk session start --browser {}`.",
+            "Provider: BrowserSkill (bsk). Use only this browser: `bsk session start --browser {}`.",
             b.instance_id
         ),
-        (BtnState::Ready, None) if none_connected => "The extension is on in this tab's profile but bsk sees no connected browser. Ask the user to turn on the local connection in the extension popup.".to_string(),
+        (BtnState::Ready, None) if none_connected => "Provider: BrowserSkill (bsk). The extension is on in this tab's profile but bsk sees no connected browser. Call list_browsers with launch: true to open it, or ask the user to turn on the local connection in the extension popup. STOP if still unavailable — never fall back to embedded_browser or another browser MCP.".to_string(),
         (BtnState::Ready, None) => format!(
-            "bsk cannot tell which connected browser is this tab's profile. Ask the user to link it in this tab's Browser section (\"This is {name}\" on the connected browser), or to set the extension's Browser name to \"{name}\", and call again. Do not use another browser."
+            "Provider: BrowserSkill (bsk). bsk cannot tell which connected browser is this tab's profile ({name}). Ask the user to click \"This is {name}\" in this tab's Browser section (or set the extension's Browser name to \"{name}\"), then call list_browsers again. STOP and wait for the user — never fall back to embedded_browser or any other browser MCP."
         ),
-        _ => "This tab's profile is not ready: the extension is missing or off there. Ask the user to finish in the Browser dialog of this tab. Do not use another browser.".to_string(),
+        _ => "Provider: BrowserSkill (bsk). This tab's profile is not ready: the extension is missing or off there. Ask the user to finish in the Browser dialog of this tab. STOP and wait — never fall back to embedded_browser or any other browser MCP.".to_string(),
     }
 }

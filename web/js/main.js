@@ -6,7 +6,8 @@ import { panes, sharingOf, paintSharingBtn, sharingSheet } from './term.js';
 import { initTabs, setTabActions, setTabArchive, tabOrder, renderTabs } from './tabs.js';
 import { initKeybar } from './keybar.js';
 import { paintAvatar } from './avatar.js';
-import { emailToggle } from './emails.js';
+import { privacyMenuBtn } from './emails.js';
+import { initPalette, openPalette } from './palette.js';
 import { initChat, setChat, chatOpen, approvalsSheet } from './chat.js';
 import { waitWords, needsOk } from './asks.js';
 import { initInstall } from './install.js';
@@ -443,14 +444,17 @@ $('#b-newtab').onclick = newTabSheet;
 $('#b-gear').onclick = () => settingsSheet();
 $('#b-login').onclick = () => { store.set('st-sec', 'remote'); settingsSheet(); };
 fetch('/auth/state', { credentials: 'same-origin' }).then((r) => r.json()).then((s) => { if (s?.enabled) $('#b-login').hidden = false; }).catch(() => {});
-emailToggle($('#b-eye'));
+privacyMenuBtn($('#b-eye'));
+initPalette();
 $('#b-tabmenu').onclick = () => { if (isDesk()) return togglePanel(); const p = panes.focused(); if (!p?.id) return toast('Pick a tab first', 'warn'); tabActions(p.id, null); };
 
 on('tabsection', (key, r) => { const p = panes.focused(); if (p?.id) manage().then((m) => m.tabSection(p.id, key, r)); });
 
+$('#b-find').title = 'Command palette & quick switcher (⌘K)';
 $('#b-find').onclick = () => {
-  if (isDesk() && !squeezedSide()) { if ($('#app').classList.contains('noside')) drawer(true); } else if (!side.classList.contains('open')) drawer(true);
-  setTimeout(() => { $('#q').focus(); $('#q').select(); }, isDesk() ? 0 : 200);
+  if (isDesk()) { openPalette(); return; }
+  if (!side.classList.contains('open')) drawer(true);
+  setTimeout(() => { $('#q').focus(); $('#q').select(); }, 200);
 };
 on('unread', () => $('#b-chat').classList.add('dot-new'));
 on('layout', () => requestAnimationFrame(() => panes.visible().forEach((p) => p.layout())));

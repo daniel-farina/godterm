@@ -700,13 +700,21 @@ impl App {
                     source_account: sa,
                     at: Instant::now(),
                 });
-                let note = if m.handoff { " (context handed off)" } else { "" };
+                let note = if m.handoff {
+                    " (context handed off)"
+                } else {
+                    ""
+                };
                 self.flash(format!(
                     "Moved '{}' to {tname}{left}{note}. Undo: Ctrl-a U (10 s)",
                     m.name
                 ));
             } else {
-                let note = if m.handoff { " (context handed off)" } else { "" };
+                let note = if m.handoff {
+                    " (context handed off)"
+                } else {
+                    ""
+                };
                 self.flash(format!(
                     "Copied '{}' to {tname}{left}{note}; both tabs are open",
                     m.name

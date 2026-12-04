@@ -286,6 +286,7 @@ impl App {
                 "label": c.display(),
                 "harness": h.name(),
                 "harness_label": h.label(),
+                "qwen_harness": (h == crate::harness::Harness::Qwen).then(|| c.qwen_harness().id()),
                 "color": hex(crate::theme::parse_color(&c.color)),
                 "color_name": c.color,
                 "state": state,
@@ -897,6 +898,7 @@ impl App {
             pass_env: self.cfg.pass_env.clone(),
             type_when_idle: None,
             harness: crate::harness::Harness::Claude,
+            qwen_harness: None,
         };
         let tx = self.tx.clone();
         let tab = &mut self.panes[pane].tabs[i];

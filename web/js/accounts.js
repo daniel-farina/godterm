@@ -2,9 +2,10 @@ import { h, on, toast, pctClass, icon, emit, words, skeleton, failRow } from './
 import { send, tool } from './conn.js';
 import { emailOf, emailToggle } from './emails.js';
 import { openSheet, closeSheet, sheetKind } from './sheet.js';
-import { HCOLOR, HARNESS, hlogo } from './avatar.js';
+import { HCOLOR, HARNESS, hlogo, qwenPillHtml } from './avatar.js';
 import { S } from './state.js';
 import { panes } from './term.js';
+import { renderQwen4Panel, qwen4Sheet, activeQwenHarness } from './qwen4.js';
 
 let seq = 0;
 const waits = new Map();
@@ -46,6 +47,11 @@ const PROVIDER_META = {
     short: 'Claude',
     blurb: 'Isolated Keychain & config per account, live 5-hour and weekly quotas, and assistant support.',
   },
+  qwen: {
+    name: 'Qwen4 Local',
+    short: 'Qwen4',
+    blurb: 'Local Qwen4-35B-A3B via oMLX (127.0.0.1:8092) — runs on Claude Code (default), OpenCode, or Qwen Code harness.',
+  },
   grok: {
     name: 'Grok Build',
     short: 'Grok',
@@ -73,7 +79,7 @@ const PROVIDER_META = {
   },
 };
 
-const PROVIDER_ORDER = ['claude', 'grok', 'antigravity', 'cursor', 'codex', 'opencode'];
+const PROVIDER_ORDER = ['claude', 'qwen', 'grok', 'antigravity', 'cursor', 'codex', 'opencode'];
 
 let styled = false;
 function style() {
@@ -349,10 +355,11 @@ function createController(initialProvider = null, inSheet = false) {
         subText = parts.join(' · ');
       }
 
-      return h('button.acc-pcard' + (count ? '' : '.empty'), {
+      return h('button.acc-pcard' + (count || id === 'qwen' ? '' : '.empty'), {
         type: 'button',
         style: `--hc:${hc}`,
         onclick: () => {
+          if (id === 'qwen') { state.provider = 'qwen'; paint(); return; }
           if (count > 0) { state.provider = id; paint(); }
           else { state.adding = id; paint(); }
         },
@@ -360,16 +367,16 @@ function createController(initialProvider = null, inSheet = false) {
       h('div.acc-ptop', {},
         h('span.acc-logo', { html: hlogo(id) }),
         h('span.acc-ptxt', {},
-          h('span.acc-pname', {}, meta.name, anyFlow ? h('span.pill.warn', {}, 'Signing in') : null),
-          h('span.acc-psub', {}, subText)),
+          h('span.acc-pname', {}, meta.name, id === 'qwen' ? h('span', { html: qwenPillHtml(activeQwenHarness(), 'nt-qpill') }) : null, anyFlow ? h('span.pill.warn', {}, 'Signing in') : null),
+          h('span.acc-psub', {}, id === 'qwen' && !count ? 'Local · 1-click setup & launch' : subText)),
         h('span.acc-pchev', { 'aria-hidden': 'true' }, '›')),
       avgLeft != null
         ? h('div.acc-pbar', {},
             h('span.acc-ptrack', { html: `<i class="${pctClass(avgLeft)}" style="width:${Math.max(2, Math.min(100, avgLeft))}%"></i>` }),
             h('span.acc-ppct', {}, `${avgLeft}% avg left`))
         : h('div.acc-pfoot', {},
-            h('span', {}, count ? (needLogin ? 'Click to sign in & manage' : 'Click to manage accounts') : (installed ? 'Installed on this Mac' : 'Install CLI first')),
-            h('span.acc-cta', {}, count ? 'Manage' : '+ Set up')));
+            h('span', {}, id === 'qwen' ? 'Claude Code · OpenCode · Qwen Code' : count ? (needLogin ? 'Click to sign in & manage' : 'Click to manage accounts') : (installed ? 'Installed on this Mac' : 'Install CLI first')),
+            h('span.acc-cta', {}, id === 'qwen' ? 'Open Qwen4' : count ? 'Manage' : '+ Set up')));
     });
 
     return [
@@ -407,7 +414,20 @@ function createController(initialProvider = null, inSheet = false) {
       h('div.acc-phead-info', {},
         h('h3', {}, meta.name),
         h('p', {}, meta.blurb)),
-      btn(`+ Add ${meta.short} account`, () => { state.adding = id; paint(); }, '.pri.sm'));
+      id === 'qwen'
+        ? btn('Launch Qwen4 tab', () => { if (inSheet) closeSheet(); qwen4Sheet(); }, '.pri.sm')
+        : btn(`+ Add ${meta.short} account`, () => { state.adding = id; paint(); }, '.pri.sm'));
+
+    if (id === 'qwen') {
+      const qHost = h('div.qw-acc-host');
+      renderQwen4Panel({ container: qHost, compact: false });
+      return [
+        nav,
+        head,
+        qHost,
+        list.length ? h('div.acc-list', {}, list.map(renderAccountCard)) : null,
+      ];
+    }
 
     return [
       nav,

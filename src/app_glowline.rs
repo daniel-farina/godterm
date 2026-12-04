@@ -45,10 +45,7 @@ pub fn phase_of(
 
 impl App {
     pub(crate) fn glowline_tabs(&self) -> Vec<TabIn> {
-        let web_base = self
-            .web
-            .as_ref()
-            .map(|w| (w.hub.port, w.hub.token.clone()));
+        let web_base = self.web.as_ref().map(|w| (w.hub.port, w.hub.token.clone()));
         let mut out = vec![];
         for (s, slot) in self.panes.iter().enumerate() {
             let labels = crate::slot::tab_labels(slot);
@@ -106,7 +103,9 @@ impl App {
                 let mut actions = vec![];
                 if let Some((port, tok)) = &web_base {
                     let act_url = |op: &str| {
-                        format!("http://127.0.0.1:{port}/api/glowline/act?t={tok}&tab={tid}&op={op}")
+                        format!(
+                            "http://127.0.0.1:{port}/api/glowline/act?t={tok}&tab={tid}&op={op}"
+                        )
                     };
                     match phase {
                         Phase::Needs => {

@@ -7,7 +7,7 @@ use crate::app::{App, Modal};
 use crate::hits::{AddUi, UiAction};
 use crate::theme::{self, BAR_BG, DIM, FAINT, FG, SEL_BG};
 
-pub const AGENTS: [(&str, &str, &str); 6] = [
+pub const AGENTS: [(&str, &str, &str); 7] = [
     ("claude", "Claude Code", "Anthropic subscription login"),
     ("grok", "Grok Build", "xAI Grok Build login"),
     ("codex", "Codex CLI", "A login for each account"),
@@ -18,6 +18,11 @@ pub const AGENTS: [(&str, &str, &str); 6] = [
         "A Google login for each account",
     ),
     ("opencode", "OpenCode", "Shared login on this machine"),
+    (
+        "qwen",
+        "Qwen4",
+        "Local Qwen4 (Claude / OpenCode / Qwen Code)",
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,11 +56,11 @@ pub struct AddForm {
     pub mode: usize,
     pub focus: Field,
 
-    pub ok: [bool; 6],
+    pub ok: [bool; 7],
 
-    pub how: [String; 6],
+    pub how: [String; 7],
 
-    pub can_install: [bool; 6],
+    pub can_install: [bool; 7],
 
     pub first: bool,
 
@@ -99,9 +104,9 @@ impl AddForm {
             folder: "~".into(),
             mode,
             focus: Field::Agent,
-            ok: [true; 6],
+            ok: [true; 7],
             how: Default::default(),
-            can_install: [false; 6],
+            can_install: [false; 7],
             first: false,
             recents,
             error: None,
@@ -218,7 +223,7 @@ impl AddForm {
             KeyCode::Backspace if self.focus == Field::Folder => {
                 self.folder.pop();
             }
-            KeyCode::Char(c @ '1'..='6') if !text => {
+            KeyCode::Char(c @ '1'..='7') if !text => {
                 self.focus = Field::Agent;
                 self.pick_agent((c as u8 - b'1') as usize);
             }
@@ -804,9 +809,9 @@ mod tests {
             folder: "~".into(),
             mode: 0,
             focus: Field::Agent,
-            ok: [true; 6],
+            ok: [true; 7],
             how: Default::default(),
-            can_install: [false; 6],
+            can_install: [false; 7],
             first: false,
             recents: vec!["~/code".into()],
             error: None,

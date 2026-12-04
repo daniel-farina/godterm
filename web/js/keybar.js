@@ -263,4 +263,68 @@ export function initKeybar() {
   sendB.addEventListener('touchend', (e) => { if (e.cancelable) sendNow(e); }, { passive: false });
   sendB.addEventListener('click', sendNow);
   for (const ev of ['focus', 'take']) on(ev, (p) => btns.take?.classList.toggle('on', !!p?.take));
+
+  // Instant zero-lag local mobile composer: lets iOS autocorrect, swipe-typing, and dictation
+  // run 100% locally in a native <textarea> and sends the whole prompt in one atomic paste+Enter.
+  const mcomp = $('#mcomp');
+  const mta = $('#mcomp-ta');
+  const mimg = $('#mcomp-img');
+  const msend = $('#mcomp-send');
+  if (mcomp && mta) {
+    let draftTab = '';
+    const grow = () => {
+      mta.style.height = 'auto';
+      mta.style.height = Math.min(110, Math.max(36, mta.scrollHeight)) + 'px';
+      if (msend) msend.textContent = mta.value.trim() ? 'Send' : '↵';
+    };
+    const syncTab = (p) => {
+      const id = p?.id || '';
+      const hideForReader = !!p?.reader?.open;
+      mcomp.hidden = hideForReader;
+      if (id === draftTab) return;
+      draftTab = id;
+      mta.value = id ? (store.get('draft.p.' + id, '') || '') : '';
+      const nm = p?.name?.textContent?.trim();
+      mta.placeholder = nm ? `Message ${nm}…` : 'Type a message…';
+      grow();
+    };
+    const submitLocal = async (e) => {
+      e?.preventDefault();
+      const p = cur();
+      if (!p?.id) return toast('Pick a tab first', 'warn');
+      const text = mta.value;
+      if (!text.trim()) {
+        p.input('\r');
+        return;
+      }
+      mta.value = '';
+      store.set('draft.p.' + p.id, null);
+      grow();
+      await p.pasteThenEnter(text);
+    };
+    mta.addEventListener('input', () => {
+      if (draftTab) store.set('draft.p.' + draftTab, mta.value || null);
+      grow();
+    });
+    mta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        submitLocal();
+      }
+    });
+    mta.addEventListener('paste', (e) => {
+      const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+      if (!files.length) return;
+      const p = cur();
+      if (!p?.id) return;
+      e.preventDefault();
+      sendImages(files, p);
+    });
+    mcomp.addEventListener('submit', submitLocal);
+    if (mimg) mimg.addEventListener('click', () => pickImage());
+    paintIcons(mcomp);
+    on('focus', syncTab);
+    on('state', () => syncTab(cur()));
+    syncTab(cur());
+  }
 }

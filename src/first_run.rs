@@ -216,6 +216,7 @@ mod tests {
             scrollback_lines: None,
             config_dir: None,
             harness: "claude".into(),
+            qwen_harness: None,
         });
         assert!(!fresh_home(false, &some), "existing users are unaffected");
     }

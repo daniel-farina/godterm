@@ -6,7 +6,7 @@ import { dlog } from './debuglog.js';
 import { paintAvatar } from './avatar.js';
 import { emailOf, setEmailsOn } from './emails.js';
 import { ownTextarea } from './textinput.js';
-import { Ebv, ebvAvailable, ebvShown, toggleEbv } from './ebv.js';
+import { Ebv, ebvAvailable, ebvShown, toggleEbv, openEbvUrl } from './ebv.js';
 import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
 
@@ -193,6 +193,42 @@ export function sharingSheet(id) {
     h('div.appr-btns', {}, ...kids));
 }
 
+const IGNORE_PORTS = new Set([7878, 7880, 52800]);
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const LOCAL_URL_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:\/[^\s"'<>)\]]*)?/gi;
+const OUT_DEC = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: false }) : null;
+const OUT_ENC = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function detectLocalUrl(raw) {
+  if (!raw) return null;
+  const text = typeof raw === 'string' ? raw : (raw instanceof Uint8Array && OUT_DEC ? OUT_DEC.decode(raw) : String(raw));
+  if (text.indexOf(':') < 0) return null;
+  const clean = text.replace(ANSI_RE, '');
+  let found = null;
+  for (const m of clean.matchAll(LOCAL_URL_RE)) {
+    const port = Number(m[1]);
+    if (port < 80 || port > 65535 || IGNORE_PORTS.has(port)) continue;
+    const url = m[0].replace(/0\.0\.0\.0|\[::1\]/g, 'localhost').replace(/[.,;:!?]+$/, '');
+    found = { port, url };
+  }
+  return found;
+}
+
+function concatOutputChunks(chunks, totalBytes) {
+  if (!chunks.length) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  if (chunks.every((c) => typeof c === 'string')) return chunks.join('');
+  const parts = chunks.map((c) => (c instanceof Uint8Array ? c : OUT_ENC.encode(String(c))));
+  const len = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
 class Pane {
   constructor(i) {
     this.i = i;
@@ -207,19 +243,26 @@ class Pane {
     this.sz = h('span.sz');
 
     this.meta = h('span.pmeta', { onclick: (e) => {
+      if (e.target.closest('.pm-git') && this.id) {
+        e.stopPropagation();
+        import('./diff.js').then((m) => m.diffDrawer(this.id));
+        return;
+      }
       const f = e.target.closest('.pm-dir')?.dataset.full;
       if (f) { navigator.clipboard?.writeText(f).then(() => toast('Copied ' + f, 'ok'), () => {}); e.stopPropagation(); }
     } });
     this.takeBtn = h('button.ib', { title: 'Take size: resize the tab to this pane', 'data-i': 'max', 'aria-pressed': 'false', onclick: () => this.toggleTake() });
     this.readerBtn = h('button.ib.rdr-tog', { type: 'button', title: 'Chat view: switch between readable chat transcript and live terminal', 'aria-label': 'Chat view', 'aria-pressed': 'false', 'data-i': 'reader', onclick: () => this.toggleReader() });
     this.ebvBtn = h('button.ib', { type: 'button', hidden: true, title: 'Embedded browser beside the terminal', 'aria-label': 'Embedded browser', 'aria-pressed': 'false', 'data-i': 'globe', onclick: () => toggleEbv(this.id) });
+    this.prevUrls = new Map();
+    this.prevBtn = h('button.prev-pill', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const p = this.prevUrls.get(this.id); if (p) openEbvUrl(this.id, p.url); } });
     this.shBtn = h('button.ib.sh', { type: 'button', hidden: true, 'data-i': 'shieldalert', onclick: (e) => { e.stopPropagation(); sharingSheet(this.id); } });
     this.rt = h('button.rt-b', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('routemenu', this.id, { x: r.left, y: r.bottom + 4 }); } });
     this.head = h('div.pane-head', {}, this.av, this.dot, this.name, this.rt, this.meta, this.sz, this.shBtn,
       h('button.ib.zb', { title: 'Smaller font', onclick: () => this.zoom(-1) }, 'A-'),
       h('button.ib.zb', { title: 'Larger font', onclick: () => this.zoom(1) }, 'A+'),
       h('button.ib.zb', { title: 'Back to this device\'s font size (smaller when the tab does not fit)', onclick: () => this.zoom(0) }, 'Fit'),
-      this.readerBtn, this.takeBtn, this.ebvBtn,
+      this.readerBtn, this.takeBtn, this.prevBtn, this.ebvBtn,
       h('button.ib', { title: 'Tab options', 'data-i': 'dots', onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('tabmenu', this.id, { x: r.right - 320, y: r.bottom + 4 }); } }));
     this.host = h('div.xt');
 
@@ -370,9 +413,20 @@ class Pane {
     this.sent = false;
   }
 
+  flushInputQueue() {
+    if (this.inT) { clearTimeout(this.inT); this.inT = 0; }
+    if (!this.inQ) return;
+    const d = this.inQ;
+    this.inQ = '';
+    if (!this.id) return;
+    const r = sendInput(uidOf(this.id), d);
+    if (r === 'dropped') toast('Not connected: input not sent', 'warn');
+    else if (r === 'queued' && !queuedSaid) { queuedSaid = true; toast('Reconnecting: your keys go out once it is back', 'info'); }
+  }
+
   typed(d, how) {
-    if (how === 'paste') { this.paste(d); return; }
-    if (how === 'enter') { this.input(inputHook(returnNewline() ? newlineFor(this.id) : '\r', this)); return; }
+    if (how === 'paste') { this.flushInputQueue(); this.paste(d); return; }
+    if (how === 'enter') { this.flushInputQueue(); this.input(inputHook(returnNewline() ? newlineFor(this.id) : '\r', this)); return; }
     if (how === 'del') { this.input(d, true); return; }
 
     const nl = how === 'text' && /\r?\n/.test(d);
@@ -397,6 +451,15 @@ class Pane {
       this.paintJump();
       if (!this.appBack) this.unhold();
     } else if (this.appBack) { this.appBack = 0; this.paintJump(); this.unhold(); }
+    // Coalesce rapid touch-keyboard typing / autocorrect delete+insert bursts (20ms window)
+    // into a single WebSocket frame while flushing Enter/Esc/Ctrl sequences immediately.
+    const batchable = mirrored && !/[\r\n\x00-\x1f]/.test(d);
+    if (batchable) {
+      this.inQ = (this.inQ || '') + d;
+      if (!this.inT) this.inT = setTimeout(() => this.flushInputQueue(), 20);
+      return;
+    }
+    this.flushInputQueue();
     const r = sendInput(uidOf(this.id), d);
     if (r === 'dropped') toast('Not connected: input not sent', 'warn');
     else if (r === 'queued' && !queuedSaid) { queuedSaid = true; toast('Reconnecting: your keys go out once it is back', 'info'); }
@@ -427,6 +490,7 @@ class Pane {
 
   setTab(id) {
     if (this.id === id) return;
+    this.flushInputQueue();
     const typing = this.host.contains(document.activeElement);
     this.giveBack();
     this.yielded = false;
@@ -464,6 +528,24 @@ class Pane {
     const on = ebvAvailable() && !!this.id;
     this.ebvBtn.hidden = !on;
     this.ebvBtn.setAttribute('aria-pressed', on && ebvShown(this.id) ? 'true' : 'false');
+    this.paintPreview();
+  }
+  paintPreview() {
+    const p = this.id ? this.prevUrls.get(this.id) : null;
+    this.prevBtn.hidden = !p;
+    if (p) {
+      this.prevBtn.textContent = 'Preview :' + p.port;
+      this.prevBtn.title = 'Open ' + p.url + (ebvAvailable() ? ' in Embedded browser' : ' in browser');
+    }
+  }
+  scanLocalUrl(raw) {
+    if (!this.id) return;
+    const hit = detectLocalUrl(raw);
+    if (!hit) return;
+    const prev = this.prevUrls.get(this.id);
+    if (prev && prev.url === hit.url) return;
+    this.prevUrls.set(this.id, hit);
+    this.paintPreview();
   }
 
   paintHead() {
@@ -632,6 +714,7 @@ class Pane {
   }
 
   clear(fn) {
+    this.dropOutputQueue();
     if (this.clearing) { if (fn) this.clearing.push(fn); return; }
     const el = this.term?.element?.querySelector('.xterm-viewport');
     if (!el || !el.scrollTop) { this.term?.reset(); fn?.(); return; }
@@ -659,6 +742,7 @@ class Pane {
       this.appBack = 0;
 
       const gen = (this.gen = (this.gen || 0) + 1);
+      this.scanLocalUrl(m.data || '');
       this.term.write(plainSymbols(m.data || ''), () => {
 
         if (this.gen === gen) this.term.scrollToBottom();
@@ -671,12 +755,48 @@ class Pane {
     });
   }
 
-  output(bytes) {
+  dropOutputQueue() {
+    if (this.outRaf) { cancelAnimationFrame(this.outRaf); this.outRaf = 0; }
+    if (this.outT) { clearTimeout(this.outT); this.outT = 0; }
+    this.outQ = [];
+    this.outBytes = 0;
+  }
 
+  flushOutput() {
+    this.outRaf = 0;
+    this.outT = 0;
+    if (!this.ready || !this.term || !this.outQ?.length) return;
+    // Coalesce queued Uint8Array chunks into a single write per frame without stringifying binary bytes.
+    const chunk = concatOutputChunks(this.outQ, this.outBytes);
+    this.outQ = [];
+    this.outBytes = 0;
+    this.term.write(plainSymbols(chunk));
+  }
+
+  output(bytes) {
     if (this.clearing) { this.clearing.push(() => this.output(bytes)); return; }
     if (!this.ready) return;
     this.pos += bytes.length;
-    this.term.write(plainSymbols(bytes));
+    this.scanLocalUrl(bytes);
+    if (!this.outQ) { this.outQ = []; this.outBytes = 0; }
+    this.outQ.push(bytes);
+    this.outBytes += bytes.length;
+    // Cap buffered background output at 512 KB so hidden tabs stay flat in memory even at 50-tab scale.
+    const MAX_BUF = 512 * 1024;
+    if (this.outBytes > MAX_BUF) {
+      const merged = concatOutputChunks(this.outQ, this.outBytes);
+      const trimmed = merged instanceof Uint8Array
+        ? merged.subarray(merged.length - MAX_BUF)
+        : merged.slice(merged.length - MAX_BUF);
+      this.outQ = [trimmed];
+      this.outBytes = trimmed.length;
+    }
+    const hidden = document.hidden || this.reader?.open;
+    if (hidden) {
+      if (!this.outT) this.outT = setTimeout(() => this.flushOutput(), 250);
+    } else if (!this.outRaf) {
+      this.outRaf = requestAnimationFrame(() => this.flushOutput());
+    }
   }
 
   resume(m) {
@@ -1318,6 +1438,7 @@ export const panes = {
     const x = this.list[a].id, y = this.list[b].id;
     this.list[a].setTab(y); this.list[b].setTab(x);
     this.save(); this.sync();
+    emit('focus', this.focused());
   },
   save() { store.set('panes', this.list.map((p) => p.id)); },
 

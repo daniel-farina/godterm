@@ -7,6 +7,31 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Local Qwen4 (`Qwen4-35B-A3B`) first-class support**: run Qwen4 locally through your choice of **Claude Code** (default, via oMLX Anthropic `/v1/messages`), **OpenCode**, or **Qwen Code (`@qwen-code/qwen-code`)**. Includes a Qwen4 ring icon in the bottom-left provider dock with a compact corner harness badge, live requirement detection (OS/RAM/GPU, CLI harnesses, oMLX runtime, model weights, server health), 1-click macOS Apple Silicon install & configure wizard, and Linux/Windows `vLLM`/`llama-server` setup scripts.
+- **Native SwiftUI iOS companion app (`ios/GodTerm`)**: zero-lag native local composer bar, native Voice Mode (`SFSpeechRecognizer` + `AVAudioEngine` + optional spoken replies), provider logo Harness Filter Ring Bar, live structured Chat transcripts & authenticated Web Terminal, Smart Batch Approvals Inbox, New Tab sheet, Git Status & Changes sheet, photo/screenshot attachments, QR pairing, and Interactive Demo mode.
+- **Zero-lag mobile web composer**: sticky local `<textarea>` composer bar on touch devices with per-tab draft persistence, image attach, atomic bracketed-paste send, and 20ms raw keystroke coalescing.
+- **Git Worktree-Per-Tab isolated workspaces**: launch parallel agent tabs in isolated git worktrees right from New Tab, with automatic worktree cleanup on archive.
+- **Smart Batch Approval Inbox (`Cmd+Shift+A`) & Per-Project Approval Policies**: risk-classified pending approvals (`Safe` / `Review`), 1-click Approve All Safe, and project-scoped safe auto-approval rules.
+- **Inline Diff & Review Drawer (`Cmd+Shift+D`)**: inspect live git status, staged/modified/untracked diffs, and recent commits beside your terminal.
+- **Auto-Detected Localhost Preview Pill**: pane headers detect dev-server URLs (`localhost:*`) and open them in the embedded browser with one click.
+- **Cross-Tab Messaging & Handoffs**: `list_sibling_tabs`, `send_tab_message`, and `read_sibling_tab` MCP tools let running agent tabs coordinate and hand off work directly.
+- **Predictive Quota Routing & Project-Centric Workspaces**: burn-rate ETA and headroom scoring for smarter failover, plus sidebar grouping by Project with branch, browser badge, and quick `+` tab launch.
+- **1-Click MCP & Skill Sync (`godterm sync-mcps`)**: sync MCP server configurations and skills across CLI harnesses in one step.
+- **Native macOS Keyboard Shortcuts**: `Cmd+1..9` tab jump, `Cmd+Shift+P` privacy/demo mode toggle, `Cmd+Shift+A` approvals inbox, and `Cmd+Shift+D` diff drawer.
+
+### Changed
+- **50-tab scale performance**: binary-safe `requestAnimationFrame` terminal output batching, bounded 512 KB background buffer, windowed Chat View with turn Markdown cache, and `content-visibility: auto`.
+- **Split-view sidebar focus indicator**: in 2-pane and 4-pane split layouts, the currently focused tab now highlights distinctly with accent styling and split-pane slot badges (`1`–`4`).
+
+### Fixed
+- **macOS Full Disk Access signing**: `godterm install` now signs both `GodTerm.app` (`dev.godterm.launcher`) and the `godterm` CLI (`dev.godterm.cli`) with your Developer ID identity and writes `shell.sha` before sealing so TCC permissions persist across rebuilds.
+- **Phone QR pairing & Tailscale URL sync**: fixed global SVG stroke inflating pairing QR modules into a solid block, and refreshed cached `remote_url` from the Mac's live Tailscale `Self.DNSName` so QR codes always use the active hostname.
+
 ## [0.4.2] - 2026-12-02
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

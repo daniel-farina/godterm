@@ -1,0 +1,679 @@
+import Foundation
+
+struct SavedHost: Identifiable, Codable, Equatable, Hashable {
+    let id: UUID
+    var name: String
+    var baseURL: String
+    var token: String
+    var lastConnectedAt: Date?
+
+    init(id: UUID = UUID(), name: String, baseURL: String, token: String, lastConnectedAt: Date? = nil) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.token = token
+        self.lastConnectedAt = lastConnectedAt
+    }
+
+    var displayHost: String {
+        guard let url = URL(string: baseURL), let host = url.host else { return baseURL }
+        if let port = url.port, port != 443 && port != 80 {
+            return "\(host):\(port)"
+        }
+        return host
+    }
+}
+
+enum ConnectionStatus: Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case reconnecting(String?)
+    case demo
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting…"
+        case .connected: return "Live"
+        case .reconnecting(let reason): return reason ?? "Reconnecting…"
+        case .demo: return "Interactive Demo"
+        case .failed(let msg): return msg
+        }
+    }
+
+    var isLiveOrDemo: Bool {
+        switch self {
+        case .connected, .reconnecting, .demo: return true
+        default: return false
+        }
+    }
+
+    var isReconnecting: Bool {
+        if case .reconnecting = self { return true }
+        return false
+    }
+}
+
+struct GitFacts: Equatable, Hashable {
+    let branch: String
+    let dirty: Int
+    let unpushed: Int
+    let behind: Int
+    let hasError: Bool
+
+    init(branch: String, dirty: Int, unpushed: Int, behind: Int, hasError: Bool = false) {
+        self.branch = branch
+        self.dirty = dirty
+        self.unpushed = unpushed
+        self.behind = behind
+        self.hasError = hasError
+    }
+}
+
+struct GitFileChange: Identifiable, Equatable {
+    let id: String
+    let path: String
+    let staged: Bool
+    let added: Int
+    let removed: Int
+}
+
+struct GitCommitItem: Identifiable, Equatable {
+    let id: String
+    let hash: String
+    let subject: String
+    let author: String
+    let when: String
+    let unpushed: Bool
+}
+
+struct GitViewData: Equatable {
+    let isRepo: Bool
+    let dir: String
+    let branch: String
+    let remote: String
+    let state: String
+    let ahead: Int
+    let behind: Int
+    let fetched: String
+    let warnings: [String]
+    let stagedCount: Int
+    let unstagedCount: Int
+    let addedLines: Int
+    let removedLines: Int
+    let files: [GitFileChange]
+    let untracked: [String]
+    let commits: [GitCommitItem]
+}
+
+struct GodTermTab: Identifiable, Equatable, Hashable {
+    let uid: Int
+    let id: String
+    var name: String
+    var folder: String
+    var accountNumber: Int?
+    var accountLabel: String
+    var harness: String
+    var state: String
+    var label: String
+    var busy: Bool
+    var pinned: Bool
+    var running: Bool
+    var activeAt: TimeInterval
+    var preview: String
+    var model: String
+    var gitFacts: GitFacts?
+    var gitWarn: String
+    var positionIndex: Int
+    var queuedPrompts: Int
+    var loopsCount: Int
+    var scheduledJobsCount: Int
+    var pausedJobsCount: Int
+    var sessionId: String?
+
+    init(
+        uid: Int,
+        id: String,
+        name: String,
+        folder: String,
+        accountNumber: Int? = nil,
+        accountLabel: String,
+        harness: String,
+        state: String,
+        label: String,
+        busy: Bool,
+        pinned: Bool,
+        running: Bool,
+        activeAt: TimeInterval,
+        preview: String,
+        model: String,
+        gitFacts: GitFacts?,
+        gitWarn: String = "",
+        positionIndex: Int = 0,
+        queuedPrompts: Int = 0,
+        loopsCount: Int = 0,
+        scheduledJobsCount: Int = 0,
+        pausedJobsCount: Int = 0,
+        sessionId: String? = nil
+    ) {
+        self.uid = uid
+        self.id = id
+        self.name = name
+        self.folder = folder
+        self.accountNumber = accountNumber
+        self.accountLabel = accountLabel
+        self.harness = harness
+        self.state = state
+        self.label = label
+        self.busy = busy
+        self.pinned = pinned
+        self.running = running
+        self.activeAt = activeAt
+        self.preview = preview
+        self.model = model
+        self.gitFacts = gitFacts
+        self.gitWarn = gitWarn
+        self.positionIndex = positionIndex
+        self.queuedPrompts = queuedPrompts
+        self.loopsCount = loopsCount
+        self.scheduledJobsCount = scheduledJobsCount
+        self.pausedJobsCount = pausedJobsCount
+        self.sessionId = sessionId
+    }
+
+    var needsAttention: Bool {
+        ["approval", "waiting", "blocked", "confirm", "permission"].contains(state.lowercased())
+            || ["approval", "waiting", "blocked", "confirm"].contains(label.lowercased())
+    }
+
+    var isWorking: Bool {
+        busy || ["working", "background", "busy"].contains(state.lowercased())
+    }
+
+    var isReady: Bool {
+        !needsAttention && !isWorking
+    }
+
+    var isEmptyTab: Bool {
+        !running && (sessionId == nil || sessionId?.isEmpty == true) && !isWorking && !needsAttention
+    }
+
+    var activeIndicatorCount: Int {
+        min(loopsCount + scheduledJobsCount, 5)
+    }
+
+    var pausedIndicatorCount: Int {
+        min(pausedJobsCount, max(0, 5 - activeIndicatorCount))
+    }
+
+    var isGitHazard: Bool {
+        let w = gitWarn.lowercased()
+        if gitFacts?.hasError == true { return true }
+        return ["conflict", "detach", "rebase", "merge", "diverge", "behind", "error", "fail", "corrupt"]
+            .contains { w.contains($0) }
+    }
+
+    var projectName: String {
+        let trimmed = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        if trimmed.isEmpty || trimmed == "~" { return "Home" }
+        let last = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        if let range = last.range(of: "-wt-", options: .caseInsensitive) {
+            return String(last[..<range.lowerBound])
+        }
+        return last
+    }
+
+    var statusText: String {
+        if needsAttention { return "Needs you" }
+        if isWorking { return "Working" }
+        if !label.isEmpty && label.lowercased() != "ready" { return label.capitalized }
+        return "Ready"
+    }
+
+    var stateSortRank: Int {
+        if needsAttention { return 0 }
+        if isWorking { return 1 }
+        if state.lowercased() == "ready" { return 2 }
+        return 3
+    }
+}
+
+struct GodTermAccount: Identifiable, Equatable {
+    let id: String
+    let accountNumber: Int
+    let label: String
+    let harness: String
+    let email: String
+    let available: Bool
+    let loggedIn: Bool
+    let tabsCount: Int
+    let recommended: Bool
+    let pct5hLeft: Int?
+    let pct7dLeft: Int?
+
+    var bestLeftPct: Int? {
+        pct5hLeft ?? pct7dLeft
+    }
+
+    var isUsable: Bool {
+        available && loggedIn
+    }
+}
+
+struct GodTermApproval: Identifiable, Equatable {
+    let id: String
+    let kind: String
+    let tabUid: Int?
+    let tabUids: [Int]
+    let tabName: String
+    let folder: String
+    let tool: String
+    let question: String
+    let choices: [String]
+    let risk: String
+    let riskReason: String
+
+    init(
+        id: String,
+        kind: String,
+        tabUid: Int?,
+        tabUids: [Int] = [],
+        tabName: String,
+        folder: String,
+        tool: String,
+        question: String,
+        choices: [String],
+        risk: String,
+        riskReason: String
+    ) {
+        self.id = id
+        self.kind = kind
+        self.tabUid = tabUid
+        self.tabUids = tabUids
+        self.tabName = tabName
+        self.folder = folder
+        self.tool = tool
+        self.question = question
+        self.choices = choices
+        self.risk = risk
+        self.riskReason = riskReason
+    }
+
+    var isSafe: Bool {
+        risk.lowercased() == "safe"
+    }
+
+    func matches(tabUid uid: Int) -> Bool {
+        tabUid == uid || tabUids.contains(uid)
+    }
+}
+
+struct TranscriptTurn: Identifiable, Equatable {
+    let id: String
+    let user: String
+    let assistant: String
+    let tools: [String]
+}
+
+struct AssistantMessage: Identifiable, Equatable {
+    let id: String
+    let role: String
+    let text: String
+    let tabName: String?
+    let done: Bool
+}
+
+enum TabFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case needsYou = "Needs You"
+    case working = "Working"
+    case ready = "Ready"
+    case pinned = "Pinned"
+
+    var id: String { rawValue }
+}
+
+enum TabGrouping: String, CaseIterable, Identifiable {
+    case account = "Account"
+    case project = "Project"
+    case harness = "Harness"
+    case status = "Status"
+    case none = "None"
+
+    var id: String { rawValue }
+}
+
+enum TabSort: String, CaseIterable, Identifiable {
+    case tabOrder = "Tab Order"
+    case recent = "Recent"
+    case status = "Status"
+    case name = "Name"
+    case project = "Project"
+
+    var id: String { rawValue }
+}
+
+enum DemoDataset {
+    static let accounts: [GodTermAccount] = [
+        GodTermAccount(
+            id: "acc-1", accountNumber: 1, label: "Claude Pro", harness: "claude",
+            email: "dev@studio.local", available: true, loggedIn: true, tabsCount: 2,
+            recommended: true, pct5hLeft: 74, pct7dLeft: 62
+        ),
+        GodTermAccount(
+            id: "acc-2", accountNumber: 2, label: "Codex Team", harness: "codex",
+            email: "eng@studio.local", available: true, loggedIn: true, tabsCount: 2,
+            recommended: true, pct5hLeft: 86, pct7dLeft: 78
+        ),
+        GodTermAccount(
+            id: "acc-3", accountNumber: 3, label: "Antigravity Lab", harness: "antigravity",
+            email: "ai@studio.local", available: true, loggedIn: true, tabsCount: 1,
+            recommended: true, pct5hLeft: 91, pct7dLeft: 84
+        ),
+        GodTermAccount(
+            id: "acc-4", accountNumber: 4, label: "Grok Build", harness: "grok",
+            email: "xai@studio.local", available: true, loggedIn: true, tabsCount: 1,
+            recommended: true, pct5hLeft: 28, pct7dLeft: 54
+        ),
+        GodTermAccount(
+            id: "acc-5", accountNumber: 5, label: "Qwen4 Local", harness: "qwen4",
+            email: "mlx@studio.local", available: true, loggedIn: true, tabsCount: 1,
+            recommended: false, pct5hLeft: 100, pct7dLeft: 100
+        ),
+    ]
+
+    static let initialTabs: [GodTermTab] = [
+        GodTermTab(
+            uid: 101,
+            id: "t101",
+            name: "Checkout API Refactor",
+            folder: "~/code/payments-api",
+            accountNumber: 1,
+            accountLabel: "Claude Pro",
+            harness: "claude",
+            state: "approval",
+            label: "approval",
+            busy: false,
+            pinned: true,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 45,
+            preview: "Waiting to run `cargo test --workspace` after updating Stripe webhook idempotency keys.",
+            model: "claude-opus-4-6",
+            gitFacts: GitFacts(branch: "feat/webhook-idempotency", dirty: 3, unpushed: 1, behind: 0),
+            positionIndex: 1,
+            queuedPrompts: 1,
+            loopsCount: 0,
+            scheduledJobsCount: 1,
+            sessionId: "sess-demo-101"
+        ),
+        GodTermTab(
+            uid: 102,
+            id: "t102",
+            name: "iOS Zero-Lag Composer",
+            folder: "~/code/godterm",
+            accountNumber: 1,
+            accountLabel: "Claude Pro",
+            harness: "claude",
+            state: "working",
+            label: "working",
+            busy: true,
+            pinned: true,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 12,
+            preview: "Implementing native Voice Mode + harness logo rings and atomic prompt delivery.",
+            model: "claude-sonnet-4-6",
+            gitFacts: GitFacts(branch: "feat/ios-app", dirty: 5, unpushed: 2, behind: 0),
+            positionIndex: 2,
+            queuedPrompts: 2,
+            loopsCount: 1,
+            sessionId: "sess-demo-102"
+        ),
+        GodTermTab(
+            uid: 103,
+            id: "t103",
+            name: "SQLite Query Optimizer",
+            folder: "~/code/analytics-engine",
+            accountNumber: 2,
+            accountLabel: "Codex Team",
+            harness: "codex",
+            state: "ready",
+            label: "ready",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 420,
+            preview: "Reduced p99 aggregation latency from 184ms to 19ms with covering index on (org_id, created_at).",
+            model: "gpt-5.3-codex",
+            gitFacts: GitFacts(branch: "perf/covering-indexes", dirty: 0, unpushed: 1, behind: 0),
+            positionIndex: 1,
+            sessionId: "sess-demo-103"
+        ),
+        GodTermTab(
+            uid: 104,
+            id: "t104",
+            name: "Landing Page Motion Polish",
+            folder: "~/code/godterm-site",
+            accountNumber: 3,
+            accountLabel: "Antigravity Lab",
+            harness: "antigravity",
+            state: "approval",
+            label: "approval",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 95,
+            preview: "Ready to run production Pages deploy script after adding privacy & support routes.",
+            model: "gemini-3-pro",
+            gitFacts: GitFacts(branch: "main", dirty: 2, unpushed: 0, behind: 0),
+            positionIndex: 1,
+            sessionId: "sess-demo-104"
+        ),
+        GodTermTab(
+            uid: 105,
+            id: "t105",
+            name: "E2E Playwright Smoke Suite",
+            folder: "~/code/payments-api",
+            accountNumber: 2,
+            accountLabel: "Codex Team",
+            harness: "codex",
+            state: "working",
+            label: "working",
+            busy: true,
+            pinned: false,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 28,
+            preview: "Running 24 checkout & refund assertions across Safari and Chromium headless.",
+            model: "gpt-5.3-codex",
+            gitFacts: GitFacts(branch: "feat/webhook-idempotency", dirty: 1, unpushed: 0, behind: 0),
+            positionIndex: 2,
+            loopsCount: 1,
+            sessionId: "sess-demo-105"
+        ),
+        GodTermTab(
+            uid: 106,
+            id: "t106",
+            name: "Shader Benchmarker",
+            folder: "~/code/godterm",
+            accountNumber: 4,
+            accountLabel: "Grok Build",
+            harness: "grok",
+            state: "ready",
+            label: "ready",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 780,
+            preview: "Benchmarked Metal terminal glyph atlas throughput at 120fps across 6 split panes.",
+            model: "grok-4.7-build-fast",
+            gitFacts: GitFacts(branch: "perf/metal-atlas", dirty: 0, unpushed: 0, behind: 0),
+            positionIndex: 1,
+            sessionId: "sess-demo-106"
+        ),
+        GodTermTab(
+            uid: 107,
+            id: "t107",
+            name: "Offline MLX Summarizer",
+            folder: "~/code/local-ai",
+            accountNumber: 5,
+            accountLabel: "Qwen4 Local",
+            harness: "qwen4",
+            state: "ready",
+            label: "ready",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 1100,
+            preview: "Serving Qwen4 via Claude-compatible harness locally at 68 tok/s on Apple Silicon.",
+            model: "qwen4-32b-mlx",
+            gitFacts: GitFacts(branch: "main", dirty: 1, unpushed: 1, behind: 0),
+            positionIndex: 1,
+            sessionId: "sess-demo-107"
+        ),
+    ]
+
+    static let initialApprovals: [GodTermApproval] = [
+        GodTermApproval(
+            id: "tab:101",
+            kind: "tab",
+            tabUid: 101,
+            tabName: "Checkout API Refactor",
+            folder: "~/code/payments-api",
+            tool: "Bash",
+            question: "Run `cargo test --workspace -- --nocapture` to verify webhook deduplication",
+            choices: ["yes", "always", "no"],
+            risk: "safe",
+            riskReason: "Read-only test suite command"
+        ),
+        GodTermApproval(
+            id: "tab:104",
+            kind: "tab",
+            tabUid: 104,
+            tabName: "Landing Page Motion Polish",
+            folder: "~/code/godterm-site",
+            tool: "Bash",
+            question: "Run `./scripts/deploy-pages.sh` to publish updated static site to Cloudflare Pages",
+            choices: ["yes", "no"],
+            risk: "review",
+            riskReason: "Deploys to production hosting"
+        ),
+    ]
+
+    static let initialTranscripts: [String: [TranscriptTurn]] = [
+        "t101": [
+            TranscriptTurn(
+                id: "t101-1",
+                user: "Make Stripe webhook processing idempotent so retries never double-credit an account.",
+                assistant: "I've added a unique `(provider, event_id)` constraint in `migrations/014_webhook_events.sql` and wrapped the credit ledger insert in an atomic `INSERT ... ON CONFLICT DO NOTHING` transaction in `src/webhooks/stripe.rs`.\n\nNext I'd like to run `cargo test --workspace` to verify all 42 integration tests pass.",
+                tools: ["read_file", "read_file", "edit_file", "edit_file", "write_file"]
+            )
+        ],
+        "t102": [
+            TranscriptTurn(
+                id: "t102-1",
+                user: "Mobile typing feels laggy over cellular when every character round-trips to the PTY. Make typing instant.",
+                assistant: "Built a native local composer bar with zero-latency text editing on device. Full prompts compose locally with iOS autocorrect, swipe typing, and on-device voice dictation, then dispatch atomically via GodTerm's `send_prompt` API.",
+                tools: ["read_file", "edit_file", "run_command"]
+            )
+        ],
+        "t103": [
+            TranscriptTurn(
+                id: "t103-1",
+                user: "Profile why `/v1/metrics/daily` spikes above 150ms for large workspaces.",
+                assistant: "EXPLAIN QUERY PLAN showed a full scan on `events` when filtering by `org_id` + `created_at`.\n\nAdded covering index `idx_events_org_created_val` and verified p99 dropped from **184ms → 19ms** on the 2.4M-row fixture.",
+                tools: ["run_command", "edit_file", "run_command"]
+            )
+        ],
+        "t104": [
+            TranscriptTurn(
+                id: "t104-1",
+                user: "Add `/privacy` and `/support` pages matching the dark GodTerm aesthetic and verify mobile layout.",
+                assistant: "Created `privacy.html` and `support.html`, updated `scripts/build-pages.sh`, and confirmed both render cleanly on iPhone widths. Ready to deploy whenever you approve.",
+                tools: ["write_file", "write_file", "edit_file"]
+            )
+        ],
+        "t105": [
+            TranscriptTurn(
+                id: "t105-1",
+                user: "Run the checkout E2E suite against the new idempotency branch.",
+                assistant: "Running 24 Playwright tests right now — 18/24 passed so far, 0 failures. I'll summarize once the refund replay tests finish.",
+                tools: ["run_command"]
+            )
+        ],
+        "t106": [
+            TranscriptTurn(
+                id: "t106-1",
+                user: "Profile Metal glyph atlas rendering with 6 active panes.",
+                assistant: "Steady 120fps with 2.4ms frame budget on M3 Max — zero dropped frames during rapid scroll.",
+                tools: ["run_command"]
+            )
+        ],
+        "t107": [
+            TranscriptTurn(
+                id: "t107-1",
+                user: "Verify Qwen4 local inference latency through the Claude-compatible endpoint.",
+                assistant: "Time-to-first-token is 110ms and steady generation is 68 tok/s with zero cloud egress.",
+                tools: ["run_command", "read_file"]
+            )
+        ],
+    ]
+
+    static let initialAssistantMessages: [AssistantMessage] = [
+        AssistantMessage(
+            id: "a1",
+            role: "user",
+            text: "Give me a quick status across all active repos.",
+            tabName: nil,
+            done: true
+        ),
+        AssistantMessage(
+            id: "a2",
+            role: "assistant",
+            text: "You have **7 active agents** across 5 projects:\n\n• **Checkout API Refactor** (`Claude`) — Waiting for your approval to run `cargo test --workspace`.\n• **iOS Zero-Lag Composer** (`Claude`) — Building Voice Mode & harness rings.\n• **SQLite Query Optimizer** (`Codex`) — Finished! p99 dropped from 184ms to 19ms.\n• **Landing Page Motion Polish** (`Antigravity`) — Ready to deploy `/privacy` and `/support`.",
+            tabName: "Cross-Tab Summary",
+            done: true
+        ),
+        AssistantMessage(
+            id: "a3",
+            role: "user",
+            text: "Approve the safe test run on Checkout API and let me know when it passes.",
+            tabName: nil,
+            done: true
+        ),
+        AssistantMessage(
+            id: "a4",
+            role: "assistant",
+            text: "You can tap **Approve All Safe** in the Approvals tab anytime — or tap the Voice button below to speak hands-free.",
+            tabName: "Checkout API Refactor",
+            done: true
+        ),
+    ]
+
+    static func demoGitView(for tab: GodTermTab) -> GitViewData {
+        GitViewData(
+            isRepo: true,
+            dir: tab.folder,
+            branch: tab.gitFacts?.branch ?? "main",
+            remote: "origin",
+            state: (tab.gitFacts?.unpushed ?? 0) > 0 ? "\(tab.gitFacts?.unpushed ?? 0) ahead" : "up to date",
+            ahead: tab.gitFacts?.unpushed ?? 0,
+            behind: tab.gitFacts?.behind ?? 0,
+            fetched: "just now",
+            warnings: [],
+            stagedCount: 1,
+            unstagedCount: max(0, (tab.gitFacts?.dirty ?? 2) - 1),
+            addedLines: 142,
+            removedLines: 28,
+            files: [
+                GitFileChange(id: "f1", path: "src/webhooks/stripe.rs", staged: true, added: 88, removed: 19),
+                GitFileChange(id: "f2", path: "migrations/014_webhook_events.sql", staged: false, added: 54, removed: 9),
+            ],
+            untracked: ["tests/webhook_replay.rs"],
+            commits: [
+                GitCommitItem(id: "c1", hash: "a4c9f12", subject: "Add idempotency key constraint for Stripe events", author: "You", when: "12m ago", unpushed: true),
+                GitCommitItem(id: "c2", hash: "7b2e801", subject: "Refactor ledger credit transaction helpers", author: "You", when: "2h ago", unpushed: false),
+            ]
+        )
+    }
+}

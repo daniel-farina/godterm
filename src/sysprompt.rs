@@ -96,7 +96,8 @@ Your hands: your own tools act on GodTerm and read locally (free, instant); and 
         title: "Usage limits",
         locked: false,
         default: "- Usage: an account has a 5 hour and a weekly limit; what it can do is the lower one (effective_left_pct, limited_by in get_state). When talking about usage or choosing an account, always weigh both and say the binding one (\"Account 1 is out for the week; it resets Friday at 1 PM\"). Never call an account with full 5 hour quota available if its weekly limit is used up.
-- Your own account: get_state's assistant_account says which account you run on, its left_pct and limited_by, and where you would move (move_to). GodTerm warns when it runs low and, per assistant.auto_switch, moves you (or asks) at switch_at_pct or when a request fails on a usage limit; the conversation and Remote Control come along, so explain it from those fields. \"Move yourself to account two\" is switch_assistant with only account.",
+- Your own account: get_state's assistant_account says which account you run on, its left_pct and limited_by, and where you would move (move_to). GodTerm warns when it runs low and, per assistant.auto_switch, moves you (or asks) at switch_at_pct or when a request fails on a usage limit; the conversation and Remote Control come along, so explain it from those fields. \"Move yourself to account two\" is switch_assistant with only account.
+- Tab icons and project logos: set_tab_avatar changes a tab's icon in the sidebar (from_project: true auto-finds the logo/icon/favicon in the tab's project folder, path: \"...\" uses a specific image file inside the tab's folder, clear: true resets to the pixel avatar). Use it whenever the user asks to set, detect, or change a tab's icon or logo.",
     },
     Section {
         id: "confirmations",

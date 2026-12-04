@@ -53,7 +53,7 @@ pub fn source_transcript(
     session_id: &str,
 ) -> Option<PathBuf> {
     match harness {
-        Harness::Claude => {
+        Harness::Claude | Harness::Qwen => {
             let guess = config_dir
                 .join("projects")
                 .join(crate::state::encode_project_dir(cwd))
@@ -115,7 +115,7 @@ pub fn find_grok_session_dir(home: &Path, session_id: &str) -> Option<PathBuf> {
 
 pub fn read_exchanges(harness: Harness, path: &Path, max_turns: usize) -> Vec<Exchange> {
     let mut out = match harness {
-        Harness::Claude => crate::sessions::recent_turns(path, max_turns)
+        Harness::Claude | Harness::Qwen => crate::sessions::recent_turns(path, max_turns)
             .into_iter()
             .map(|t| Exchange {
                 user: t.user,
@@ -243,7 +243,11 @@ fn read_codex_turns(path: &Path) -> Vec<Exchange> {
         match v.get("type").and_then(Value::as_str) {
             Some("event_msg") => match p.get("type").and_then(Value::as_str) {
                 Some("user_message") => {
-                    if let Some(t) = p["message"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(t) = p["message"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         turns.push(Exchange {
                             user: t.to_string(),
                             assistant: None,
@@ -251,7 +255,11 @@ fn read_codex_turns(path: &Path) -> Vec<Exchange> {
                     }
                 }
                 Some("agent_message") => {
-                    if let Some(t) = p["message"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(t) = p["message"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         if let Some(last) = turns.last_mut() {
                             last.assistant = Some(t.to_string());
                         }
@@ -308,7 +316,10 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 }
 
 fn read_cursor_chat_rich(meta_or_db: &Path) -> Vec<RichTurn> {
-    let dir = if meta_or_db.file_name().is_some_and(|f| f == "meta.json" || f == "store.db") {
+    let dir = if meta_or_db
+        .file_name()
+        .is_some_and(|f| f == "meta.json" || f == "store.db")
+    {
         meta_or_db.parent().unwrap_or(meta_or_db)
     } else {
         meta_or_db
@@ -353,9 +364,8 @@ fn read_cursor_chat_rich(meta_or_db: &Path) -> Vec<RichTurn> {
                         if let Some(arr) = v["content"].as_array() {
                             for item in arr {
                                 if item["type"].as_str() == Some("tool-call") {
-                                    if let Some(tn) = item["toolName"]
-                                        .as_str()
-                                        .or_else(|| item["name"].as_str())
+                                    if let Some(tn) =
+                                        item["toolName"].as_str().or_else(|| item["name"].as_str())
                                     {
                                         if let Some(last) = turns.last_mut() {
                                             last.tools
@@ -459,9 +469,7 @@ fn read_cursor_turns_jsonl(path: &Path) -> Vec<Exchange> {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let role = v["role"]
-            .as_str()
-            .or_else(|| v["message"]["role"].as_str());
+        let role = v["role"].as_str().or_else(|| v["message"]["role"].as_str());
         let content = if v["message"]["content"].is_null() {
             &v["content"]
         } else {
@@ -891,12 +899,12 @@ pub fn read_rich_turns(harness: Harness, path: &Path, max_turns: usize) -> Vec<R
     // Progressive backward tail window: read last 512KB first (fast even for 500MB logs),
     // expand to 2MB only if we found fewer than max_turns.
     let mut out = match harness {
-        Harness::Claude | Harness::Antigravity | Harness::Grok => {
+        Harness::Claude | Harness::Qwen | Harness::Antigravity | Harness::Grok => {
             let mut parsed = Vec::new();
             for window in [512 * 1024usize, 2 * 1024 * 1024] {
                 let lines = read_tail_lines(path, window);
                 parsed = match harness {
-                    Harness::Claude => parse_claude_rich(&lines),
+                    Harness::Claude | Harness::Qwen => parse_claude_rich(&lines),
                     Harness::Antigravity => parse_antigravity_rich(&lines),
                     Harness::Grok => parse_grok_rich(&lines),
                     _ => unreachable!(),
@@ -910,16 +918,14 @@ pub fn read_rich_turns(harness: Harness, path: &Path, max_turns: usize) -> Vec<R
             parsed
         }
         Harness::Cursor => read_cursor_rich(path),
-        Harness::Codex | Harness::OpenCode => {
-            read_exchanges(harness, path, max_turns)
-                .into_iter()
-                .map(|e| RichTurn {
-                    user: e.user,
-                    assistant: e.assistant,
-                    tools: vec![],
-                })
-                .collect()
-        }
+        Harness::Codex | Harness::OpenCode => read_exchanges(harness, path, max_turns)
+            .into_iter()
+            .map(|e| RichTurn {
+                user: e.user,
+                assistant: e.assistant,
+                tools: vec![],
+            })
+            .collect(),
     };
     if out.len() > max_turns {
         out = out.split_off(out.len() - max_turns);

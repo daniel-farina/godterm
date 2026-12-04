@@ -90,7 +90,12 @@ pub const CURSOR: Provider = Provider {
             matches: &["opus"],
         },
     ],
-    usage: |u| buckets_of(u, &[("five_hour", "5h", "5 hour"), ("seven_day", "wk", "weekly")]),
+    usage: |u| {
+        buckets_of(
+            u,
+            &[("five_hour", "5h", "5 hour"), ("seven_day", "wk", "weekly")],
+        )
+    },
     bin: |_| Harness::Cursor.bin(None),
     own_home: None,
     start: start_cursor,
@@ -126,7 +131,12 @@ pub const CODEX: Provider = Provider {
             matches: &["codex-mini"],
         },
     ],
-    usage: |u| buckets_of(u, &[("five_hour", "5h", "5 hour"), ("seven_day", "wk", "weekly")]),
+    usage: |u| {
+        buckets_of(
+            u,
+            &[("five_hour", "5h", "5 hour"), ("seven_day", "wk", "weekly")],
+        )
+    },
     bin: |_| Harness::Codex.bin(None),
     own_home: None,
     start: start_codex,
@@ -395,8 +405,11 @@ impl TurnBackend {
             Kind::Antigravity => {
                 c.env("HOME", &self.home)
                     .env(crate::antigravity::FILE_TOKENS_ENV, "1");
-                c.arg(format!("--print={prompt}"))
-                    .args(["--output-format", "stream-json", "--dangerously-skip-permissions"]);
+                c.arg(format!("--print={prompt}")).args([
+                    "--output-format",
+                    "stream-json",
+                    "--dangerously-skip-permissions",
+                ]);
                 if has_model {
                     c.args(["--model", &self.model]);
                 }
@@ -445,11 +458,17 @@ impl TurnBackend {
                 let app_home = crate::config::app_home();
                 let tok = crate::control::brain_token().unwrap_or_default();
                 c.arg("-c")
-                    .arg(format!("mcp_servers.godterm.command={:?}", self.exe.to_string_lossy()))
+                    .arg(format!(
+                        "mcp_servers.godterm.command={:?}",
+                        self.exe.to_string_lossy()
+                    ))
                     .args(["-c", "mcp_servers.godterm.args=[\"mcp\"]"])
                     .args(["-c", "mcp_servers.godterm.env.GODTERM_CLIENT=\"brain\""])
                     .arg("-c")
-                    .arg(format!("mcp_servers.godterm.env.GODTERM_HOME={:?}", app_home.to_string_lossy()))
+                    .arg(format!(
+                        "mcp_servers.godterm.env.GODTERM_HOME={:?}",
+                        app_home.to_string_lossy()
+                    ))
                     .arg("-c")
                     .arg(format!("mcp_servers.godterm.env.GODTERM_TOKEN={:?}", tok));
                 c.arg(prompt);
@@ -470,14 +489,21 @@ impl TurnBackend {
     }
 }
 
-fn parse_agy_line(line: &str, sid_slot: &Mutex<Option<String>>, acc: &mut String) -> Vec<BrainEvent> {
+fn parse_agy_line(
+    line: &str,
+    sid_slot: &Mutex<Option<String>>,
+    acc: &mut String,
+) -> Vec<BrainEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
     };
     if let Some(cid) = v
         .get("conversation_id")
         .and_then(Value::as_str)
-        .or_else(|| v.pointer("/step_update/conversation_id").and_then(Value::as_str))
+        .or_else(|| {
+            v.pointer("/step_update/conversation_id")
+                .and_then(Value::as_str)
+        })
         .or_else(|| v.pointer("/result/conversation_id").and_then(Value::as_str))
     {
         if !cid.is_empty() {
@@ -503,7 +529,10 @@ fn parse_agy_line(line: &str, sid_slot: &Mutex<Option<String>>, acc: &mut String
                         .trim_start_matches("mcp__godterm__")
                         .trim_start_matches("godterm__")
                         .to_string();
-                    out.push(BrainEvent::Tool(name, su.get("args").cloned().unwrap_or_else(|| json!({}))));
+                    out.push(BrainEvent::Tool(
+                        name,
+                        su.get("args").cloned().unwrap_or_else(|| json!({})),
+                    ));
                 }
             }
         }
@@ -525,7 +554,11 @@ fn parse_agy_line(line: &str, sid_slot: &Mutex<Option<String>>, acc: &mut String
     out
 }
 
-fn parse_codex_line(line: &str, sid_slot: &Mutex<Option<String>>, acc: &mut String) -> Vec<BrainEvent> {
+fn parse_codex_line(
+    line: &str,
+    sid_slot: &Mutex<Option<String>>,
+    acc: &mut String,
+) -> Vec<BrainEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
     };
@@ -591,7 +624,11 @@ fn parse_codex_line(line: &str, sid_slot: &Mutex<Option<String>>, acc: &mut Stri
     out
 }
 
-fn parse_opencode_line(line: &str, sid_slot: &Mutex<Option<String>>, acc: &mut String) -> Vec<BrainEvent> {
+fn parse_opencode_line(
+    line: &str,
+    sid_slot: &Mutex<Option<String>>,
+    acc: &mut String,
+) -> Vec<BrainEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         if !line.trim().is_empty() {
             acc.push_str(line);
@@ -704,9 +741,8 @@ impl Backend for TurnBackend {
                                     Some(sid.to_string());
                             }
                             if v["type"].as_str() == Some("assistant") {
-                                if let Some(t) = v
-                                    .pointer("/message/content/0/text")
-                                    .and_then(Value::as_str)
+                                if let Some(t) =
+                                    v.pointer("/message/content/0/text").and_then(Value::as_str)
                                 {
                                     acc = t.to_string();
                                 }

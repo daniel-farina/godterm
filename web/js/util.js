@@ -135,6 +135,20 @@ export function tcPaint(el, t) {
 export function pctClass(p) { return p == null ? '' : p < 5 ? 'out' : p < 25 ? 'lo' : ''; }
 
 export const words = (s) => String(s ?? '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+export function fuzzy(hay, needle) {
+  hay = String(hay || '').toLowerCase();
+  const ws = String(needle || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (ws.every((w) => hay.includes(w))) return true;
+  let i = 0;
+  const n = String(needle || '').toLowerCase().replace(/\s+/g, '');
+  for (const c of hay) if (c === n[i]) i++;
+  return i === n.length && n.length > 2;
+}
+
+export function shortPath(p) {
+  return String(p || '').replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+}
 const DOING = { approval: 'waiting for an approval', waiting: 'waiting', working: 'working', busy: 'busy', background: 'working in the background', starting: 'starting', ready: 'ready', ended: 'ended', error: 'stopped on an error', limit: 'out of usage' };
 export const stateWords = (s) => DOING[String(s || '').split(' ')[0]] || words(s) || 'busy';
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];

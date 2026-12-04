@@ -321,12 +321,19 @@ pub fn all(cfg: &crate::config::Config, whisper_choice: Option<&str>, probe: &Pr
         why: "Grok accounts, and the assistant on Grok",
     });
     for &h in crate::harness::ALL.iter().filter(|h| !h.integrated()) {
-        let bin = cfg.harness_bin(h);
+        let bin = if h == crate::harness::Harness::Qwen {
+            cfg.claude_bin()
+        } else {
+            cfg.harness_bin(h)
+        };
         let url = match h {
             crate::harness::Harness::Codex => "https://developers.openai.com/codex/cli/",
             crate::harness::Harness::Cursor => "https://cursor.com/docs/cli/overview",
             crate::harness::Harness::Antigravity => {
                 "https://antigravity.google/docs/getting-started?tab=cli"
+            }
+            crate::harness::Harness::Qwen => {
+                "https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
             }
             _ => "https://opencode.ai/docs/",
         };

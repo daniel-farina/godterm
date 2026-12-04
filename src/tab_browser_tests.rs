@@ -1004,3 +1004,153 @@ fn the_dialog_shows_the_tabs_last_browser_action_and_opens_its_chrome() {
         .any(|(_, a)| *a == crate::palette::Action::BrowserOpenTab));
     let _ = fs::remove_dir_all(home);
 }
+
+#[test]
+fn list_browsers_launch_opens_only_bound_profile() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, home, t) = setup("launch-bound");
+    let uid = uid_of(&app, t);
+    app.bind_tab_browser(uid, Some("Default".into()));
+    let s = snapshot(&app, vec![]);
+    app.browser.set(s);
+
+    // Passive list_browsers never launches Chrome.
+    tb::LAUNCHED.lock().unwrap().clear();
+    let v = app
+        .browser_tool_for(uid, "list_browsers", &json!({}))
+        .unwrap();
+    assert_eq!(v["result"]["launched"], false);
+    assert!(launched().is_empty());
+
+    // launch: true on an unbound profile is refused and never launches Chrome.
+    let err = app.browser_tool_for(
+        uid,
+        "list_browsers",
+        &json!({"launch": true, "profile": "Profile 1"}),
+    );
+    assert!(err.is_err(), "{err:?}");
+    assert!(launched().is_empty());
+
+    // launch: true via tab-scoped MCP call opens the tab's bound profile ("Default").
+    let v = app.control_call(
+        "list_browsers",
+        &json!({"_client": format!("tab:{uid}"), "launch": true}),
+    );
+    assert_eq!(v["result"]["launched"], true, "{v}");
+    assert_eq!(v["result"]["provider"], "browserskill", "{v}");
+    assert!(v["result"]["providers"].is_array(), "{v}");
+    assert_eq!(
+        launched(),
+        vec![chrome_cmd(Os::current(), "chrome://newtab", Some("Default")).unwrap()]
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn unnamed_browser_matches_and_links_by_instance_id() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, home, t) = setup("unnamed-id");
+    let uid = uid_of(&app, t);
+    app.bind_tab_browser(uid, Some("Default".into()));
+
+    let unnamed = Browser {
+        instance_id: "inst-unnamed-1".into(),
+        label: String::new(),
+        browser_name: "Chrome".into(),
+        ..Default::default()
+    };
+    let other = Browser {
+        instance_id: "inst-other-2".into(),
+        label: "Work".into(),
+        browser_name: "Chrome".into(),
+        ..Default::default()
+    };
+    app.browser
+        .set(snapshot(&app, vec![unnamed.clone(), other.clone()]));
+
+    // Before linking, unnamed browser is unmatched.
+    let before = app
+        .browser_tool_for(uid, "list_browsers", &json!({}))
+        .unwrap();
+    assert_eq!(before["result"]["match"], "unknown", "{before}");
+    assert_eq!(before["result"]["count"], 0, "{before}");
+
+    // Web caller links the unnamed browser by instance_id (empty label).
+    app.web_caller = true;
+    let linked = app
+        .link_browser_tool(&json!({
+            "tab": format!("t{uid}"),
+            "label": "",
+            "instance_id": "inst-unnamed-1",
+            "profile": "Default",
+        }))
+        .unwrap();
+    assert_eq!(linked["ok"], true, "{linked}");
+
+    // Now list_browsers matches the unnamed browser to Default!
+    let after = app
+        .browser_tool_for(uid, "list_browsers", &json!({}))
+        .unwrap();
+    assert_eq!(after["result"]["match"], "linked", "{after}");
+    assert_eq!(after["result"]["count"], 1, "{after}");
+    assert_eq!(
+        after["result"]["browsers"][0]["instance_id"],
+        "inst-unnamed-1"
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn auto_detects_browser_profile_from_extension_storage() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Snappy round-trip check (uncompressed len 11, literal "abc", copy offset=3 len=8 -> "abcabcabcab").
+    let snappy_bytes = [11u8, 2 << 2, b'a', b'b', b'c', (4 << 2) | 1, 3];
+    assert_eq!(
+        crate::browser::snappy_decompress(&snappy_bytes).as_deref(),
+        Some(b"abcabcabcab".as_slice())
+    );
+
+    let (mut app, home, t) = setup("auto-detect");
+    let uid = uid_of(&app, t);
+    app.bind_tab_browser(uid, Some("Default".into()));
+
+    // Write BrowserSkill's Local Extension Settings log into Default profile
+    // with a custom label ("Dan's Personal Browser") that does NOT match profile name ("Me").
+    let chrome_root = app.browser_env().unwrap().chrome_root;
+    let ext_store = chrome_root
+        .join("Default")
+        .join("Local Extension Settings")
+        .join(crate::browser::EXTENSION_ID);
+    fs::create_dir_all(&ext_store).unwrap();
+    fs::write(
+        ext_store.join("000003.log"),
+        b"\x00\x01browserLabel\"Dan's Personal Browser\"browserInstanceId\"f81ac95e\"\n",
+    )
+    .unwrap();
+
+    // Two enabled profiles, connected browser has mismatched label "Dan's Personal Browser".
+    let personal = Browser {
+        instance_id: "f81ac95e".into(),
+        label: "Dan's Personal Browser".into(),
+        browser_name: "chrome".into(),
+        ..Default::default()
+    };
+    let mut snap = snapshot(&app, vec![personal]);
+    // Make Profile 1 also enabled so "only browser" heuristic cannot fire.
+    for p in &mut snap.profiles {
+        if p.profile.dir == "Profile 1" {
+            p.installed = true;
+            p.enabled = Some(true);
+        }
+    }
+    app.browser.set(snap);
+
+    // Zero manual links in config.toml — list_browsers must auto-detect Default!
+    let v = app
+        .browser_tool_for(uid, "list_browsers", &json!({}))
+        .unwrap();
+    assert_eq!(v["result"]["count"], 1, "{v}");
+    assert_eq!(v["result"]["match"], "linked", "{v}");
+    assert_eq!(v["result"]["browsers"][0]["instance_id"], "f81ac95e", "{v}");
+    let _ = fs::remove_dir_all(home);
+}

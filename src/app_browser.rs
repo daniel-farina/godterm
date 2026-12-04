@@ -59,7 +59,7 @@ impl App {
         self.browser_env()
     }
 
-    fn browser_env(&self) -> Option<Env> {
+    pub(crate) fn browser_env(&self) -> Option<Env> {
         match &self.browser.env {
             Some(e) => Some(e.clone()),
             None if cfg!(test) => None,
@@ -153,8 +153,8 @@ impl App {
             s.to_json()
         };
 
-        let who =
-            crate::tab_browser::assign_browsers(&s.browsers, &s.profiles, &self.cfg.browser.links);
+        let links = self.effective_browser_links(&s.profiles, &s.browsers);
+        let who = crate::tab_browser::assign_browsers(&s.browsers, &s.profiles, &links);
         if let Some(arr) = v["browsers"].as_array_mut() {
             for (b, (_, dir, how)) in arr.iter_mut().zip(who.iter()) {
                 b["profile_dir"] = json!(dir);

@@ -1,0 +1,2078 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 8092;
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8092";
+pub const DEFAULT_MODEL_ID: &str = "Qwen4-35B-A3B-oQ6e-mtp";
+pub const DEFAULT_HF_REPO: &str = "mlx-community/Qwen4-35B-A3B-oQ6e-mtp";
+pub const DEFAULT_LINUX_MODEL_ID: &str = "Qwen/Qwen4-35B-A3B";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QwenHarness {
+    #[default]
+    Claude,
+    OpenCode,
+    QwenCode,
+}
+
+impl QwenHarness {
+    pub const ALL: &'static [QwenHarness] = &[
+        QwenHarness::Claude,
+        QwenHarness::OpenCode,
+        QwenHarness::QwenCode,
+    ];
+
+    pub fn of(s: &str) -> QwenHarness {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "opencode" | "open_code" | "open-code" => QwenHarness::OpenCode,
+            "qwen_code" | "qwen-code" | "qwencode" | "qwen" | "qoder" => QwenHarness::QwenCode,
+            _ => QwenHarness::Claude,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            QwenHarness::Claude => "claude",
+            QwenHarness::OpenCode => "opencode",
+            QwenHarness::QwenCode => "qwen_code",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QwenHarness::Claude => "Claude Code",
+            QwenHarness::OpenCode => "OpenCode",
+            QwenHarness::QwenCode => "Qwen Code",
+        }
+    }
+
+    pub fn pill(self) -> &'static str {
+        match self {
+            QwenHarness::Claude => "Claude",
+            QwenHarness::OpenCode => "OpenCode",
+            QwenHarness::QwenCode => "Qwen",
+        }
+    }
+
+    pub fn account_name(self) -> &'static str {
+        match self {
+            QwenHarness::Claude => "qwen-local",
+            QwenHarness::OpenCode => "qwen-opencode",
+            QwenHarness::QwenCode => "qwen-code",
+        }
+    }
+
+    pub fn account_label(self) -> &'static str {
+        match self {
+            QwenHarness::Claude => "Qwen4 Local",
+            QwenHarness::OpenCode => "Qwen4 OpenCode",
+            QwenHarness::QwenCode => "Qwen4 Qwen Code",
+        }
+    }
+
+    pub fn install_cmd(self, platform: &str) -> &'static str {
+        match (self, platform) {
+            (QwenHarness::Claude, "windows") => "irm https://claude.ai/install.ps1 | iex",
+            (QwenHarness::Claude, _) => "curl -fsSL https://claude.ai/install.sh | bash",
+            (QwenHarness::OpenCode, "macos") => "brew install anomalyco/tap/opencode",
+            (QwenHarness::OpenCode, _) => "npm install -g opencode-ai",
+            (QwenHarness::QwenCode, _) => "npm install -g @qwen-code/qwen-code",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QwenPrefs {
+    pub harness: QwenHarness,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+}
+
+impl Default for QwenPrefs {
+    fn default() -> Self {
+        QwenPrefs {
+            harness: QwenHarness::Claude,
+            model: None,
+            base_url: None,
+        }
+    }
+}
+
+pub fn qwen_root() -> PathBuf {
+    crate::config::app_home().join("qwen4")
+}
+
+pub fn prefs_path() -> PathBuf {
+    qwen_root().join("prefs.json")
+}
+
+pub fn load_prefs() -> QwenPrefs {
+    std::fs::read_to_string(prefs_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_prefs(p: &QwenPrefs) -> anyhow::Result<()> {
+    let dir = qwen_root();
+    std::fs::create_dir_all(&dir)?;
+    crate::config::write_private(&prefs_path(), serde_json::to_string_pretty(p)?)?;
+    Ok(())
+}
+
+/// Resolve the user home directory for inspecting ~/.omlx and ~/qwen4.
+/// In normal GodTerm runs this is `crate::config::home_dir()`.
+/// When running inside a GodTerm account sandbox (`.../accounts/<slot>`),
+/// falls back to the real user home ONLY for read-only discovery outside tests.
+pub fn discovery_home() -> PathBuf {
+    let h = crate::config::home_dir();
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        if h.to_string_lossy().contains("/.godterm/accounts/") {
+            if let Some(real) = real_macos_home() {
+                if !h.join(".omlx").exists() && real.join(".omlx").exists() {
+                    return real;
+                }
+                if !h.join("qwen4").exists() && real.join("qwen4").exists() {
+                    return real;
+                }
+            }
+        }
+    }
+    h
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn real_macos_home() -> Option<PathBuf> {
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            let out = Command::new("id").arg("-un").output().ok()?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        })?;
+    let out = Command::new("dscl")
+        .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let path = txt.split_whitespace().nth(1)?.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BinStatus {
+    pub installed: bool,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HarnessStatus {
+    pub id: String,
+    pub name: String,
+    pub pill: String,
+    pub installed: bool,
+    pub path: Option<String>,
+    pub default: bool,
+    pub install_cmd: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeStatus {
+    pub name: String,
+    pub installed: bool,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelStatus {
+    pub id: String,
+    pub installed: bool,
+    pub path: Option<String>,
+    pub size_gb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerStatus {
+    pub url: String,
+    pub running: bool,
+    pub models: Vec<String>,
+    pub has_qwen4: bool,
+    pub active_model: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupStep {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupJobSnapshot {
+    pub running: bool,
+    pub done: bool,
+    pub ok: bool,
+    pub stage: String,
+    pub progress_pct: u8,
+    pub error: Option<String>,
+    pub harness: String,
+    pub logs: Vec<String>,
+}
+
+impl Default for SetupJobSnapshot {
+    fn default() -> Self {
+        SetupJobSnapshot {
+            running: false,
+            done: false,
+            ok: false,
+            stage: "idle".into(),
+            progress_pct: 0,
+            error: None,
+            harness: QwenHarness::Claude.id().into(),
+            logs: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Qwen4Status {
+    pub platform: String,
+    pub arch: String,
+    pub apple_silicon: bool,
+    pub ram_gb: u64,
+    pub gpu: String,
+    pub claude_cli: BinStatus,
+    pub harnesses: BTreeMap<String, HarnessStatus>,
+    pub selected_harness: String,
+    pub runtime: RuntimeStatus,
+    pub model: ModelStatus,
+    pub server: ServerStatus,
+    pub ready: bool,
+    pub ready_by_harness: BTreeMap<String, bool>,
+    pub can_start: bool,
+    pub server_can_start: bool,
+    pub recommended_ple_offload: bool,
+    pub install_supported: bool,
+    pub setup_steps: Vec<SetupStep>,
+    pub scripts: BTreeMap<String, String>,
+    pub setup_job: SetupJobSnapshot,
+}
+
+fn setup_state() -> &'static Mutex<SetupJobSnapshot> {
+    static STATE: OnceLock<Mutex<SetupJobSnapshot>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SetupJobSnapshot::default()))
+}
+
+pub fn setup_job_snapshot() -> SetupJobSnapshot {
+    setup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn log_setup(stage: &str, pct: u8, line: impl Into<String>) {
+    let line = line.into();
+    crate::log::info(&format!("qwen4 setup [{stage}]: {line}"));
+    let mut st = setup_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.stage = stage.to_string();
+    st.progress_pct = pct;
+    st.logs.push(line);
+    if st.logs.len() > 200 {
+        let drop_n = st.logs.len() - 200;
+        st.logs.drain(..drop_n);
+    }
+}
+
+pub fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+pub fn omlx_settings_path(home: &Path) -> PathBuf {
+    home.join(".omlx").join("settings.json")
+}
+
+pub fn omlx_model_settings_path(home: &Path) -> PathBuf {
+    home.join(".omlx").join("model_settings.json")
+}
+
+pub fn resolve_base_url_for(home: &Path) -> String {
+    if let Ok(u) = std::env::var("GODTERM_QWEN_BASE_URL") {
+        let u = u.trim().trim_end_matches('/');
+        if !u.is_empty() {
+            return u.to_string();
+        }
+    }
+    if let Some(u) = load_prefs().base_url {
+        let u = u.trim().trim_end_matches('/');
+        if !u.is_empty() {
+            return u.to_string();
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(omlx_settings_path(home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            let host = v
+                .pointer("/server/host")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_HOST);
+            let port = v
+                .pointer("/server/port")
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= 65535)
+                .unwrap_or(DEFAULT_PORT as u64);
+            let host = if host == "0.0.0.0" {
+                DEFAULT_HOST
+            } else {
+                host
+            };
+            return format!("http://{host}:{port}");
+        }
+    }
+    DEFAULT_BASE_URL.to_string()
+}
+
+pub fn base_url() -> String {
+    resolve_base_url_for(&discovery_home())
+}
+
+pub fn omlx_model_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    if let Ok(text) = std::fs::read_to_string(omlx_settings_path(home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(arr) = v.pointer("/model/model_dirs").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                        let p = PathBuf::from(s);
+                        if !dirs.contains(&p) {
+                            dirs.push(p);
+                        }
+                    }
+                }
+            }
+            if let Some(s) = v
+                .pointer("/model/model_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let p = PathBuf::from(s);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn find_bin(candidates: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for c in candidates {
+        if c.is_file() {
+            return Some(c.clone());
+        }
+    }
+    for n in names {
+        if let Some(p) = crate::deps::which(n) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn find_cli_bin(h: QwenHarness, cfg: &crate::config::Config, home: &Path) -> Option<PathBuf> {
+    let mut cands = vec![];
+    match h {
+        QwenHarness::Claude => {
+            let configured = cfg.claude_bin();
+            if let Some(p) = crate::deps::which(&configured) {
+                return Some(p);
+            }
+            cands.push(home.join(".local/bin/claude"));
+            cands.push(PathBuf::from("/opt/homebrew/bin/claude"));
+            cands.push(PathBuf::from("/usr/local/bin/claude"));
+            cands.push(home.join(".npm-global/bin/claude"));
+            find_bin(&cands, &["claude"])
+        }
+        QwenHarness::OpenCode => {
+            let configured = cfg.harness_bin(crate::harness::Harness::OpenCode);
+            if let Some(p) = crate::deps::which(&configured) {
+                return Some(p);
+            }
+            cands.push(home.join(".local/bin/opencode"));
+            cands.push(PathBuf::from("/opt/homebrew/bin/opencode"));
+            cands.push(PathBuf::from("/usr/local/bin/opencode"));
+            cands.push(home.join(".opencode/bin/opencode"));
+            cands.push(home.join(".npm-global/bin/opencode"));
+            find_bin(&cands, &["opencode"])
+        }
+        QwenHarness::QwenCode => {
+            if let Some(ref custom) = cfg.qwen_bin {
+                let expanded = crate::config::expand_tilde(custom);
+                if let Some(p) = crate::deps::which(&expanded.to_string_lossy()) {
+                    return Some(p);
+                }
+            }
+            cands.push(home.join(".local/bin/qwen"));
+            cands.push(PathBuf::from("/opt/homebrew/bin/qwen"));
+            cands.push(PathBuf::from("/usr/local/bin/qwen"));
+            cands.push(home.join(".npm-global/bin/qwen"));
+            find_bin(&cands, &["qwen"])
+        }
+    }
+}
+
+pub fn detect_runtime(
+    platform: &str,
+    apple_silicon: bool,
+    home: &Path,
+    app_home: &Path,
+) -> RuntimeStatus {
+    if platform == "macos" && apple_silicon {
+        let cands = [
+            home.join("qwen4/.venv/bin/omlx"),
+            app_home.join("qwen4/.venv/bin/omlx"),
+            PathBuf::from("/opt/homebrew/bin/omlx"),
+            PathBuf::from("/usr/local/bin/omlx"),
+        ];
+        let found = find_bin(&cands, &["omlx"]);
+        return RuntimeStatus {
+            name: "omlx".into(),
+            installed: found.is_some(),
+            path: found.map(|p| p.to_string_lossy().into_owned()),
+        };
+    }
+
+    let venv_bin = if platform == "windows" {
+        app_home.join("qwen4/.venv/Scripts")
+    } else {
+        app_home.join("qwen4/.venv/bin")
+    };
+    for name in ["vllm", "llama-server", "sglang"] {
+        let exe = if platform == "windows" {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        let cands = [venv_bin.join(&exe), home.join(".local/bin").join(&exe)];
+        if let Some(p) = find_bin(&cands, &[name]) {
+            return RuntimeStatus {
+                name: name.into(),
+                installed: true,
+                path: Some(p.to_string_lossy().into_owned()),
+            };
+        }
+    }
+    RuntimeStatus {
+        name: if platform == "macos" {
+            "omlx".into()
+        } else {
+            "vllm / llama-server".into()
+        },
+        installed: false,
+        path: None,
+    }
+}
+
+fn dir_has_weights(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_cfg = dir.join("config.json").is_file();
+    let has_shards = std::fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                n.ends_with(".safetensors") || n.ends_with(".gguf") || n.ends_with(".bin")
+            })
+        })
+        .unwrap_or(false);
+    has_cfg && has_shards
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for e in rd.flatten() {
+        if let Ok(md) = std::fs::metadata(e.path()) {
+            if md.is_file() {
+                total = total.saturating_add(md.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn detect_model(home: &Path, app_home: &Path) -> ModelStatus {
+    let mut candidates: Vec<PathBuf> = vec![];
+    for d in omlx_model_dirs(home) {
+        candidates.push(d.join(DEFAULT_MODEL_ID));
+    }
+    candidates.push(home.join("models/omlx/models").join(DEFAULT_MODEL_ID));
+    candidates.push(home.join("qwen4/models").join(DEFAULT_MODEL_ID));
+    candidates.push(app_home.join("qwen4/models").join(DEFAULT_MODEL_ID));
+
+    for c in candidates {
+        if dir_has_weights(&c) {
+            let resolved = std::fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
+            let bytes = dir_size_bytes(&resolved);
+            let gb = ((bytes as f64 / 1_000_000_000.0) * 10.0).round() / 10.0;
+            return ModelStatus {
+                id: DEFAULT_MODEL_ID.into(),
+                installed: true,
+                path: Some(c.to_string_lossy().into_owned()),
+                size_gb: (gb > 0.0).then_some(gb),
+            };
+        }
+    }
+    ModelStatus {
+        id: DEFAULT_MODEL_ID.into(),
+        installed: false,
+        path: None,
+        size_gb: None,
+    }
+}
+
+pub fn probe_server(url: &str) -> ServerStatus {
+    let base = url.trim_end_matches('/');
+    let endpoint = format!("{base}/v1/models");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(1500)))
+        .timeout_connect(Some(Duration::from_millis(900)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut models = vec![];
+    let mut running = false;
+    if let Ok(mut resp) = agent.get(&endpoint).call() {
+        if resp.status().as_u16() == 200 {
+            running = true;
+            if let Ok(v) = resp.body_mut().read_json::<Value>() {
+                if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(Value::as_str) {
+                            if !id.is_empty() {
+                                models.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_qwen4 = models
+        .iter()
+        .any(|m| m.to_ascii_lowercase().contains("qwen4"));
+    let active_model = models
+        .iter()
+        .find(|m| *m == DEFAULT_MODEL_ID)
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| m.to_ascii_lowercase().contains("qwen4"))
+        })
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+
+    ServerStatus {
+        url: base.to_string(),
+        running,
+        models,
+        has_qwen4,
+        active_model,
+    }
+}
+
+pub fn active_model_id() -> String {
+    if let Some(m) = load_prefs().model.filter(|s| !s.trim().is_empty()) {
+        return m;
+    }
+    let st = probe_server(&base_url());
+    st.active_model
+}
+
+fn detect_ram_gb(platform: &str) -> u64 {
+    match platform {
+        "macos" => Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|b| b / (1024 * 1024 * 1024))
+            .unwrap_or(0),
+        "linux" => std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    let rest = l.strip_prefix("MemTotal:")?;
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    Some(kb / (1024 * 1024))
+                })
+            })
+            .unwrap_or(0),
+        "windows" => Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|b| b / (1024 * 1024 * 1024))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn detect_gpu(platform: &str, apple_silicon: bool) -> String {
+    if platform == "macos" && apple_silicon {
+        if let Ok(out) = Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        return "Apple Silicon GPU".into();
+    }
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    if platform == "linux" {
+        if let Ok(out) = Command::new("rocm-smi").arg("--showproductname").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return "AMD ROCm GPU".into();
+                }
+            }
+        }
+    }
+    "CPU / Unknown GPU".into()
+}
+
+pub fn build_setup_steps(
+    platform: &str,
+    apple_silicon: bool,
+    ram_gb: u64,
+    harness: QwenHarness,
+    harness_ok: bool,
+    runtime: &RuntimeStatus,
+    model: &ModelStatus,
+    server: &ServerStatus,
+) -> Vec<SetupStep> {
+    let cli_step = SetupStep {
+        id: "cli".into(),
+        title: format!("Install {} CLI", harness.label()),
+        detail: if harness_ok {
+            format!("{} is installed", harness.label())
+        } else {
+            harness.install_cmd(platform).into()
+        },
+        done: harness_ok,
+    };
+
+    if platform == "macos" && apple_silicon {
+        let ple_note = if ram_gb > 0 && ram_gb < 64 {
+            " (with SSD PLE offload enabled for <64 GB RAM)"
+        } else {
+            " (MTP speculative decoding enabled)"
+        };
+        vec![
+            cli_step,
+            SetupStep {
+                id: "runtime".into(),
+                title: "Install oMLX 0.8.5+ (arm64 Metal runtime)".into(),
+                detail: if runtime.installed {
+                    runtime
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| "omlx installed".into())
+                } else {
+                    "Create ~/.godterm/qwen4/.venv (arm64 Python 3.12) & install omlx, mlx>=0.32, xgrammar".into()
+                },
+                done: runtime.installed,
+            },
+            SetupStep {
+                id: "model".into(),
+                title: format!("Download {DEFAULT_MODEL_ID}"),
+                detail: if model.installed {
+                    format!(
+                        "{} ({:.1} GB)",
+                        model.path.as_deref().unwrap_or(DEFAULT_MODEL_ID),
+                        model.size_gb.unwrap_or(48.7)
+                    )
+                } else {
+                    format!("Download {DEFAULT_HF_REPO} (~48.7 GB) & configure ~/.omlx/model_settings.json{ple_note}")
+                },
+                done: model.installed,
+            },
+            SetupStep {
+                id: "server".into(),
+                title: format!("Start local server ({})", server.url),
+                detail: if server.running && server.has_qwen4 {
+                    format!("Running · {} loaded", server.active_model)
+                } else if server.running {
+                    "Server running, waiting for Qwen4 model".into()
+                } else {
+                    "Run detached `omlx serve` exposing Anthropic /v1/messages & OpenAI /v1/chat/completions".into()
+                },
+                done: server.running && server.has_qwen4,
+            },
+        ]
+    } else if platform == "linux" {
+        vec![
+            cli_step,
+            SetupStep {
+                id: "runtime".into(),
+                title: "Install local server (vLLM or llama-server)".into(),
+                detail: if runtime.installed {
+                    format!("{} ({})", runtime.name, runtime.path.as_deref().unwrap_or(""))
+                } else {
+                    "Install vLLM (`pip install vllm`) for CUDA/ROCm or `llama-server` (llama.cpp) for CPU/hybrid".into()
+                },
+                done: runtime.installed,
+            },
+            SetupStep {
+                id: "script".into(),
+                title: "Generate ~/.godterm/qwen4/start-linux.sh".into(),
+                detail: format!("Serves {DEFAULT_LINUX_MODEL_ID} on 127.0.0.1:{DEFAULT_PORT} with Anthropic + OpenAI endpoints"),
+                done: qwen_root().join("start-linux.sh").is_file(),
+            },
+            SetupStep {
+                id: "server".into(),
+                title: format!("Start local Qwen4 server ({})", server.url),
+                detail: if server.running && server.has_qwen4 {
+                    format!("Running · {}", server.active_model)
+                } else {
+                    "Run ~/.godterm/qwen4/start-linux.sh".into()
+                },
+                done: server.running && server.has_qwen4,
+            },
+        ]
+    } else {
+        vec![
+            cli_step,
+            SetupStep {
+                id: "runtime".into(),
+                title: "Install llama-server or WSL2 + vLLM (CUDA)".into(),
+                detail: if runtime.installed {
+                    format!(
+                        "{} ({})",
+                        runtime.name,
+                        runtime.path.as_deref().unwrap_or("")
+                    )
+                } else {
+                    "Install `llama-server` (winget/llama.cpp CUDA) or vLLM inside WSL2".into()
+                },
+                done: runtime.installed,
+            },
+            SetupStep {
+                id: "script".into(),
+                title: "Generate ~/.godterm/qwen4/start-windows.ps1".into(),
+                detail: format!("Starts local Qwen4 server on 127.0.0.1:{DEFAULT_PORT}"),
+                done: qwen_root().join("start-windows.ps1").is_file(),
+            },
+            SetupStep {
+                id: "server".into(),
+                title: format!("Start local Qwen4 server ({})", server.url),
+                detail: if server.running && server.has_qwen4 {
+                    format!("Running · {}", server.active_model)
+                } else {
+                    "Run ~/.godterm/qwen4/start-windows.ps1".into()
+                },
+                done: server.running && server.has_qwen4,
+            },
+        ]
+    }
+}
+
+pub fn status(cfg: &crate::config::Config) -> Qwen4Status {
+    let platform = current_platform();
+    let arch = std::env::consts::ARCH;
+    let apple_silicon = platform == "macos" && arch == "aarch64";
+    let ram_gb = detect_ram_gb(platform);
+    let gpu = detect_gpu(platform, apple_silicon);
+    let home = discovery_home();
+    let app_home = crate::config::app_home();
+    let url = resolve_base_url_for(&home);
+    let prefs = load_prefs();
+
+    let mut harnesses = BTreeMap::new();
+    for &h in QwenHarness::ALL {
+        let p = find_cli_bin(h, cfg, &home);
+        harnesses.insert(
+            h.id().to_string(),
+            HarnessStatus {
+                id: h.id().into(),
+                name: h.label().into(),
+                pill: h.pill().into(),
+                installed: p.is_some(),
+                path: p.map(|x| x.to_string_lossy().into_owned()),
+                default: h == QwenHarness::Claude,
+                install_cmd: h.install_cmd(platform).into(),
+            },
+        );
+    }
+
+    let claude_h = harnesses.get("claude").cloned().unwrap();
+    let claude_cli = BinStatus {
+        installed: claude_h.installed,
+        path: claude_h.path.clone(),
+    };
+    let runtime = detect_runtime(platform, apple_silicon, &home, &app_home);
+    let model = detect_model(&home, &app_home);
+    let server = probe_server(&url);
+
+    let mut ready_by_harness = BTreeMap::new();
+    for (k, hs) in &harnesses {
+        ready_by_harness.insert(
+            k.clone(),
+            hs.installed && server.running && server.has_qwen4,
+        );
+    }
+    let ready = claude_cli.installed && server.running && server.has_qwen4;
+    let server_can_start = runtime.installed && model.installed && !server.running;
+    let can_start = claude_cli.installed && server_can_start;
+    let recommended_ple_offload = ram_gb > 0 && ram_gb < 64;
+    let install_supported = apple_silicon || platform == "linux" || platform == "windows";
+
+    let sel_ok = harnesses
+        .get(prefs.harness.id())
+        .is_some_and(|h| h.installed);
+    let setup_steps = build_setup_steps(
+        platform,
+        apple_silicon,
+        ram_gb,
+        prefs.harness,
+        sel_ok,
+        &runtime,
+        &model,
+        &server,
+    );
+
+    let mut scripts = BTreeMap::new();
+    scripts.insert(
+        "linux".into(),
+        app_home
+            .join("qwen4/start-linux.sh")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    scripts.insert(
+        "windows".into(),
+        app_home
+            .join("qwen4/start-windows.ps1")
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    Qwen4Status {
+        platform: platform.into(),
+        arch: arch.into(),
+        apple_silicon,
+        ram_gb,
+        gpu,
+        claude_cli,
+        harnesses,
+        selected_harness: prefs.harness.id().into(),
+        runtime,
+        model,
+        server,
+        ready,
+        ready_by_harness,
+        can_start,
+        server_can_start,
+        recommended_ple_offload,
+        install_supported,
+        setup_steps,
+        scripts,
+        setup_job: setup_job_snapshot(),
+    }
+}
+
+pub fn status_json(cfg: &crate::config::Config) -> Value {
+    serde_json::to_value(status(cfg)).unwrap_or_else(|_| json!({}))
+}
+
+/// Merge `~/.omlx/settings.json` without losing existing fields.
+pub fn write_omlx_settings(path: &Path, model_dir: &Path, port: u16) -> anyhow::Result<()> {
+    let mut doc: Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"version": "1.0"}));
+
+    if !doc.is_object() {
+        doc = json!({"version": "1.0"});
+    }
+    if doc.get("server").and_then(Value::as_object).is_none() {
+        doc["server"] = json!({});
+    }
+    doc["server"]["host"] = json!(DEFAULT_HOST);
+    doc["server"]["port"] = json!(port);
+
+    if doc.get("model").and_then(Value::as_object).is_none() {
+        doc["model"] = json!({});
+    }
+    let mdir_str = model_dir.to_string_lossy().into_owned();
+    if doc["model"]
+        .get("model_dir")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        doc["model"]["model_dir"] = json!(mdir_str);
+    }
+    let dirs = doc["model"]
+        .get("model_dirs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !dirs.iter().any(|d| d.as_str() == Some(mdir_str.as_str())) {
+        let mut next = dirs;
+        next.push(json!(mdir_str));
+        doc["model"]["model_dirs"] = Value::Array(next);
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+    Ok(())
+}
+
+/// Merge `~/.omlx/model_settings.json` for `Qwen4-35B-A3B-oQ6e-mtp` without overwriting other models.
+pub fn write_omlx_model_settings(path: &Path, ple_ssd_offload: bool) -> anyhow::Result<()> {
+    let mut doc: Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"version": 3, "models": {}}));
+
+    if !doc.is_object() {
+        doc = json!({"version": 3, "models": {}});
+    }
+    if doc.get("models").and_then(Value::as_object).is_none() {
+        doc["models"] = json!({});
+    }
+    let entry = doc["models"]
+        .get(DEFAULT_MODEL_ID)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut entry_val = Value::Object(entry);
+    entry_val["trust_remote_code"] = json!(true);
+    entry_val["mtp_enabled"] = json!(true);
+    entry_val["qwen4_ple_ssd_offload"] = json!(ple_ssd_offload);
+    doc["models"][DEFAULT_MODEL_ID] = entry_val;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+    Ok(())
+}
+
+/// Generate Linux startup script (`~/.godterm/qwen4/start-linux.sh`).
+pub fn render_linux_script(port: u16, model_id: &str) -> String {
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+HOST="${{QWEN4_HOST:-127.0.0.1}}"
+PORT="${{QWEN4_PORT:-{port}}}"
+MODEL="${{QWEN4_MODEL:-{model_id}}}"
+LOG_DIR="${{HOME}}/.godterm/qwen4"
+mkdir -p "$LOG_DIR"
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  echo "[qwen4] Detected NVIDIA GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | head -n1)"
+  if command -v vllm >/dev/null 2>&1; then
+    echo "[qwen4] Starting vLLM serving $MODEL on http://$HOST:$PORT (OpenAI + Anthropic Messages API)"
+    exec vllm serve "$MODEL" \
+      --host "$HOST" \
+      --port "$PORT" \
+      --trust-remote-code \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
+      --reasoning-parser qwen3
+  fi
+fi
+
+if command -v llama-server >/dev/null 2>&1; then
+  echo "[qwen4] Starting llama-server on http://$HOST:$PORT"
+  exec llama-server \
+    --hf-repo "${{QWEN4_GGUF_REPO:-unsloth/Qwen4-35B-A3B-GGUF}}" \
+    --host "$HOST" \
+    --port "$PORT" \
+    --ctx-size 65536 \
+    --jinja \
+    -ngl 99
+fi
+
+echo "[qwen4] Neither vllm nor llama-server found on PATH." >&2
+echo "[qwen4] Install vLLM: pip install vllm  (CUDA/ROCm)" >&2
+echo "[qwen4] Or llama.cpp: https://github.com/ggml-org/llama.cpp" >&2
+exit 1
+"#
+    )
+}
+
+/// Generate Windows startup script (`~/.godterm/qwen4/start-windows.ps1`).
+pub fn render_windows_script(port: u16, model_id: &str) -> String {
+    format!(
+        r#"# GodTerm Qwen4 Local Server Launcher (Windows)
+$ErrorActionPreference = "Stop"
+$HostAddr = if ($env:QWEN4_HOST) {{ $env:QWEN4_HOST }} else {{ "127.0.0.1" }}
+$Port = if ($env:QWEN4_PORT) {{ $env:QWEN4_PORT }} else {{ "{port}" }}
+$Model = if ($env:QWEN4_MODEL) {{ $env:QWEN4_MODEL }} else {{ "{model_id}" }}
+
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {{
+    Write-Host "[qwen4] Detected NVIDIA GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | Select-Object -First 1)"
+}}
+
+if (Get-Command llama-server -ErrorAction SilentlyContinue) {{
+    Write-Host "[qwen4] Starting llama-server on http://${{HostAddr}}:${{Port}}"
+    & llama-server --hf-repo "unsloth/Qwen4-35B-A3B-GGUF" --host $HostAddr --port $Port --ctx-size 65536 --jinja -ngl 99
+    exit $LASTEXITCODE
+}}
+
+if (Get-Command wsl -ErrorAction SilentlyContinue) {{
+    Write-Host "[qwen4] Checking WSL2 for vLLM..."
+    wsl bash -lc "command -v vllm >/dev/null 2>&1 && vllm serve '$Model' --host '$HostAddr' --port '$Port' --trust-remote-code --enable-auto-tool-choice --tool-call-parser qwen3_coder"
+    exit $LASTEXITCODE
+}}
+
+Write-Error "Neither llama-server nor WSL2+vLLM found. Install llama.cpp (winget install ggml.llamacpp) or vLLM in WSL2."
+exit 1
+"#
+    )
+}
+
+pub fn write_platform_scripts(root: &Path, port: u16) -> anyhow::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(root)?;
+    let linux = root.join("start-linux.sh");
+    let windows = root.join("start-windows.ps1");
+    std::fs::write(&linux, render_linux_script(port, DEFAULT_LINUX_MODEL_ID))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&linux, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::write(
+        &windows,
+        render_windows_script(port, DEFAULT_LINUX_MODEL_ID),
+    )?;
+    Ok((linux, windows))
+}
+
+/// Start detached local Qwen4 server and wait briefly for `/v1/models` health.
+pub fn start_server(cfg: &crate::config::Config) -> Result<Qwen4Status, String> {
+    let st = status(cfg);
+    if st.server.running && st.server.has_qwen4 {
+        return Ok(st);
+    }
+    let platform = current_platform();
+    let root = qwen_root();
+    let _ = std::fs::create_dir_all(&root);
+    let log_path = root.join("omlx_server.log");
+    let pid_path = root.join("omlx_server.pid");
+
+    if platform == "macos" && st.apple_silicon {
+        let Some(omlx) = st.runtime.path.clone() else {
+            return Err("oMLX is not installed yet. Run 1-click Install & Configure first.".into());
+        };
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("opening {}: {e}", log_path.display()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("cloning log handle: {e}"))?;
+
+        let mut cmd = Command::new(&omlx);
+        cmd.arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn {omlx} serve: {e}"))?;
+        let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
+    } else if platform == "linux" {
+        let (script, _) =
+            write_platform_scripts(&root, DEFAULT_PORT).map_err(|e| format!("{e:#}"))?;
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("opening {}: {e}", log_path.display()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("cloning log handle: {e}"))?;
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", script.display()))?;
+        let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
+    } else if platform == "windows" {
+        let (_, script) =
+            write_platform_scripts(&root, DEFAULT_PORT).map_err(|e| format!("{e:#}"))?;
+        let child = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", script.display()))?;
+        let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
+    } else {
+        return Err("Unsupported platform for local Qwen4 server".into());
+    }
+
+    let url = base_url();
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        let probe = probe_server(&url);
+        if probe.running {
+            return Ok(status(cfg));
+        }
+    }
+    Ok(status(cfg))
+}
+
+fn run_logged(stage: &str, pct: u8, mut cmd: Command, desc: &str) -> Result<(), String> {
+    log_setup(stage, pct, format!("$ {desc}"));
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{desc}: failed to start: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in stdout
+        .lines()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let l = line.trim();
+        if !l.is_empty() {
+            log_setup(stage, pct, l);
+        }
+    }
+    if !out.status.success() {
+        let tail = stderr
+            .lines()
+            .chain(stdout.lines())
+            .filter(|l| !l.trim().is_empty())
+            .last()
+            .unwrap_or("non-zero exit");
+        return Err(format!("{desc} failed: {tail}"));
+    }
+    Ok(())
+}
+
+fn install_harness_cli(
+    h: QwenHarness,
+    cfg: &crate::config::Config,
+    home: &Path,
+    platform: &str,
+) -> Result<(), String> {
+    if let Some(p) = find_cli_bin(h, cfg, home) {
+        log_setup(
+            "cli",
+            15,
+            format!("{} already installed at {}", h.label(), p.display()),
+        );
+        return Ok(());
+    }
+    match (h, platform) {
+        (QwenHarness::Claude, "windows") => {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "irm https://claude.ai/install.ps1 | iex",
+            ]);
+            run_logged("cli", 15, c, "install Claude Code CLI")
+        }
+        (QwenHarness::Claude, _) => {
+            let mut c = Command::new("bash");
+            c.args(["-lc", "curl -fsSL https://claude.ai/install.sh | bash"]);
+            if run_logged("cli", 15, c, "curl https://claude.ai/install.sh | bash").is_ok() {
+                return Ok(());
+            }
+            let mut npm = Command::new("npm");
+            npm.args(["install", "-g", "@anthropic-ai/claude-code"]);
+            run_logged("cli", 18, npm, "npm install -g @anthropic-ai/claude-code")
+        }
+        (QwenHarness::OpenCode, "macos") => {
+            if crate::deps::which("brew").is_some() {
+                let mut b = Command::new("brew");
+                b.args(["install", "anomalyco/tap/opencode"]);
+                if run_logged("cli", 15, b, "brew install anomalyco/tap/opencode").is_ok() {
+                    return Ok(());
+                }
+            }
+            let mut npm = Command::new("npm");
+            npm.args(["install", "-g", "opencode-ai"]);
+            run_logged("cli", 18, npm, "npm install -g opencode-ai")
+        }
+        (QwenHarness::OpenCode, _) => {
+            let mut npm = Command::new("npm");
+            npm.args(["install", "-g", "opencode-ai"]);
+            run_logged("cli", 15, npm, "npm install -g opencode-ai")
+        }
+        (QwenHarness::QwenCode, _) => {
+            let mut npm = Command::new("npm");
+            npm.args(["install", "-g", "@qwen-code/qwen-code"]);
+            run_logged("cli", 15, npm, "npm install -g @qwen-code/qwen-code")
+        }
+    }
+}
+
+fn find_arm64_python312() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("/opt/homebrew/bin/python3.12"),
+        PathBuf::from("/opt/homebrew/opt/python@3.12/bin/python3.12"),
+        PathBuf::from("/usr/local/bin/python3.12"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            if let Ok(out) = Command::new(&c)
+                .args(["-c", "import platform; print(platform.machine())"])
+                .output()
+            {
+                if String::from_utf8_lossy(&out.stdout).trim() == "arm64" {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    if let Some(p) = crate::deps::which("python3.12") {
+        if let Ok(out) = Command::new(&p)
+            .args(["-c", "import platform; print(platform.machine())"])
+            .output()
+        {
+            if String::from_utf8_lossy(&out.stdout).trim() == "arm64" {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Launch tracked background installation & configuration of Qwen4 + chosen harness.
+pub fn install_and_configure(
+    cfg: &crate::config::Config,
+    harness: QwenHarness,
+    only_cli: bool,
+) -> SetupJobSnapshot {
+    {
+        let mut st = setup_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            return st.clone();
+        }
+        *st = SetupJobSnapshot {
+            running: true,
+            done: false,
+            ok: false,
+            stage: "starting".into(),
+            progress_pct: 5,
+            error: None,
+            harness: harness.id().into(),
+            logs: vec![format!(
+                "Starting Qwen4 {} ({})",
+                if only_cli {
+                    "CLI install"
+                } else {
+                    "install & configuration"
+                },
+                harness.label()
+            )],
+        };
+    }
+
+    let cfg = cfg.clone();
+    std::thread::Builder::new()
+        .name("qwen4-install".into())
+        .spawn(move || {
+            let res = run_install_pipeline(&cfg, harness, only_cli);
+            let mut st = setup_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.done = true;
+            match res {
+                Ok(()) => {
+                    st.ok = true;
+                    st.stage = "ready".into();
+                    st.progress_pct = 100;
+                    st.error = None;
+                    st.logs.push("Qwen4 is ready!".into());
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.stage = "failed".into();
+                    st.error = Some(e.clone());
+                    st.logs.push(format!("Error: {e}"));
+                }
+            }
+        })
+        .ok();
+
+    setup_job_snapshot()
+}
+
+fn run_install_pipeline(
+    cfg: &crate::config::Config,
+    harness: QwenHarness,
+    only_cli: bool,
+) -> Result<(), String> {
+    let platform = current_platform();
+    let arch = std::env::consts::ARCH;
+    let apple_silicon = platform == "macos" && arch == "aarch64";
+    let home = discovery_home();
+    let app_home = crate::config::app_home();
+    let root = app_home.join("qwen4");
+    std::fs::create_dir_all(&root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+
+    // Save preferred harness
+    let mut prefs = load_prefs();
+    prefs.harness = harness;
+    let _ = save_prefs(&prefs);
+
+    // Step 1: Ensure requested CLI harness is installed
+    install_harness_cli(harness, cfg, &home, platform)?;
+    if only_cli {
+        return Ok(());
+    }
+
+    if platform == "macos" && apple_silicon {
+        // Step 2: Ensure oMLX arm64 runtime
+        let runtime = detect_runtime(platform, apple_silicon, &home, &app_home);
+        let venv = root.join(".venv");
+        if !runtime.installed {
+            let py = find_arm64_python312().or_else(|| {
+                if crate::deps::which("brew").is_some() {
+                    let mut b = Command::new("brew");
+                    b.args(["install", "python@3.12"]);
+                    let _ = run_logged("runtime", 25, b, "brew install python@3.12");
+                    find_arm64_python312()
+                } else {
+                    None
+                }
+            });
+            let py = py.ok_or(
+                "arm64 Python 3.12 not found. Install it with `brew install python@3.12` and retry.",
+            )?;
+            if !venv.join("bin/python").is_file() {
+                let mut v = Command::new(&py);
+                v.args(["-m", "venv"]).arg(&venv);
+                run_logged("runtime", 30, v, "create arm64 Python 3.12 venv")?;
+            }
+            let pip = venv.join("bin/pip");
+            // Prefer cached local wheel if present
+            let local_whl = std::fs::read_dir(home.join("qwen4")).ok().and_then(|rd| {
+                rd.flatten().map(|e| e.path()).find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("omlx-") && n.ends_with(".whl"))
+                })
+            });
+            let mut inst = Command::new(&pip);
+            inst.args(["install", "--upgrade"]);
+            if let Some(whl) = &local_whl {
+                inst.arg(whl);
+            } else {
+                inst.arg("omlx>=0.8.5");
+            }
+            inst.args(["mlx>=0.32", "xgrammar", "huggingface_hub"]);
+            run_logged(
+                "runtime",
+                45,
+                inst,
+                "install omlx, mlx>=0.32, xgrammar, huggingface_hub",
+            )?;
+        } else {
+            log_setup(
+                "runtime",
+                45,
+                format!(
+                    "oMLX already installed at {}",
+                    runtime.path.as_deref().unwrap_or("omlx")
+                ),
+            );
+        }
+
+        // Step 3: Ensure Qwen4-35B-A3B-oQ6e-mtp model weights
+        let mut model = detect_model(&home, &app_home);
+        let target_model_dir = root.join("models").join(DEFAULT_MODEL_ID);
+        let omlx_dir = omlx_model_dirs(&home)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| home.join("models/omlx/models"));
+        if !model.installed {
+            std::fs::create_dir_all(&target_model_dir)
+                .map_err(|e| format!("creating model dir: {e}"))?;
+            let py = [
+                venv.join("bin/python"),
+                home.join("qwen4/.venv/bin/python"),
+                PathBuf::from("/opt/homebrew/bin/python3.12"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("python3"));
+            let mut dl = Command::new(&py);
+            dl.args([
+                "-c",
+                "from huggingface_hub import snapshot_download; import sys; snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
+                DEFAULT_HF_REPO,
+            ])
+            .arg(&target_model_dir);
+            run_logged(
+                "model",
+                65,
+                dl,
+                &format!("download {DEFAULT_HF_REPO} (~48.7 GB)"),
+            )?;
+            model = detect_model(&home, &app_home);
+        } else {
+            log_setup(
+                "model",
+                70,
+                format!(
+                    "Model weights found at {}",
+                    model.path.as_deref().unwrap_or(DEFAULT_MODEL_ID)
+                ),
+            );
+        }
+
+        // Symlink model into omlx_dir if not already there
+        let _ = std::fs::create_dir_all(&omlx_dir);
+        let link_dest = omlx_dir.join(DEFAULT_MODEL_ID);
+        if !link_dest.exists() {
+            if let Some(src) = model.path.as_deref().map(PathBuf::from) {
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(&src, &link_dest);
+                }
+            }
+        }
+
+        // Step 4: Merge ~/.omlx/settings.json & model_settings.json
+        let ram_gb = detect_ram_gb(platform);
+        let ple_offload = ram_gb > 0 && ram_gb < 64;
+        write_omlx_settings(&omlx_settings_path(&home), &omlx_dir, DEFAULT_PORT)
+            .map_err(|e| format!("writing ~/.omlx/settings.json: {e}"))?;
+        write_omlx_model_settings(&omlx_model_settings_path(&home), ple_offload)
+            .map_err(|e| format!("writing ~/.omlx/model_settings.json: {e}"))?;
+        log_setup(
+            "config",
+            82,
+            format!(
+                "Configured ~/.omlx (127.0.0.1:{DEFAULT_PORT}, mtp_enabled=true, ple_ssd_offload={ple_offload})"
+            ),
+        );
+
+        // Step 5: Start detached omlx serve & verify
+        log_setup("server", 90, "Starting detached oMLX server...");
+        let st = start_server(cfg)?;
+        if st.server.running && st.server.has_qwen4 {
+            log_setup(
+                "server",
+                98,
+                format!(
+                    "Verified {} responding with {}",
+                    st.server.url, st.server.active_model
+                ),
+            );
+            return Ok(());
+        }
+        return Err(format!(
+            "oMLX started, but {} did not report {DEFAULT_MODEL_ID} yet. Check ~/.godterm/qwen4/omlx_server.log",
+            st.server.url
+        ));
+    }
+
+    // Linux & Windows flow: write platform launcher scripts and attempt server startup
+    let (linux_script, win_script) =
+        write_platform_scripts(&root, DEFAULT_PORT).map_err(|e| format!("{e:#}"))?;
+    log_setup(
+        "scripts",
+        60,
+        format!(
+            "Generated platform launch scripts: {} and {}",
+            linux_script.display(),
+            win_script.display()
+        ),
+    );
+    let runtime = detect_runtime(platform, false, &home, &app_home);
+    if runtime.installed {
+        log_setup(
+            "server",
+            85,
+            format!(
+                "Starting local {} server on 127.0.0.1:{DEFAULT_PORT}...",
+                runtime.name
+            ),
+        );
+        let _ = start_server(cfg)?;
+        Ok(())
+    } else {
+        Err(format!(
+            "CLI installed and launcher script created at {}. Install vLLM (`pip install vllm`) or `llama-server` to start local Qwen4 inference.",
+            if platform == "windows" {
+                win_script.display()
+            } else {
+                linux_script.display()
+            }
+        ))
+    }
+}
+
+/// Build the per-tab OpenCode configuration JSON that connects OpenCode to local oMLX Qwen4
+/// while preserving GodTerm MCP tools and optional plan mode.
+pub fn build_opencode_qwen_config(
+    base_url: &str,
+    model_id: &str,
+    plan: bool,
+    mcp_server_json: Option<Value>,
+) -> Value {
+    let api_base = format!("{}/v1", base_url.trim_end_matches('/'));
+    let mut cfg = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "omlx": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "oMLX Local (Qwen4)",
+                "options": {
+                    "baseURL": api_base,
+                    "apiKey": "EMPTY"
+                },
+                "models": {
+                    model_id: {
+                        "name": format!("Qwen4 ({model_id})"),
+                        "tools": true,
+                        "reasoning": true,
+                        "options": {
+                            "temperature": 1.0,
+                            "top_p": 0.95,
+                            "top_k": 20,
+                            "max_tokens": 32768
+                        }
+                    }
+                }
+            }
+        },
+        "model": format!("omlx/{model_id}")
+    });
+    if plan {
+        cfg["default_agent"] = json!("plan");
+    }
+    if let Some(s) = mcp_server_json {
+        cfg["mcp"] = json!({
+            "servers": {
+                "godterm": {
+                    "type": "local",
+                    "command": [s["command"].clone(), "mcp"],
+                    "environment": s["env"].clone(),
+                }
+            }
+        });
+    }
+    cfg
+}
+
+pub fn write_opencode_qwen_config(
+    uid: u64,
+    base_url: &str,
+    model_id: &str,
+    plan: bool,
+    mcp_server_json: Option<Value>,
+) -> anyhow::Result<PathBuf> {
+    let d = crate::config::app_home().join("tab-mcp");
+    std::fs::create_dir_all(&d)?;
+    let p = d.join(format!("opencode-qwen-t{uid}.json"));
+    let cfg = build_opencode_qwen_config(base_url, model_id, plan, mcp_server_json);
+    crate::config::write_private(&p, serde_json::to_string_pretty(&cfg)?)?;
+    Ok(p)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QwenLaunchPlan {
+    pub harness: QwenHarness,
+    pub program: String,
+    pub home_env: &'static str,
+    pub args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+/// Build the exact process launch configuration for a Qwen4 tab under any of the 3 harnesses:
+/// - `QwenHarness::Claude` (default): `claude --model <model>` with `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY=EMPTY`
+/// - `QwenHarness::OpenCode`: `opencode --standalone` with `OPENCODE_CONFIG` + `OPENAI_API_KEY=EMPTY`
+/// - `QwenHarness::QwenCode`: `qwen --model <model>` with `OPENAI_BASE_URL`, `OPENAI_API_KEY=EMPTY`, `OPENAI_MODEL`
+pub fn build_launch_plan(
+    qh: QwenHarness,
+    cfg: &crate::config::Config,
+    base_url: &str,
+    model_id: &str,
+    permission_mode: &str,
+    account_args: &[String],
+    resume_id: Option<&str>,
+    uid: u64,
+    mcp_server_json: Option<Value>,
+) -> QwenLaunchPlan {
+    let base = base_url.trim_end_matches('/');
+    let mut args = vec![];
+    let mut extra_env = vec![];
+
+    match qh {
+        QwenHarness::Claude => {
+            let program = cfg.claude_bin();
+            args.extend(crate::config::permission_args(permission_mode));
+            if !account_args
+                .iter()
+                .any(|a| a == "--model" || a.starts_with("--model="))
+            {
+                args.push("--model".into());
+                args.push(model_id.to_string());
+            }
+            args.extend(account_args.iter().cloned());
+            if let Some(id) = resume_id {
+                args.extend(crate::harness::Harness::Claude.resume_args(id));
+            }
+            extra_env.push(("ANTHROPIC_BASE_URL".into(), base.to_string()));
+            extra_env.push(("ANTHROPIC_API_KEY".into(), "EMPTY".into()));
+            extra_env.push(("ANTHROPIC_MODEL".into(), model_id.to_string()));
+            extra_env.extend(crate::providers::claude::no_reporting_env(
+                crate::harness::Harness::Claude,
+            ));
+            QwenLaunchPlan {
+                harness: qh,
+                program,
+                home_env: "CLAUDE_CONFIG_DIR",
+                args,
+                extra_env,
+            }
+        }
+        QwenHarness::OpenCode => {
+            let program = cfg.harness_bin(crate::harness::Harness::OpenCode);
+            args.push("--standalone".into());
+            args.extend(crate::harness::Harness::OpenCode.permission_args(permission_mode));
+            args.extend(account_args.iter().cloned());
+            if let Some(id) = resume_id {
+                args.extend(crate::harness::Harness::OpenCode.resume_args(id));
+            }
+            let plan = permission_mode == "plan";
+            if let Ok(cfg_path) =
+                write_opencode_qwen_config(uid, base, model_id, plan, mcp_server_json)
+            {
+                extra_env.push((
+                    "OPENCODE_CONFIG".into(),
+                    cfg_path.to_string_lossy().into_owned(),
+                ));
+            }
+            extra_env.push(("OPENAI_BASE_URL".into(), format!("{base}/v1")));
+            extra_env.push(("OPENAI_API_KEY".into(), "EMPTY".into()));
+            QwenLaunchPlan {
+                harness: qh,
+                program,
+                home_env: "",
+                args,
+                extra_env,
+            }
+        }
+        QwenHarness::QwenCode => {
+            let program = cfg.harness_bin(crate::harness::Harness::Qwen);
+            if permission_mode == "bypass" {
+                args.push("-y".into());
+            }
+            if !account_args
+                .iter()
+                .any(|a| a == "--model" || a.starts_with("--model="))
+            {
+                args.push("--model".into());
+                args.push(model_id.to_string());
+            }
+            args.extend(account_args.iter().cloned());
+            if let Some(id) = resume_id {
+                if crate::harness::Harness::safe_session_id(id) {
+                    args.push("--resume".into());
+                    args.push(id.to_string());
+                }
+            }
+            extra_env.push(("OPENAI_BASE_URL".into(), format!("{base}/v1")));
+            extra_env.push(("OPENAI_API_KEY".into(), "EMPTY".into()));
+            extra_env.push(("OPENAI_MODEL".into(), model_id.to_string()));
+            QwenLaunchPlan {
+                harness: qh,
+                program,
+                home_env: "",
+                args,
+                extra_env,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "godterm-qwen4-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn qwen_harness_parsing_and_metadata() {
+        assert_eq!(QwenHarness::of("claude"), QwenHarness::Claude);
+        assert_eq!(QwenHarness::of(""), QwenHarness::Claude);
+        assert_eq!(QwenHarness::of("opencode"), QwenHarness::OpenCode);
+        assert_eq!(QwenHarness::of("qwen_code"), QwenHarness::QwenCode);
+        assert_eq!(QwenHarness::of("qwen-code"), QwenHarness::QwenCode);
+        assert_eq!(QwenHarness::of("qwen"), QwenHarness::QwenCode);
+
+        assert_eq!(QwenHarness::Claude.pill(), "Claude");
+        assert_eq!(QwenHarness::OpenCode.pill(), "OpenCode");
+        assert_eq!(QwenHarness::QwenCode.pill(), "Qwen");
+        assert_eq!(QwenHarness::Claude.account_name(), "qwen-local");
+        assert_eq!(QwenHarness::OpenCode.account_name(), "qwen-opencode");
+        assert_eq!(QwenHarness::QwenCode.account_name(), "qwen-code");
+    }
+
+    #[test]
+    fn launch_plan_claude_harness() {
+        let cfg = crate::config::Config::default();
+        let plan = build_launch_plan(
+            QwenHarness::Claude,
+            &cfg,
+            "http://127.0.0.1:8092",
+            DEFAULT_MODEL_ID,
+            "bypass",
+            &[],
+            Some("sess-123"),
+            42,
+            None,
+        );
+        assert_eq!(plan.harness, QwenHarness::Claude);
+        assert_eq!(plan.home_env, "CLAUDE_CONFIG_DIR");
+        assert!(plan.args.contains(&"--dangerously-skip-permissions".into()));
+        assert!(plan.args.contains(&"--model".into()));
+        assert!(plan.args.contains(&DEFAULT_MODEL_ID.to_string()));
+        assert!(plan.args.contains(&"--resume".into()));
+        assert!(plan.args.contains(&"sess-123".into()));
+        assert!(plan
+            .extra_env
+            .contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:8092".into())));
+        assert!(plan
+            .extra_env
+            .contains(&("ANTHROPIC_API_KEY".into(), "EMPTY".into())));
+        assert!(plan
+            .extra_env
+            .contains(&("ANTHROPIC_MODEL".into(), DEFAULT_MODEL_ID.into())));
+    }
+
+    #[test]
+    fn launch_plan_opencode_harness() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = tmp("oc");
+        crate::config::testing::set_home(&h);
+        let cfg = crate::config::Config::default();
+        let plan = build_launch_plan(
+            QwenHarness::OpenCode,
+            &cfg,
+            "http://127.0.0.1:8092",
+            DEFAULT_MODEL_ID,
+            "bypass",
+            &[],
+            Some("ses_abc"),
+            77,
+            Some(json!({"command": "/usr/local/bin/godterm", "env": {"GODTERM_TAB": "77"}})),
+        );
+        assert_eq!(plan.harness, QwenHarness::OpenCode);
+        assert_eq!(plan.home_env, "");
+        assert_eq!(plan.args[0], "--standalone");
+        assert!(plan.args.contains(&"--auto".into()));
+        assert!(plan.args.contains(&"--session".into()));
+        assert!(plan.args.contains(&"ses_abc".into()));
+        let cfg_env = plan
+            .extra_env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG")
+            .map(|(_, v)| v.clone())
+            .expect("OPENCODE_CONFIG must be set");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_env).unwrap()).unwrap();
+        assert_eq!(
+            parsed["provider"]["omlx"]["options"]["baseURL"],
+            "http://127.0.0.1:8092/v1"
+        );
+        assert_eq!(parsed["model"], format!("omlx/{DEFAULT_MODEL_ID}"));
+        assert_eq!(parsed["mcp"]["servers"]["godterm"]["type"], "local");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn launch_plan_qwen_code_harness() {
+        let cfg = crate::config::Config::default();
+        let plan = build_launch_plan(
+            QwenHarness::QwenCode,
+            &cfg,
+            "http://127.0.0.1:8092",
+            DEFAULT_MODEL_ID,
+            "bypass",
+            &[],
+            None,
+            99,
+            None,
+        );
+        assert_eq!(plan.harness, QwenHarness::QwenCode);
+        assert_eq!(plan.home_env, "");
+        assert!(plan.args.contains(&"-y".into()));
+        assert!(plan.args.contains(&"--model".into()));
+        assert!(plan.args.contains(&DEFAULT_MODEL_ID.to_string()));
+        assert!(plan
+            .extra_env
+            .contains(&("OPENAI_BASE_URL".into(), "http://127.0.0.1:8092/v1".into())));
+        assert!(plan
+            .extra_env
+            .contains(&("OPENAI_API_KEY".into(), "EMPTY".into())));
+        assert!(plan
+            .extra_env
+            .contains(&("OPENAI_MODEL".into(), DEFAULT_MODEL_ID.into())));
+    }
+
+    #[test]
+    fn omlx_settings_and_model_settings_merge_safely() {
+        let d = tmp("omlx");
+        let s_path = d.join(".omlx/settings.json");
+        let m_path = d.join(".omlx/model_settings.json");
+        std::fs::create_dir_all(d.join(".omlx")).unwrap();
+        std::fs::write(
+            &s_path,
+            r#"{"version":"1.0","server":{"host":"127.0.0.1","port":8092,"custom":true},"auth":{"api_key":null}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &m_path,
+            r#"{"version":3,"models":{"OtherModel":{"mtp_enabled":false}}}"#,
+        )
+        .unwrap();
+
+        write_omlx_settings(&s_path, &d.join("models"), 8092).unwrap();
+        write_omlx_model_settings(&m_path, true).unwrap();
+
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(&s_path).unwrap()).unwrap();
+        assert_eq!(s["server"]["custom"], true);
+        assert_eq!(s["server"]["port"], 8092);
+        assert_eq!(resolve_base_url_for(&d), "http://127.0.0.1:8092");
+
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(&m_path).unwrap()).unwrap();
+        assert_eq!(m["models"]["OtherModel"]["mtp_enabled"], false);
+        assert_eq!(m["models"][DEFAULT_MODEL_ID]["trust_remote_code"], true);
+        assert_eq!(m["models"][DEFAULT_MODEL_ID]["mtp_enabled"], true);
+        assert_eq!(m["models"][DEFAULT_MODEL_ID]["qwen4_ple_ssd_offload"], true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linux_and_windows_scripts_generate_cleanly() {
+        let d = tmp("scripts");
+        let (lin, win) = write_platform_scripts(&d, 8092).unwrap();
+        let lin_txt = std::fs::read_to_string(&lin).unwrap();
+        let win_txt = std::fs::read_to_string(&win).unwrap();
+        assert!(lin_txt.contains("vllm serve"));
+        assert!(lin_txt.contains("llama-server"));
+        assert!(lin_txt.contains("8092"));
+        assert!(lin_txt.contains(DEFAULT_LINUX_MODEL_ID));
+        assert!(win_txt.contains("llama-server"));
+        assert!(win_txt.contains("wsl"));
+        assert!(win_txt.contains("8092"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn detects_model_weights_in_candidate_dir() {
+        let d = tmp("model");
+        let mdir = d.join("qwen4/models").join(DEFAULT_MODEL_ID);
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(mdir.join("config.json"), "{}").unwrap();
+        std::fs::write(mdir.join("model-00001.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let st = detect_model(&d, &d.join("app"));
+        assert!(st.installed);
+        assert_eq!(st.id, DEFAULT_MODEL_ID);
+        assert!(st.path.unwrap().contains(DEFAULT_MODEL_ID));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn harness_qwen_enum_and_ensure_account_do_not_affect_claude() {
+        use crate::harness::Harness;
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = tmp("acct");
+        crate::config::testing::set_home(&h);
+
+        assert_eq!(Harness::of("qwen"), Harness::Qwen);
+        assert_eq!(Harness::of("qwen4"), Harness::Qwen);
+        assert_eq!(Harness::Qwen.name(), "qwen");
+        assert_eq!(Harness::Qwen.short_label(), "Qwen4");
+        assert_eq!(Harness::Qwen.label(), "Qwen4");
+        assert_eq!(Harness::Qwen.home_env(), "CLAUDE_CONFIG_DIR");
+        assert_eq!(
+            Harness::Qwen.permission_args("bypass"),
+            vec!["--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            Harness::Qwen.resume_args("abc123"),
+            vec!["--resume", "abc123"]
+        );
+
+        let cfg = crate::config::Config::default();
+        let claude_before = cfg.accounts.len();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(cfg, tx);
+
+        // Provision Claude-harness Qwen4 account
+        let (i1, a1) = app.ensure_qwen4_account(QwenHarness::Claude).unwrap();
+        assert_eq!(a1.name, "qwen-local");
+        assert_eq!(a1.harness(), Harness::Qwen);
+        assert_eq!(a1.qwen_harness(), QwenHarness::Claude);
+        assert!(app.accounts[i1].login.can_start());
+
+        // Calling again is idempotent
+        let (i1_again, _) = app.ensure_qwen4_account(QwenHarness::Claude).unwrap();
+        assert_eq!(i1, i1_again);
+
+        // Provision OpenCode & Qwen Code accounts cleanly alongside
+        let (i2, a2) = app.ensure_qwen4_account(QwenHarness::OpenCode).unwrap();
+        assert_eq!(a2.name, "qwen-opencode");
+        assert_eq!(a2.qwen_harness(), QwenHarness::OpenCode);
+        assert!(app.accounts[i2].login.can_start());
+
+        let (i3, a3) = app.ensure_qwen4_account(QwenHarness::QwenCode).unwrap();
+        assert_eq!(a3.name, "qwen-code");
+        assert_eq!(a3.qwen_harness(), QwenHarness::QwenCode);
+        assert!(app.accounts[i3].login.can_start());
+
+        // Existing Claude accounts are completely intact
+        assert_eq!(app.cfg.accounts.len(), claude_before + 3);
+        for i in 0..claude_before {
+            assert_eq!(app.cfg.accounts[i].harness(), Harness::Claude);
+            assert!(app.cfg.accounts[i].qwen_harness.is_none());
+        }
+
+        // Control endpoint qwen4_ensure_account & qwen4_status work end-to-end
+        let r = app.control_call("qwen4_ensure_account", &json!({"harness": "claude"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["name"], "qwen-local");
+        assert_eq!(r["result"]["qwen_harness"], "claude");
+
+        let st = app.control_call("qwen4_status", &json!({}));
+        assert_eq!(st["ok"], true, "{st}");
+        assert!(st["result"]["harnesses"]["claude"].is_object());
+        assert!(st["result"]["harnesses"]["opencode"].is_object());
+        assert!(st["result"]["harnesses"]["qwen_code"].is_object());
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_macos_omlx_status_verification() {
+        let real_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let app_tmp = tmp("live-check");
+        let cfg = crate::config::Config::default();
+        let url = resolve_base_url_for(&real_home);
+        let rt = detect_runtime("macos", true, &real_home, &app_tmp);
+        let mdl = detect_model(&real_home, &app_tmp);
+        let srv = probe_server(&url);
+        let claude = find_cli_bin(QwenHarness::Claude, &cfg, &real_home);
+        let opencode = find_cli_bin(QwenHarness::OpenCode, &cfg, &real_home);
+        let qwen_code = find_cli_bin(QwenHarness::QwenCode, &cfg, &real_home);
+        let ready = claude.is_some() && srv.running && srv.has_qwen4;
+        println!(
+            "LIVE_MACOS_QWEN4_STATUS: ready={ready} url={url} runtime={rt:?} model={mdl:?} server={srv:?} claude={claude:?} opencode={opencode:?} qwen_code={qwen_code:?}"
+        );
+        assert!(claude.is_some(), "claude CLI must be installed");
+        assert!(opencode.is_some(), "opencode CLI must be installed");
+        assert!(rt.installed, "omlx runtime must be installed");
+        assert!(mdl.installed, "Qwen4 model weights must be installed");
+        assert!(srv.running, "oMLX server must be running at {url}");
+        assert!(srv.has_qwen4, "oMLX server must report Qwen4 model");
+        assert!(ready, "Qwen4 status must report ready == true");
+        let _ = std::fs::remove_dir_all(&app_tmp);
+    }
+}

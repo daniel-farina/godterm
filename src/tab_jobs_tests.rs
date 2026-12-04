@@ -859,7 +859,79 @@ fn the_hint_says_how_to_drive_the_browser_safely() {
         "tab borrow",
         "blocked CDP access",
         "--help",
+        "list_sibling_tabs",
+        "send_tab_message",
+        "read_sibling_tab",
     ] {
         assert!(HINT.contains(want), "hint lacks {want}");
     }
+}
+
+#[test]
+fn cross_tab_list_send_and_read_work_with_guardrails() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, home, ua, ub) = two_tabs("cross_tab");
+
+    // 1. list_sibling_tabs shows tabs and marks is_self properly
+    let list = tab_call(&mut app, ua, "list_sibling_tabs", json!({}));
+    assert_eq!(list["ok"], json!(true), "{list}");
+    let tabs = list["result"]["tabs"].as_array().unwrap();
+    assert!(tabs
+        .iter()
+        .any(|t| t["id"] == json!(tab_id(ua)) && t["is_self"] == json!(true)));
+    assert!(tabs
+        .iter()
+        .any(|t| t["id"] == json!(tab_id(ub)) && t["is_self"] == json!(false)));
+
+    // Filter works
+    let filtered = tab_call(&mut app, ua, "list_sibling_tabs", json!({"filter": "web"}));
+    assert_eq!(filtered["result"]["tabs"].as_array().unwrap().len(), 1);
+
+    // 2. Self-send is blocked
+    let self_err = tab_call(
+        &mut app,
+        ua,
+        "send_tab_message",
+        json!({"target": tab_id(ua), "message": "hello self"}),
+    );
+    assert_eq!(self_err["ok"], json!(false), "{self_err}");
+    assert!(self_err["error"].as_str().unwrap().contains("own tab"));
+
+    // 3. Sending to sibling tab by name succeeds and queues a delivery with provenance
+    let sent = tab_call(
+        &mut app,
+        ua,
+        "send_tab_message",
+        json!({"target": "web", "message": "What time is it?"}),
+    );
+    assert_eq!(sent["ok"], json!(true), "{sent}");
+    assert_eq!(sent["result"]["target"], json!(tab_id(ub)));
+    let did = sent["result"]["delivery_id"].as_u64().unwrap();
+    let del = app.deliveries.iter().find(|d| d.id == did).unwrap();
+    assert!(del.text.contains("billing"), "{}", del.text);
+    assert!(del.text.contains(&tab_id(ua)), "{}", del.text);
+    assert!(del.text.contains("What time is it?"), "{}", del.text);
+
+    // 4. read_sibling_tab returns sibling metadata and state
+    let read = tab_call(
+        &mut app,
+        ua,
+        "read_sibling_tab",
+        json!({"target": tab_id(ub), "turns": 2}),
+    );
+    assert_eq!(read["ok"], json!(true), "{read}");
+    assert_eq!(read["result"]["name"], json!("web"));
+
+    // 5. Disabling setting blocks send_tab_message and read_sibling_tab
+    app.cfg.tabs.cross_tab_messaging = false;
+    let blocked = tab_call(
+        &mut app,
+        ua,
+        "send_tab_message",
+        json!({"target": "web", "message": "blocked"}),
+    );
+    assert_eq!(blocked["ok"], json!(false), "{blocked}");
+    assert!(blocked["error"].as_str().unwrap().contains("disabled"));
+
+    let _ = std::fs::remove_dir_all(home);
 }

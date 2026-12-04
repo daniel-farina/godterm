@@ -50,9 +50,15 @@ impl App {
             .filter(|m| m.same_harness && m.disabled.is_none())
             .filter_map(|m| {
                 let l = self.binding_left(m.account)?.left_pct;
-                (l > min.max(2.0)).then_some((m.account, l))
+                let score = self.account_forecast(m.account).headroom_score;
+                (l > min.max(2.0)).then_some((m.account, l, score))
             })
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .map(|(a, l, _)| (a, l))
     }
 
     fn out_reason(&self, a: usize, from_output: bool) -> Option<String> {

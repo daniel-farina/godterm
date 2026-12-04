@@ -1023,7 +1023,10 @@ impl crate::app::App {
             uid,
             bin,
             also,
-            links: self.cfg.browser.links.clone(),
+            links: {
+                let connected = self.browser_connected().unwrap_or_default();
+                self.effective_browser_links(&profiles, &connected)
+            },
             enabled_profiles: profiles
                 .iter()
                 .filter(|p| ext_state(p) == ExtState::Enabled)

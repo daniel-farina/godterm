@@ -1,0 +1,388 @@
+import { h, esc, store, toast, icon, idOf } from './util.js';
+import { tool } from './conn.js';
+import { S } from './state.js';
+import { openSheet, closeSheet } from './sheet.js';
+import { panes } from './term.js';
+import { HCOLOR, hlogo, qwenPillMeta } from './avatar.js';
+
+export const QWEN_HARNESSES = [
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    pill: 'Claude',
+    logo: 'claude',
+    color: HCOLOR.claude,
+    badge: 'Default',
+    desc: 'Anthropic /v1/messages · adaptive thinking · MCP & resume',
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    pill: 'OpenCode',
+    logo: 'opencode',
+    color: HCOLOR.opencode,
+    badge: '',
+    desc: 'OpenAI-compatible /v1 · isolated per-tab oMLX config',
+  },
+  {
+    id: 'qwen_code',
+    name: 'Qwen Code',
+    pill: 'Qwen',
+    logo: 'qwen',
+    color: HCOLOR.qwen,
+    badge: '',
+    desc: 'Alibaba native Qwen4 CLI (@qwen-code/qwen-code)',
+  },
+];
+
+export function activeQwenHarness() {
+  const openQwen = (S.tabs || []).find((t) => (t.harness || S.accounts.find((a) => a.account === t.account)?.harness) === 'qwen');
+  if (openQwen?.qwen_harness) return openQwen.qwen_harness;
+  return store.get('qwen.harness', 'claude') || 'claude';
+}
+
+export function setActiveQwenHarness(qh) {
+  store.set('qwen.harness', qh || 'claude');
+}
+
+export async function fetchQwen4Status(harness = null) {
+  const args = harness ? { harness } : {};
+  const r = await tool('qwen4_status', args, 20000);
+  if (r.ok === false || r.error) {
+    return { ok: false, error: r.error || r.result?.error || 'Could not check Qwen4 status' };
+  }
+  return { ok: true, data: r.result || r };
+}
+
+export async function launchQwen4Tab({ harness = 'claude', dir = '', name = '', prompt = '', worktree = false, worktree_branch = '' } = {}) {
+  setActiveQwenHarness(harness);
+  const ensured = await tool('qwen4_ensure_account', { harness }, 25000);
+  if (ensured.ok === false || ensured.error) {
+    toast(ensured.error || ensured.result?.error || 'Could not prepare Qwen4 account', 'error');
+    return null;
+  }
+  const res = ensured.result || ensured;
+  const account = res.account;
+  if (!account) {
+    toast('Qwen4 account could not be provisioned', 'error');
+    return null;
+  }
+  const args = { account };
+  if (dir.trim()) args.dir = dir.trim();
+  if (name.trim()) args.name = name.trim();
+  if (worktree) {
+    args.worktree = true;
+    if (worktree_branch.trim()) args.worktree_branch = worktree_branch.trim();
+  }
+  if (prompt.trim()) args.prompt = prompt.trim();
+  toast(`Opening Qwen4 (${qwenPillMeta(harness).label}) tab...`, 'info');
+  const opened = await tool('open_tab', args, 60000);
+  if (opened.ok === false || opened.error) {
+    toast(opened.error || opened.result?.error || 'Could not open Qwen4 tab', 'error');
+    return opened;
+  }
+  const tid = opened?.result?.tab || opened?.result?.tab_id || opened?.result?.tabs?.[0];
+  if (tid) setTimeout(() => panes.show(idOf(tid)), 300);
+  toast(opened?.result?.say || `Opened Qwen4 (${qwenPillMeta(harness).label})`, 'ok');
+  return opened;
+}
+
+function checkRow(ok, warn, label, detail) {
+  const cls = ok ? 'ok' : warn ? 'warn' : 'bad';
+  const mark = ok ? '✓' : warn ? '•' : '✕';
+  return h('div.qw-chk', {},
+    h('span.qw-chk-ic.' + cls, {}, mark),
+    h('div.qw-chk-body', {},
+      h('b', {}, label),
+      detail ? h('small', {}, detail) : null));
+}
+
+export function renderQwen4Panel({
+  container,
+  initialHarness = null,
+  onHarnessChange = null,
+  onReadyChange = null,
+  compact = false,
+} = {}) {
+  let sel = initialHarness || activeQwenHarness();
+  let status = null;
+  let loading = true;
+  let busyAction = '';
+  let errText = '';
+  let pollTimer = null;
+  let showXplat = false;
+
+  const stopPoll = () => {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  };
+
+  const isHarnessInstalled = (st, hId) => !!st?.harnesses?.[hId]?.installed;
+  const isReadyFor = (st, hId) => !!(st?.ready_by_harness?.[hId] ?? (isHarnessInstalled(st, hId) && st?.server?.running && st?.server?.has_qwen4));
+
+  const notifyReady = () => {
+    if (onReadyChange) onReadyChange({ ready: isReadyFor(status, sel), harness: sel, status });
+  };
+
+  const schedulePoll = () => {
+    stopPoll();
+    if (!container.isConnected) return;
+    if (status?.setup_job?.running) {
+      pollTimer = setTimeout(async () => {
+        if (!container.isConnected) return;
+        await refresh(false);
+      }, 1400);
+    }
+  };
+
+  const refresh = async (showSpin = false) => {
+    if (showSpin) { loading = true; paint(); }
+    const r = await fetchQwen4Status(null);
+    if (!container.isConnected) return;
+    loading = false;
+    if (!r.ok) {
+      errText = r.error || 'Failed to query Qwen4 status';
+      paint();
+      notifyReady();
+      return;
+    }
+    errText = '';
+    status = r.data;
+    paint();
+    notifyReady();
+    schedulePoll();
+  };
+
+  const startServer = async () => {
+    busyAction = 'Starting local Qwen4 server...';
+    paint();
+    const r = await tool('qwen4_start', {}, 60000);
+    busyAction = '';
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Could not start Qwen4 server', 'error');
+    } else {
+      status = r.result || r;
+      if (status?.server?.running) toast('Qwen4 server started', 'ok');
+      else toast('Server launch triggered; warming up...', 'info');
+    }
+    await refresh(false);
+  };
+
+  const runInstall = async (onlyCli = false) => {
+    busyAction = onlyCli ? `Installing ${qwenPillMeta(sel).label} CLI...` : 'Starting 1-click Qwen4 setup...';
+    paint();
+    const r = await tool('qwen4_install', { harness: sel, only_cli: onlyCli }, 30000);
+    busyAction = '';
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Install did not start', 'error');
+    } else {
+      status = r.result || r;
+      toast(onlyCli ? `Installing ${qwenPillMeta(sel).label}...` : 'Qwen4 setup started', 'info');
+    }
+    paint();
+    notifyReady();
+    schedulePoll();
+  };
+
+  const paint = () => {
+    if (!container) return;
+    const kids = [];
+
+    // 1. Harness selector
+    kids.push(h('div.qw-sec', {},
+      h('div.qw-shead', {},
+        h('span.qw-lbl', {}, 'Coding Harness for Qwen4'),
+        h('button.qw-ref', { type: 'button', onclick: () => refresh(true), title: 'Re-check Qwen4 requirements' }, loading ? 'Checking...' : '↻ Refresh')),
+      h('div.qw-hgrid', {}, QWEN_HARNESSES.map((m) => {
+        const inst = status ? isHarnessInstalled(status, m.id) : null;
+        const on = sel === m.id;
+        return h('button.qw-hcard' + (on ? '.on' : ''), {
+          type: 'button',
+          style: `--hc:${m.color}`,
+          onclick: () => {
+            sel = m.id;
+            setActiveQwenHarness(sel);
+            if (onHarnessChange) onHarnessChange(sel);
+            paint();
+            notifyReady();
+          },
+        },
+        h('span.qw-hic', { html: hlogo(m.logo) }),
+        h('span.qw-htxt', {},
+          h('span.qw-hname', {},
+            h('b', {}, m.name),
+            m.badge ? h('span.qw-tag', {}, m.badge) : null),
+          h('small', {}, inst === true ? 'Installed' : inst === false ? 'Not installed' : 'Checking...')));
+      }))));
+
+    if (loading && !status) {
+      kids.push(h('div.qw-banner.info', {}, 'Checking local Qwen4 runtime, model weights, and CLI harnesses...'));
+      container.replaceChildren(...kids);
+      return;
+    }
+
+    if (errText && !status) {
+      kids.push(h('div.qw-banner.bad', {}, errText));
+      container.replaceChildren(...kids);
+      return;
+    }
+
+    const st = status || {};
+    const hInfo = st.harnesses?.[sel] || { name: qwenPillMeta(sel).label, installed: false, install_cmd: '' };
+    const srv = st.server || {};
+    const rt = st.runtime || {};
+    const mdl = st.model || {};
+    const job = st.setup_job || {};
+    const ready = isReadyFor(st, sel);
+    const serverUpWithModel = !!(srv.running && srv.has_qwen4);
+    const canStartOnly = !!(hInfo.installed && st.server_can_start);
+    const onlyCliMissing = !!(serverUpWithModel && !hInfo.installed);
+
+    // 2. Status summary banner
+    const activeModel = srv.active_model || mdl.id || 'Qwen4-35B-A3B-oQ6e-mtp';
+    const urlShort = String(srv.url || 'http://127.0.0.1:8092').replace(/^https?:\/\//, '');
+    if (ready) {
+      kids.push(h('div.qw-banner.ok', {},
+        h('span.qw-bdot.ok'),
+        h('div.qw-btxt', {},
+          h('b', {}, `Ready · ${rt.name || 'oMLX'} · ${urlShort} · ${activeModel}`),
+          h('small', {}, `${st.gpu || st.platform || 'Local'}${st.ram_gb ? ` · ${st.ram_gb} GB RAM` : ''} · ${hInfo.name} harness`))));
+    } else if (busyAction) {
+      kids.push(h('div.qw-banner.info', {}, h('span.qw-bdot.warn'), h('div.qw-btxt', {}, h('b', {}, busyAction))));
+    } else if (job.running) {
+      kids.push(h('div.qw-banner.info', {},
+        h('span.qw-bdot.warn'),
+        h('div.qw-btxt', {},
+          h('b', {}, `Installing & configuring Qwen4 (${job.progress_pct || 0}%)...`),
+          h('small', {}, `Stage: ${job.stage || 'working'}`))));
+    } else if (canStartOnly) {
+      kids.push(h('div.qw-banner.warn', {},
+        h('span.qw-bdot.warn'),
+        h('div.qw-btxt', {},
+          h('b', {}, `Qwen4 installed — local server is stopped`),
+          h('small', {}, `${rt.name || 'oMLX'} & ${mdl.id} are ready on disk`)),
+        h('button.btn.sm.pri', { type: 'button', onclick: startServer }, 'Start Qwen4 Server')));
+    } else if (onlyCliMissing) {
+      kids.push(h('div.qw-banner.warn', {},
+        h('span.qw-bdot.warn'),
+        h('div.qw-btxt', {},
+          h('b', {}, `${hInfo.name} CLI is not installed`),
+          h('small', {}, `oMLX server is already live at ${urlShort} with ${activeModel}`)),
+        h('button.btn.sm.pri', { type: 'button', onclick: () => runInstall(true) }, `Install ${hInfo.name}`)));
+    } else {
+      kids.push(h('div.qw-banner.warn', {},
+        h('span.qw-bdot.warn'),
+        h('div.qw-btxt', {},
+          h('b', {}, 'Local Qwen4 setup needed'),
+          h('small', {}, `${st.platform === 'macos' && st.apple_silicon ? 'Apple Silicon 1-click oMLX setup available' : `${st.platform || 'Cross-platform'} local server setup`}`)),
+        h('button.btn.sm.pri', { type: 'button', onclick: () => runInstall(false) }, '1-Click Install & Configure')));
+    }
+
+    // 3. Checklist (always shown if not ready or not compact)
+    if (!ready || !compact) {
+      const hwLabel = `${st.platform === 'macos' ? 'macOS' : st.platform === 'windows' ? 'Windows' : 'Linux'} (${st.arch || '?'})${st.ram_gb ? ` · ${st.ram_gb} GB RAM` : ''}`;
+      const hwDetail = [st.gpu, st.recommended_ple_offload ? 'SSD PLE offload recommended (<64 GB)' : ''].filter(Boolean).join(' · ');
+      kids.push(h('div.qw-chks', {},
+        checkRow(true, false, `Hardware: ${hwLabel}`, hwDetail),
+        checkRow(hInfo.installed, false, `${hInfo.name} CLI`, hInfo.installed ? hInfo.path : `Missing — ${hInfo.install_cmd}`),
+        checkRow(rt.installed, false, `Local Runtime (${rt.name || 'omlx'})`, rt.installed ? rt.path : 'Not installed yet'),
+        checkRow(mdl.installed, false, `Model Weights (${mdl.id || 'Qwen4-35B-A3B-oQ6e-mtp'})`,
+          mdl.installed ? `${mdl.path}${mdl.size_gb ? ` (${mdl.size_gb} GB)` : ''}` : 'Not downloaded yet (~48.7 GB MLX oQ6e-mtp)'),
+        checkRow(serverUpWithModel, srv.running && !srv.has_qwen4, `Local Server (${srv.url || 'http://127.0.0.1:8092'})`,
+          serverUpWithModel ? `Online · ${(srv.models || []).length} model(s) · ${activeModel}`
+            : srv.running ? 'Running, but Qwen4 model not loaded yet'
+              : 'Stopped')));
+    }
+
+    // 4. Live setup log output (when running or recently finished)
+    if (job.running || (job.logs && job.logs.length > 0 && (job.error || !ready))) {
+      const logBox = h('pre.qw-log', {}, (job.logs || []).join('\n'));
+      kids.push(h('div.qw-job', {},
+        h('div.qw-jbar', {}, h('i', { style: `width:${Math.max(4, Math.min(100, job.progress_pct || 0))}%` })),
+        logBox));
+      setTimeout(() => { logBox.scrollTop = logBox.scrollHeight; }, 10);
+    }
+
+    // 5. Cross-platform notes (always shown on Linux/Windows, expandable on macOS)
+    const isNonMac = st.platform && st.platform !== 'macos';
+    if (isNonMac || !compact) {
+      const toggle = !isNonMac ? h('button.qw-xbtn', { type: 'button', onclick: () => { showXplat = !showXplat; paint(); } },
+        showXplat ? 'Hide Linux / Windows server details ▴' : 'Linux & Windows server setup ▾') : null;
+      const details = (isNonMac || showXplat) ? h('div.qw-xplat', {},
+        h('div.qw-xrow', {}, h('b', {}, 'Linux (CUDA / ROCm / CPU)'),
+          h('code', {}, '~/.godterm/qwen4/start-linux.sh'),
+          h('small', {}, 'Uses `vllm serve Qwen/Qwen4-35B-A3B --port 8092` on NVIDIA/ROCm or `llama-server` on CPU.')),
+        h('div.qw-xrow', {}, h('b', {}, 'Windows (CUDA / WSL2)'),
+          h('code', {}, '~/.godterm/qwen4/start-windows.ps1'),
+          h('small', {}, 'Uses `llama-server` (CUDA) or WSL2 + vLLM on 127.0.0.1:8092.'))) : null;
+      if (toggle || details) kids.push(h('div.qw-xwrap', {}, toggle, details));
+    }
+
+    container.replaceChildren(...kids);
+  };
+
+  paint();
+  refresh(false);
+
+  return {
+    getHarness: () => sel,
+    setHarness: (next) => { sel = next; setActiveQwenHarness(sel); paint(); notifyReady(); },
+    isReady: () => isReadyFor(status, sel),
+    refresh,
+    destroy: stopPoll,
+  };
+}
+
+export function qwen4Sheet(presetHarness = null, presetDir = null) {
+  const panelHost = h('div.qw-host');
+  const dir = h('input', { type: 'text', value: presetDir || store.get('newtab.dir', '') || '', placeholder: '~/project (optional)', autocapitalize: 'off', spellcheck: 'false' });
+  const name = h('input', { type: 'text', placeholder: 'Optional tab title' });
+  const prompt = h('textarea.f', { rows: 2, placeholder: 'Optional first prompt (Cmd+Enter to launch)' });
+  const launchBtn = h('button.btn.pri', { type: 'button', disabled: true }, 'Launch Qwen4 tab');
+
+  let ctl = null;
+  const doLaunch = async () => {
+    const qh = ctl ? ctl.getHarness() : (presetHarness || 'claude');
+    if (dir.value.trim()) store.set('newtab.dir', dir.value.trim());
+    closeSheet();
+    await launchQwen4Tab({
+      harness: qh,
+      dir: dir.value,
+      name: name.value,
+      prompt: prompt.value,
+    });
+  };
+  launchBtn.onclick = doLaunch;
+  prompt.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !launchBtn.disabled) { e.preventDefault(); doLaunch(); } });
+  dir.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !launchBtn.disabled) { e.preventDefault(); doLaunch(); } });
+
+  ctl = renderQwen4Panel({
+    container: panelHost,
+    initialHarness: presetHarness || activeQwenHarness(),
+    onReadyChange: ({ ready, harness }) => {
+      launchBtn.disabled = !ready;
+      launchBtn.textContent = `Launch Qwen4 (${qwenPillMeta(harness).label})`;
+    },
+    compact: false,
+  });
+
+  openSheet({
+    kind: 'qwen4',
+    tall: true,
+    wide: true,
+    onClose: () => ctl?.destroy?.(),
+  },
+  h('div.sh-title', {},
+    h('span', { style: 'display:inline-flex;align-items:center;gap:8px' },
+      h('span', { style: `width:22px;height:22px;display:inline-grid;place-items:center;color:${HCOLOR.qwen}`, html: hlogo('qwen') }),
+      'Qwen4 Local'),
+    h('button.ib', { 'aria-label': 'Close', title: 'Close', onclick: closeSheet, html: icon('x') })),
+  h('div.qw-sheet', {},
+    panelHost,
+    h('div.nt-grid2', {},
+      h('label.field', {}, 'Project folder', dir),
+      h('label.field', {}, 'Tab name (optional)', name)),
+    h('label.field', {}, 'First prompt (optional)', prompt),
+    h('div.acts', {},
+      h('button.btn', { type: 'button', onclick: closeSheet }, 'Close'),
+      launchBtn)));
+}

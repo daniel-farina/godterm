@@ -119,10 +119,9 @@ impl App {
             {
                 let old_want = self.cfg.assistant.account.trim();
                 let fits_new = eff_h.is_some_and(|h| {
-                    self.cfg
-                        .accounts
-                        .iter()
-                        .any(|ac| (ac.name == old_want || ac.display() == old_want) && ac.harness() == h)
+                    self.cfg.accounts.iter().any(|ac| {
+                        (ac.name == old_want || ac.display() == old_want) && ac.harness() == h
+                    })
                 });
                 if !fits_new {
                     write("assistant.account", "best");

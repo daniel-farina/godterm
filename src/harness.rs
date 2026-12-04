@@ -13,6 +13,7 @@ pub enum Harness {
     Cursor,
     Antigravity,
     OpenCode,
+    Qwen,
 }
 
 pub const NAMES: &[&str] = &[
@@ -22,6 +23,7 @@ pub const NAMES: &[&str] = &[
     "cursor",
     "antigravity",
     "opencode",
+    "qwen",
 ];
 pub const ALL: &[Harness] = &[
     Harness::Claude,
@@ -30,6 +32,7 @@ pub const ALL: &[Harness] = &[
     Harness::Cursor,
     Harness::Antigravity,
     Harness::OpenCode,
+    Harness::Qwen,
 ];
 
 impl Harness {
@@ -40,6 +43,7 @@ impl Harness {
             "cursor" | "cursor-agent" => Harness::Cursor,
             "antigravity" | "agy" => Harness::Antigravity,
             "opencode" => Harness::OpenCode,
+            "qwen" | "qwen4" => Harness::Qwen,
             _ => Harness::Claude,
         }
     }
@@ -52,12 +56,13 @@ impl Harness {
             Harness::Cursor => "cursor",
             Harness::Antigravity => "antigravity",
             Harness::OpenCode => "opencode",
+            Harness::Qwen => "qwen",
         }
     }
 
     pub fn home_env(self) -> &'static str {
         match self {
-            Harness::Claude => "CLAUDE_CONFIG_DIR",
+            Harness::Claude | Harness::Qwen => "CLAUDE_CONFIG_DIR",
             Harness::Grok => "GROK_HOME",
             Harness::Codex => "CODEX_HOME",
             Harness::Antigravity | Harness::Cursor if cfg!(unix) => "HOME",
@@ -127,12 +132,20 @@ impl Harness {
                     "opencode".into()
                 }
             }
+            Harness::Qwen => {
+                let local = crate::config::home_dir().join(".local/bin/qwen");
+                if crate::deps::which("qwen").is_none() && local.exists() {
+                    local.to_string_lossy().into_owned()
+                } else {
+                    "qwen".into()
+                }
+            }
         }
     }
 
     pub fn permission_args(self, mode: &str) -> Vec<String> {
         match self {
-            Harness::Claude => crate::config::permission_args(mode),
+            Harness::Claude | Harness::Qwen => crate::config::permission_args(mode),
             Harness::Grok => {
                 let m = match mode {
                     "bypass" => return vec!["--always-approve".into()],
@@ -193,7 +206,7 @@ impl Harness {
             return vec![];
         }
         match self {
-            Harness::Claude => vec!["--resume".into(), id.into()],
+            Harness::Claude | Harness::Qwen => vec!["--resume".into(), id.into()],
             Harness::Grok => vec!["--resume".into(), id.into()],
             Harness::Codex => vec!["resume".into(), id.into()],
             Harness::Cursor => vec!["--resume".into(), id.into()],
@@ -208,7 +221,8 @@ impl Harness {
             | Harness::Codex
             | Harness::Cursor
             | Harness::Antigravity
-            | Harness::OpenCode => vec![],
+            | Harness::OpenCode
+            | Harness::Qwen => vec![],
             Harness::Grok => vec![
                 "--leader-socket".into(),
                 home.join("leader.sock").to_string_lossy().into_owned(),
@@ -218,7 +232,7 @@ impl Harness {
 
     pub fn login_args(self) -> Option<Vec<String>> {
         match self {
-            Harness::Claude => None,
+            Harness::Claude | Harness::Qwen => None,
             Harness::Grok => Some(vec!["login".into()]),
             Harness::Codex | Harness::Cursor => Some(vec!["login".into()]),
             Harness::OpenCode => Some(vec!["auth".into(), "login".into()]),
@@ -242,6 +256,7 @@ impl Harness {
             Harness::Cursor => crate::config::home_dir().join(".cursor"),
             Harness::Antigravity => crate::config::home_dir().join(".gemini/antigravity-cli"),
             Harness::OpenCode => crate::config::home_dir().join(".config/opencode"),
+            Harness::Qwen => crate::qwen4::qwen_root(),
         }
     }
 
@@ -253,6 +268,7 @@ impl Harness {
             Self::Cursor => "Cursor",
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
+            Self::Qwen => "Qwen4",
         }
     }
 
@@ -264,6 +280,7 @@ impl Harness {
             Self::Cursor => "Cursor CLI",
             Self::Antigravity => "Antigravity CLI",
             Self::OpenCode => "OpenCode",
+            Self::Qwen => "Qwen4",
         }
     }
 
@@ -275,6 +292,7 @@ impl Harness {
             Self::Cursor => "cursor_bin",
             Self::Antigravity => "antigravity_bin",
             Self::OpenCode => "opencode_bin",
+            Self::Qwen => "qwen_bin",
         }
     }
 

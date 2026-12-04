@@ -108,10 +108,49 @@ pub fn live() -> (PathBuf, Source) {
     (p, s)
 }
 
+/// Returns the enclosing GodTerm data root when `p` sits inside one of its
+/// account sandboxes (e.g. `~/.godterm/accounts/account-8/.godterm`).
+/// Harnesses like Antigravity and Cursor run with `HOME` pointed at an account
+/// folder, so invoking `godterm` from inside such a tab without resetting
+/// `HOME` or setting `GODTERM_HOME` would otherwise boot a nested instance with
+/// its own web-token and steal the web port.
+pub fn nested_account_root(p: &Path) -> Option<PathBuf> {
+    let norm = normalize(p);
+    for anc in norm.ancestors() {
+        let Some(parent) = anc.parent() else { continue };
+        if parent.file_name().and_then(|n| n.to_str()) != Some("accounts") {
+            continue;
+        }
+        let Some(root) = parent.parent() else {
+            continue;
+        };
+        let looks_like_root = matches!(
+            root.file_name().and_then(|n| n.to_str()),
+            Some(".godterm" | ".godterm-demo" | ".claudego")
+        ) || root.join("config.toml").is_file()
+            || root.join("godterm.lock").is_file()
+            || root.join("state.json").is_file();
+        if looks_like_root {
+            return Some(root.to_path_buf());
+        }
+    }
+    None
+}
+
 pub fn validate(p: &Path) -> Result<()> {
     use crate::platform::DirBuilderExt;
     if let Err(e) = crate::guard::resolve_outside_vault(p) {
         bail!("{e}");
+    }
+    if let Some(root) = nested_account_root(p) {
+        bail!(
+            "refusing to use data path ({}) inside a GodTerm account folder (enclosing root: {}); \
+             this shell has HOME pointed at an account sandbox. Reset HOME to the real user home \
+             (or set GODTERM_HOME={}) or relaunch GodTerm.app instead",
+            p.display(),
+            root.display(),
+            root.display(),
+        );
     }
     if p.exists() && !p.is_dir() {
         bail!("{} is a file, not a folder", p.display());
@@ -415,6 +454,40 @@ mod tests {
         assert!(e.contains("private vault"), "{e}");
         assert!(!v.exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nested_account_home_is_refused() {
+        let r = tmp("nested-acct");
+        let root = r.join(".godterm");
+        let acct = root.join("accounts/account-8");
+        std::fs::create_dir_all(&acct).unwrap();
+
+        let nested = acct.join(".godterm");
+        assert_eq!(
+            nested_account_root(&nested).as_deref(),
+            Some(root.as_path())
+        );
+        let e = validate(&nested).unwrap_err().to_string();
+        assert!(e.contains("GodTerm account folder"), "{e}");
+        assert!(!nested.exists(), "must not create nested .godterm dir");
+
+        // Also catch custom (non-.godterm) data roots that have config.toml.
+        let custom = r.join("custom-data");
+        std::fs::create_dir_all(custom.join("accounts/slot1")).unwrap();
+        std::fs::write(custom.join("config.toml"), "").unwrap();
+        let custom_nested = custom.join("accounts/slot1/.godterm");
+        assert_eq!(
+            nested_account_root(&custom_nested).as_deref(),
+            Some(custom.as_path())
+        );
+        assert!(validate(&custom_nested).is_err());
+
+        // Normal roots are allowed.
+        assert_eq!(nested_account_root(&root), None);
+        assert!(validate(&root).is_ok());
+
+        let _ = std::fs::remove_dir_all(&r);
     }
 
     #[test]

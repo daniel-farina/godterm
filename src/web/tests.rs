@@ -416,6 +416,7 @@ fn shell_tab(steps: &[&str], rows: u16, cols: u16) -> (Pane, std::sync::mpsc::Re
             type_when_idle: None,
             extra_env: vec![],
             harness: crate::harness::Harness::Claude,
+            qwen_harness: None,
         },
         tx,
     )
@@ -569,6 +570,7 @@ fn a_resize_sends_its_size_and_a_respawn_a_new_snapshot() {
             type_when_idle: None,
             extra_env: vec![],
             harness: crate::harness::Harness::Claude,
+            qwen_harness: None,
         },
         tx,
     )
@@ -2618,7 +2620,8 @@ fn empty_fallback_tabs_are_marked_placeholder_and_close_without_confirm() {
     let tabs = state["tabs"].as_array().unwrap();
     assert!(!tabs.is_empty());
     assert!(
-        tabs.iter().all(|t| t["placeholder"] == serde_json::json!(true)),
+        tabs.iter()
+            .all(|t| t["placeholder"] == serde_json::json!(true)),
         "fresh untouched slots should be marked placeholder: {tabs:?}"
     );
 
@@ -2653,4 +2656,89 @@ fn empty_fallback_tabs_are_marked_placeholder_and_close_without_confirm() {
         .unwrap();
     assert_eq!(repl["placeholder"], serde_json::json!(true));
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn js_module_imports_resolve_against_embedded_exports() {
+    use std::collections::{HashMap, HashSet};
+    let table = assets::Table::embedded();
+    let mut exports: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut sources: Vec<(String, String)> = Vec::new();
+
+    for path in table.paths() {
+        if !path.starts_with("/js/") || !path.ends_with(".js") {
+            continue;
+        }
+        let src = String::from_utf8(table.find(path).unwrap().bytes.to_vec()).unwrap();
+        let mut ex = HashSet::new();
+        for line in src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("export ") {
+                let rest = rest.strip_prefix("async ").unwrap_or(rest);
+                for kw in ["function ", "const ", "let ", "var ", "class "] {
+                    if let Some(after) = rest.strip_prefix(kw) {
+                        let name: String = after
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                            .collect();
+                        if !name.is_empty() {
+                            ex.insert(name);
+                        }
+                    }
+                }
+                if let Some(after) = rest.strip_prefix('{') {
+                    if let Some(inside) = after.split('}').next() {
+                        for part in inside.split(',') {
+                            let name = part.split(" as ").last().unwrap_or("").trim().to_string();
+                            if !name.is_empty() {
+                                ex.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        exports.insert(path.to_string(), ex);
+        sources.push((path.to_string(), src));
+    }
+
+    let mut errors = Vec::new();
+    for (path, src) in &sources {
+        for line in src.lines() {
+            let t = line.trim();
+            if !t.starts_with("import {") {
+                continue;
+            }
+            let Some((inside, rest)) = t["import {".len()..].split_once('}') else {
+                continue;
+            };
+            let Some((_, after_from)) = rest.split_once("from") else {
+                continue;
+            };
+            let quote = if after_from.contains('\'') { '\'' } else { '"' };
+            let Some(spec) = after_from.split(quote).nth(1) else {
+                continue;
+            };
+            let clean = spec.split('?').next().unwrap_or(spec);
+            let Some(rel) = clean.strip_prefix("./") else {
+                continue;
+            };
+            let target = format!("/js/{rel}");
+            let Some(target_ex) = exports.get(&target) else {
+                errors.push(format!("{path}: missing module {target}"));
+                continue;
+            };
+            for part in inside.split(',') {
+                let sym = part.split(" as ").next().unwrap_or("").trim();
+                if !sym.is_empty() && !target_ex.contains(sym) {
+                    errors.push(format!("{path}: missing export `{sym}` from {target}"));
+                }
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "Embedded JS module import errors:\n{}",
+        errors.join("\n")
+    );
 }

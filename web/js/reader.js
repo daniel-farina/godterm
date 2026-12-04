@@ -23,6 +23,8 @@ export class Reader {
     this.turns = [];
     this.screenTail = '';
     this.pollT = 0;
+    this.windowSize = 18;
+    this.turnCache = new Map();
 
     this.stream = h('div.rdr-stream', { role: 'log', 'aria-label': 'Conversation transcript' });
     this.askBox = h('div.rdr-asks', { hidden: true });
@@ -66,6 +68,15 @@ export class Reader {
     this.el = h('div.rdr', { hidden: true }, this.stream, this.askBox, this.queueBox, this.comp);
 
     this.stream.addEventListener('click', (e) => {
+      const more = e.target.closest('.rdr-more');
+      if (more) {
+        this.windowSize += 20;
+        const prevH = this.stream.scrollHeight;
+        const prevTop = this.stream.scrollTop;
+        this.paintStream();
+        this.stream.scrollTop = prevTop + (this.stream.scrollHeight - prevH);
+        return;
+      }
       const b = e.target.closest('.cb-copy');
       if (!b) return;
       const code = b.closest('.cb')?.querySelector('code')?.textContent || '';
@@ -118,6 +129,7 @@ export class Reader {
     } else {
       clearTimeout(this.pollT);
       this.pollT = 0;
+      this.pane.flushOutput?.();
     }
   }
 
@@ -126,6 +138,8 @@ export class Reader {
     this.lastSig = '';
     this.turns = [];
     this.screenTail = '';
+    this.windowSize = 18;
+    this.turnCache.clear();
     this.refresh(true);
     this.paintAux();
   }
@@ -177,6 +191,26 @@ export class Reader {
     }
   }
 
+  renderTurnHtml(turn, idx) {
+    const key = `${idx}|${turn.user?.length || 0}|${turn.assistant?.length || 0}|${turn.tools?.length || 0}|${(turn.assistant || '').slice(-32)}`;
+    const cached = this.turnCache.get(key);
+    if (cached !== undefined) return cached;
+    let out = '';
+    if (turn.user) {
+      out += `<div class="rdr-u"><div class="rdr-ub">${md(turn.user)}</div></div>`;
+    }
+    if (turn.tools?.length) {
+      const uniq = [...new Set(turn.tools)];
+      out += `<details class="rdr-trace"><summary><span class="rdr-tic">⚡</span><span>${esc(summarizeTools(turn.tools))}</span></summary><div class="rdr-tlist">${uniq.map((x) => `<code>${esc(x)}</code>`).join('')}</div></details>`;
+    }
+    if (turn.assistant) {
+      out += `<div class="rdr-a">${md(turn.assistant)}</div>`;
+    }
+    if (this.turnCache.size > 160) this.turnCache.clear();
+    this.turnCache.set(key, out);
+    return out;
+  }
+
   paintStream() {
     const t = tabById(this.pane.id);
     const hs = t ? harnessOf(t) : 'claude';
@@ -189,17 +223,13 @@ export class Reader {
         html = `<div class="rdr-empty">${hbadge(hs)} No messages yet — send a prompt below to start ${esc(HARNESS[hs] || hs)}.</div>`;
       }
     } else {
-      for (const turn of this.turns) {
-        if (turn.user) {
-          html += `<div class="rdr-u"><div class="rdr-ub">${md(turn.user)}</div></div>`;
-        }
-        if (turn.tools?.length) {
-          const uniq = [...new Set(turn.tools)];
-          html += `<details class="rdr-trace"><summary><span class="rdr-tic">⚡</span><span>${esc(summarizeTools(turn.tools))}</span></summary><div class="rdr-tlist">${uniq.map((x) => `<code>${esc(x)}</code>`).join('')}</div></details>`;
-        }
-        if (turn.assistant) {
-          html += `<div class="rdr-a">${md(turn.assistant)}</div>`;
-        }
+      const total = this.turns.length;
+      const start = Math.max(0, total - this.windowSize);
+      if (start > 0) {
+        html += `<div class="rdr-more-wrap"><button type="button" class="btn sm rdr-more">Show ${Math.min(20, start)} earlier turns (${start} hidden)</button></div>`;
+      }
+      for (let i = start; i < total; i++) {
+        html += this.renderTurnHtml(this.turns[i], i);
       }
     }
     if (busy) {

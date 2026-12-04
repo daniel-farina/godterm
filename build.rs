@@ -51,6 +51,7 @@ mod pack;
 fn web_assets() {
     use std::path::{Path, PathBuf};
     println!("cargo:rerun-if-changed=web");
+    println!("cargo:rerun-if-changed=web/js");
     println!("cargo:rerun-if-changed=src/web/pack.rs");
     let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("web");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());

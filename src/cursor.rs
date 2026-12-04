@@ -71,10 +71,7 @@ pub fn link_home(real: &Path, home: &Path) -> usize {
     };
     for e in rd.flatten() {
         let name = e.file_name();
-        if name == ".cursor"
-            || name == ".Trash"
-            || app_name.as_ref().is_some_and(|a| *a == name)
-        {
+        if name == ".cursor" || name == ".Trash" || app_name.as_ref().is_some_and(|a| *a == name) {
             continue;
         }
         let to = home.join(&name);
@@ -527,10 +524,7 @@ mod tests {
         assert!(native);
         assert!(has_chat_db(&to, id));
         let found = active_chat(&to, &work, SystemTime::now());
-        assert_eq!(
-            found,
-            Some((id.to_string(), Some("Test Chat".to_string())))
-        );
+        assert_eq!(found, Some((id.to_string(), Some("Test Chat".to_string()))));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

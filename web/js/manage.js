@@ -6,8 +6,9 @@ import { panes } from './term.js';
 import { acctOf } from './state.js';
 import { ownQuestion, openTabChat } from './chat.js';
 import { emailOf, emailsOn, emailToggle } from './emails.js';
-import { avatarHtml, avatarsOn, setAvatarsOn, pickImage, HARNESS, HCOLOR, hbadge, hlogo } from './avatar.js';
+import { avatarHtml, avatarsOn, setAvatarsOn, pickImage, HARNESS, HCOLOR, hbadge, hlogo, qwenPillHtml, qwenPillMeta } from './avatar.js';
 import { ebvAvailable, ebvShown, ebvOpen, toggleEbv, stopEbv } from './ebv.js';
+import { renderQwen4Panel, launchQwen4Tab, activeQwenHarness } from './qwen4.js';
 
 const say = (r, fallback) => r?.result?.say || r?.say || fallback;
 
@@ -223,7 +224,12 @@ function menu(id) {
     h('button', { type: 'button', onclick: stop, title: 'Esc: stop its current work' }, 'Esc'),
     h('button', { type: 'button', onclick: act(() => run('press_key', { tab: id, key: 'ctrl_c' }, 'Sent Ctrl-C')), title: 'Ctrl-C' }, 'Ctrl-C'));
   show(head, quick,
-    ...group(host.pop ? '' : null, host.pop ? [li('edit', 'Rename', { fn: rename }), li('pin', t.pinned ? 'Unpin' : 'Pin', { fn: pin, tip: 'Pinned: first in the list, asks before closing' })] : []),
+    ...group(host.pop ? '' : null, host.pop ? [
+      li('edit', 'Rename', { fn: rename }),
+      li('pin', t.pinned ? 'Unpin' : 'Pin', { fn: pin, tip: 'Pinned: first in the list, asks before closing' }),
+      li('image', 'Icon / Logo', { fn: () => go('avatar', t), hint: t.avatar && !t.avatar.startsWith('gen:') ? 'custom' : 'auto', chev: true, tip: 'Choose project logo, upload an image, or reset icon' }),
+      li('folderopen', 'Use project logo', { fn: act(() => run('set_tab_avatar', { tab: t.id, from_project: true }, 'Project logo set')), tip: 'Automatically find and set the logo/icon from this tab\'s project folder' }),
+    ] : []),
     ...group('Conversation', [
       host.pop ? li('move', 'Move to', { fn: move, off: noTarget, chev: true, tip: 'Continue the conversation on another account or CLI provider' }) : null,
       li('dup', 'Duplicate to', { fn: () => go('dup', t), off: noTarget, chev: true, tip: 'Open it on another account or CLI provider too; this tab stays' }),
@@ -399,7 +405,7 @@ function moveNowSheet(t, to, why) {
       h('button.btn', { onclick: closeSheet }, 'Wait for them')));
 }
 
-const PROVIDER_ORDER = ['claude', 'antigravity', 'grok', 'codex', 'cursor', 'opencode'];
+const PROVIDER_ORDER = ['claude', 'qwen', 'antigravity', 'grok', 'codex', 'cursor', 'opencode'];
 const providerLabel = (k) => HARNESS[k] || (k ? k[0].toUpperCase() + k.slice(1) : 'Claude');
 
 function subWithBack(t, name, onBack, ...kids) {
@@ -560,7 +566,7 @@ function modelSheet(t) {
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 function effortRow(t, hs) {
-  if (hs !== 'claude') return t.effort ? h('div.mnote', {}, 'Effort ' + t.effort + ' (set inside the CLI)') : null;
+  if (hs !== 'claude' && !(hs === 'qwen' && (t.qwen_harness || 'claude') === 'claude')) return t.effort ? h('div.mnote', {}, 'Effort ' + t.effort + ' (set inside the CLI)') : null;
   const set = async (e) => { leave(); await run('send_prompt', { tab: t.id, text: '/effort ' + e }, 'Effort ' + e); };
   return h('div.mbody', {}, h('div.gl', {}, 'Effort' + (t.effort ? ' · ' + t.effort + ' now' : '')),
     h('div.effs', {}, EFFORTS.map((e) => h('button.chip' + (t.effort === e ? '.on' : ''), { type: 'button', onclick: () => set(e), title: '/effort ' + e }, e))));
@@ -596,8 +602,11 @@ const ago = (ms) => {
   return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.round(m / 60) + ' h ago';
 };
 
+const skelStack = (n = 3) => h('div.skel-stack', { 'aria-hidden': 'true' },
+  ...Array.from({ length: n }, () => h('div.skel-card', {}, h('span.skel-line.w60'), h('span.skel-line.w90'))));
+
 async function browserSheet(t) {
-  const body = h('div', {}, h('div.mnote', {}, 'Checking BrowserSkill...'));
+  const body = h('div', {}, skelStack(3));
 
   const live = h('div', {});
   const rest = h('div', {});
@@ -606,14 +615,15 @@ async function browserSheet(t) {
   if (r.ok === false && /unknown tool|not available|no such tool/i.test(r.error || '')) return browserSheetOld(t, body, live);
   if (r.ok === false) { body.replaceChildren(failRow(r.error || 'BrowserSkill did not answer', () => browserSheet(t), 'The Browser section')); return; }
   let liveOn = false;
+  const ui = { q: '', showAll: false };
   const paint = (v) => {
     const bound = v.bound || [];
     if (bound.length && !liveOn) {
       liveOn = true;
-      live.replaceChildren(h('div.gl', {}, 'Live view'), h('div.mnote', {}, 'Looking for the agent\'s browser session...'));
+      live.replaceChildren(h('div.gl', {}, 'Live view'), skelStack(1));
       import('./bview.js').then((m) => live.replaceChildren(h('div.gl', {}, 'Live view'), m.liveSlot(t))).catch(() => live.replaceChildren(h('div.mnote', {}, 'The live view did not load.')));
     } else if (!bound.length && liveOn) { liveOn = false; live.replaceChildren(); }
-    const [top, more] = browserBody(t, v, paint);
+    const [top, more] = browserBody(t, v, paint, ui);
     body.replaceChildren(...top);
     rest.replaceChildren(...more);
   };
@@ -621,7 +631,8 @@ async function browserSheet(t) {
 
   const again = async () => {
     if (!body.isConnected) return;
-    if (!body.parentNode?.contains(document.activeElement) || document.activeElement?.tagName !== 'SELECT') {
+    const ae = document.activeElement;
+    if (!body.parentNode?.contains(ae) || (ae?.tagName !== 'SELECT' && ae?.tagName !== 'INPUT')) {
       const n = await tool('tab_browser', { tab: t.id, op: 'view' });
       if (!body.isConnected) return;
       if (n.ok !== false) paint(n.result || n);
@@ -635,15 +646,15 @@ const EXT = { ready: 'ready', needs_enable: 'approval', needs_install: 'approval
 const EXT_WORD = { ready: 'ready', needs_enable: 'extension off', needs_install: 'extension missing' };
 const HOW = { linked: 'you said so', label: 'by its name', 'only browser': 'the only one connected' };
 
-function browserBody(t, v, paint) {
+function browserBody(t, v, paint, ui = { q: '', showAll: false }) {
   const act = (op, profile, done) => async () => {
     const r = await tool('tab_browser', { tab: t.id, op, profile });
     if (r.ok === false) { toast(r.error || 'It did not work', 'error'); return; }
     toast(r.result?.say || done, 'ok');
     if (r.result?.view) paint(r.result.view);
   };
-  const link = (label, profile) => async () => {
-    const r = await tool('link_browser', { tab: t.id, label, profile });
+  const link = (b, profile) => async () => {
+    const r = await tool('link_browser', { tab: t.id, label: b.label || '', instance_id: b.instance_id || '', profile });
     if (r.ok === false) { toast(r.error || 'It did not work', 'error'); return; }
     toast(r.result?.say || 'Linked', 'ok');
     if (r.result?.view) paint(r.result.view);
@@ -656,14 +667,24 @@ function browserBody(t, v, paint) {
   const labelOf = (id) => browsers.find((b) => b.instance_id === id)?.label || id;
   const many = bound.length > 1;
 
+  const unmatched = browsers.filter((b) => !b.profile_dir);
+  const matched = browsers.filter((b) => b.profile_dir);
+
   const mine = bound.length ? bound.map((b, i) => {
     const conn = (b.browsers || []).map(labelOf);
     const line = [emailOf(b), EXT_WORD[b.state] || b.state,
       conn.length ? 'connected as ' + conn.join(', ') : b.state === 'ready' ? 'not matched to a connected browser' : ''].filter(Boolean).join(' · ');
+    const quickLinks = (b.state === 'ready' && !conn.length)
+      ? unmatched.slice(0, 3).map((u) => {
+          const uname = u.label || (u.instance_id ? 'Unnamed (' + u.instance_id + ')' : 'browser');
+          return btn('Link "' + uname + '" as ' + (b.name || b.profile_dir), link(u, b.profile_dir), '.pri');
+        })
+      : [];
     return h('div.lrow', {},
       h('div.ct', {}, h('span.dot.' + (b.state === 'ready' && conn.length ? 'ready' : 'approval')), h('b', {}, b.name || b.profile_dir), h('span.cs', {}, many ? (i === 0 ? 'primary' : 'also') : '')),
       h('div.cs', {}, line),
       h('div.acts', {},
+        ...quickLinks,
         btn('Open Chrome', act('open', b.profile_dir, 'Opened')),
         i > 0 ? btn('Make primary', act('primary', b.profile_dir, 'Primary')) : null,
         many ? btn('Remove', act('remove', b.profile_dir, 'Removed')) : null,
@@ -673,7 +694,12 @@ function browserBody(t, v, paint) {
     ? 'Agents in this tab use only these browsers: the primary one unless the task is about another, and they ask you when unclear.'
     : 'Agents in this tab use only this browser.') : null;
 
-  const profRows = profiles.map((p) => {
+  const qProf = (ui.q || '').trim().toLowerCase();
+  const matchesProf = (p) => !qProf || [p.name, p.profile_dir, emailOf(p), p.extension].filter(Boolean).join(' ').toLowerCase().includes(qProf);
+  const hasExt = (p) => p.bound || p.state === 'on' || (p.extension && p.extension !== 'not found' && p.extension !== 'not installed');
+  const shownProfs = profiles.filter((p) => matchesProf(p) && (ui.showAll || qProf || hasExt(p)));
+  const hiddenCount = !ui.showAll && !qProf ? profiles.filter((p) => !hasExt(p)).length : 0;
+  const profRows = shownProfs.map((p) => {
     const st = p.state === 'on' ? 'ready' : 'approval';
     const tag = p.primary ? (many ? 'this tab · primary' : 'this tab') : p.bound ? 'this tab' : '';
     return h('div.lrow', {},
@@ -683,9 +709,26 @@ function browserBody(t, v, paint) {
         btn('Use for this tab', act('set', p.profile_dir, 'Chosen')),
         bound.length ? btn('Also use', act('add', p.profile_dir, 'Added')) : null));
   });
+  const profFilterEl = profiles.length > 6 ? h('input.prof-q', {
+    type: 'search',
+    placeholder: 'Filter ' + profiles.length + ' Chrome profiles…',
+    value: ui.q || '',
+    oninput: (e) => {
+      ui.q = e.target.value;
+      const pos = e.target.selectionStart;
+      paint(v);
+      const next = document.querySelector('#tabpanel .prof-q, #sheet .prof-q');
+      if (next) { next.focus(); try { next.setSelectionRange(pos, pos); } catch {} }
+    },
+  }) : null;
+  const profToggle = hiddenCount > 0
+    ? h('button.btn.sm.prof-more', { type: 'button', onclick: () => { ui.showAll = true; paint(v); } }, 'Show ' + hiddenCount + ' profiles without extension ›')
+    : (ui.showAll && !qProf && profiles.some((p) => !hasExt(p))
+      ? h('button.btn.sm.prof-more', { type: 'button', onclick: () => { ui.showAll = false; paint(v); } }, 'Hide profiles without extension')
+      : null);
 
   const pick = (b) => {
-    const s = h('select.inl', { 'aria-label': 'Which Chrome profile is this browser', onchange: () => s.value && link(b.label, s.value)() },
+    const s = h('select.inl', { 'aria-label': 'Which Chrome profile is this browser', onchange: () => s.value && link(b, s.value)() },
       h('option', { value: '' }, b.profile_dir ? 'This is another…' : 'This is…'),
       ...profiles.filter((p) => p.profile_dir !== b.profile_dir).map((p) => h('option', { value: p.profile_dir }, 'This is ' + (p.name || p.profile_dir))));
     return s;
@@ -695,17 +738,14 @@ function browserBody(t, v, paint) {
     const dot = b.unresponsive ? 'error' : !known ? 'approval' : b.version_skew ? 'approval' : 'ready';
     const right = known ? pname(b.profile_dir) + (b.this_tab ? ' · this tab' : '') : 'unmatched';
     const why = known ? 'Chrome profile ' + pname(b.profile_dir) + ' (' + (HOW[b.match] || b.match) + ')'
-      : b.match === 'ambiguous' ? 'Its name fits more than one profile: say which it is.' : 'bsk cannot tell which Chrome profile this is: say which it is.';
+      : b.match === 'ambiguous' ? 'Its name fits more than one profile: pick which it is.' : 'bsk cannot tell which Chrome profile this is yet: pick This is… to link it.';
+    const title = b.label ? b.label : (b.instance_id ? 'Unnamed browser (' + b.instance_id + ')' : (b.browser || 'Browser'));
     return h('div.lrow', {},
-      h('div.ct', {}, h('span.dot.' + dot), h('b', {}, b.label || b.browser || b.instance_id), h('span.cs', {}, right)),
+      h('div.ct', {}, h('span.dot.' + dot), h('b', {}, title), h('span.cs', {}, right)),
       h('div.cs', {}, [why, [b.browser, b.browser_version].filter(Boolean).join(' '), b.sessions != null && b.sessions + ' sessions',
         b.connected_at_ms && 'connected ' + ago(b.connected_at_ms), b.version_skew && 'version mismatch', b.unresponsive && 'not responding'].filter(Boolean).join(' · ')),
-      b.label ? h('div.acts', {}, pick(b), b.match === 'linked' ? btn('Unlink', link(b.label, null)) : null)
-        : h('div.cs', {}, 'Give it a Browser name in the extension popup to link it.'));
+      (b.label || b.instance_id) ? h('div.acts', {}, pick(b), b.match === 'linked' ? btn('Unlink', link(b, null)) : null) : null);
   };
-  const unmatched = browsers.filter((b) => !b.profile_dir);
-  const matched = browsers.filter((b) => b.profile_dir);
-
   const d = v.daemon || {};
   const up = d.state === 'running';
   const doc = v.doctor?.problems || [];
@@ -727,13 +767,32 @@ function browserBody(t, v, paint) {
         btn('Check again', act('refresh', null, 'Checked')))),
   ] : [];
 
-  return [[h('div.gl', {}, 'This tab'), h('div.list', {}, mine), note].filter(Boolean), [
-    ...group('Chrome profiles', profRows.length ? profRows : permCard),
-    !profiles.length && !v.chrome_profiles_error ? h('div.mnote', {}, 'No Chrome profiles found. Is Chrome installed and used once?') : null,
+  const bskActive = bound.length > 0;
+  const bskReady = bound.some((b) => b.state === 'ready' && (b.browsers || []).length > 0);
+  const bskNames = bound.map((b) => b.name || b.profile_dir).join(', ');
+  const bskTag = !bskActive ? 'not bound' : bskReady ? 'active' : 'needs link';
+  const ebvOn = ebvAvailable();
+  const ebvVis = ebvOn && ebvShown(t.id);
+  const provRows = [
+    h('div.lrow', {},
+      h('div.ct', {}, h('span.dot.' + (bskReady ? 'ready' : bskActive ? 'approval' : 'dim')), h('b', {}, 'BrowserSkill (bsk)'), h('span.cs', {}, bskTag)),
+      h('div.cs', {}, (bskActive ? 'Bound: ' + bskNames + ' · ' : '') + 'Real Chrome with your signed-in accounts (Gmail, X, dashboards).')),
+    h('div.lrow', {},
+      h('div.ct', {}, h('span.dot.' + (ebvOn ? 'ready' : 'dim')), h('b', {}, 'Embedded browser'), h('span.cs', {}, ebvOn ? (ebvVis ? 'shown' : 'hidden') : 'off')),
+      h('div.cs', {}, 'Isolated throwaway Chrome beside the terminal for localhost, dev servers & public pages (no logins).'),
+      ebvOn ? h('div.acts', {}, btn(ebvVis ? 'Hide' : 'Show', () => { toggleEbv(t.id); paint(v); })) : null),
+  ];
+
+  return [[h('div.gl', {}, 'Browser providers'), h('div.list', {}, provRows), h('div.gl', {}, 'This tab (BrowserSkill)'), h('div.list', {}, mine), note].filter(Boolean), [
     ...group('Not matched to a profile', unmatched.map(browserRow)),
-    unmatched.length ? h('div.mnote', {}, 'The extension\'s Browser name is free text, so GodTerm cannot always tell which profile a browser is. Pick This is… to tell it.') : null,
+    unmatched.length ? h('div.mnote', {}, 'The extension\'s Browser name is free text, so GodTerm cannot always tell which profile a browser is. Pick This is… (or click Link above) to remember it.') : null,
     ...group('Connected browsers', matched.map(browserRow)),
     browsers.length ? null : h('div.mnote', {}, 'No browser is connected. Turn on the local connection in the extension popup.'),
+    profiles.length || permCard.length ? h('div.gl', {}, 'Chrome profiles') : null,
+    profFilterEl,
+    profRows.length ? h('div.list', {}, profRows) : (permCard.length ? h('div.list', {}, permCard) : (qProf ? h('div.mnote', {}, 'No Chrome profile matches "' + ui.q + '".') : null)),
+    profToggle,
+    !profiles.length && !v.chrome_profiles_error ? h('div.mnote', {}, 'No Chrome profiles found. Is Chrome installed and used once?') : null,
     v.bsk ? group('BrowserSkill', [
       card(v.bsk.installed ? 'bsk ' + (v.bsk.version || '') : 'bsk not installed', up ? 'running' : d.state || '',
         up ? [d.sessions != null && d.sessions + ' sessions', d.uptime_secs != null && 'up ' + Math.round(d.uptime_secs / 60) + ' min'].filter(Boolean).join(' · ') : d.why || '',
@@ -878,9 +937,9 @@ function ensureNtStyle() {
 `));
 }
 
-export function newTabSheet(presetHarness = null) {
+export function newTabSheet(presetHarness = null, presetDir = null) {
   ensureNtStyle();
-  const PROV_ORDER = ['claude', 'grok', 'antigravity', 'cursor', 'codex', 'opencode'];
+  const PROV_ORDER = ['claude', 'qwen', 'grok', 'antigravity', 'cursor', 'codex', 'opencode'];
   const usable = (a) => a.available !== false && a.logged_in !== false;
   const lastAcctId = store.get('newtab.acct', null);
   const initialAcct = (presetHarness ? S.accounts.find((a) => (a.harness || 'claude') === presetHarness && usable(a)) : null)
@@ -890,13 +949,20 @@ export function newTabSheet(presetHarness = null) {
 
   let curProv = presetHarness || initialAcct?.harness || 'claude';
   let selAcct = initialAcct?.account ?? null;
+  let qwenCtl = null;
+  let qwenReady = false;
+  let qwenHarness = activeQwenHarness();
 
   const pickBestForProv = (prov) => {
     const list = S.accounts.filter((a) => (a.harness || 'claude') === prov);
-    const live = list.filter(usable).sort((a, b) => ((b.effective_left_pct ?? b.five_hour_left_pct ?? 50) - (a.effective_left_pct ?? a.five_hour_left_pct ?? 50)));
+    const live = list.filter(usable).sort((a, b) => {
+      const sa = a.quota_forecast?.headroom_score ?? a.effective_left_pct ?? a.five_hour_left_pct ?? 50;
+      const sb = b.quota_forecast?.headroom_score ?? b.effective_left_pct ?? b.five_hour_left_pct ?? 50;
+      return sb - sa;
+    });
     return (live[0] || list[0])?.account ?? null;
   };
-  if (selAcct == null || (S.accounts.find((a) => a.account === selAcct)?.harness || 'claude') !== curProv) {
+  if (curProv !== 'qwen' && (selAcct == null || (S.accounts.find((a) => a.account === selAcct)?.harness || 'claude') !== curProv)) {
     selAcct = pickBestForProv(curProv);
   }
 
@@ -906,36 +972,76 @@ export function newTabSheet(presetHarness = null) {
   };
 
   const provBox = h('div.nt-pstrip');
+  const acctSec = h('div.nt-sec');
   const acctBox = h('div.nt-alist');
+  const qwenBox = h('div.qw-nt-host', { hidden: true });
   const addProvBtn = h('button.nt-link', { type: 'button', style: 'background:transparent;padding:2px 6px', onclick: () => openManageProviders(curProv) });
   let submitBtn = null;
+
+  const syncSubmit = () => {
+    if (!submitBtn) return;
+    if (curProv === 'qwen') {
+      submitBtn.disabled = !qwenReady;
+      submitBtn.textContent = `Open Qwen4 (${qwenPillMeta(qwenHarness).label})`;
+    } else {
+      submitBtn.disabled = selAcct == null || !usable(S.accounts.find((a) => a.account === selAcct) || {});
+      submitBtn.textContent = 'Open tab';
+    }
+  };
 
   const paintPicker = () => {
     addProvBtn.textContent = `+ Add ${HARNESS[curProv] || curProv} account`;
     const sortedProvs = [...PROV_ORDER].sort((a, b) => {
-      const ca = S.accounts.some((x) => (x.harness || 'claude') === a) ? 0 : 1;
-      const cb = S.accounts.some((x) => (x.harness || 'claude') === b) ? 0 : 1;
+      const ca = a === 'qwen' || S.accounts.some((x) => (x.harness || 'claude') === a) ? 0 : 1;
+      const cb = b === 'qwen' || S.accounts.some((x) => (x.harness || 'claude') === b) ? 0 : 1;
       return ca - cb || PROV_ORDER.indexOf(a) - PROV_ORDER.indexOf(b);
     });
     provBox.replaceChildren(...sortedProvs.map((id) => {
       const list = S.accounts.filter((a) => (a.harness || 'claude') === id);
       const rdy = list.filter(usable).length;
       const hc = HCOLOR[id] || '#9d9a92';
-      const sub = !list.length ? '+ Set up' : rdy ? `${rdy} ready` : `${list.length} signed out`;
-      return h('button.nt-pcard' + (id === curProv ? '.on' : '') + (!list.length ? '.empty' : ''), {
+      const isQwen = id === 'qwen';
+      const sub = isQwen
+        ? `Local · ${qwenPillMeta(qwenHarness).label}`
+        : !list.length ? '+ Set up' : rdy ? `${rdy} ready` : `${list.length} signed out`;
+      return h('button.nt-pcard' + (id === curProv ? '.on' : '') + (!isQwen && !list.length ? '.empty' : ''), {
         type: 'button',
         style: `--hc:${hc}`,
         onclick: () => {
-          if (!list.length) return openManageProviders(id);
+          if (!isQwen && !list.length) return openManageProviders(id);
           curProv = id;
-          selAcct = pickBestForProv(id);
+          if (!isQwen) selAcct = pickBestForProv(id);
           paintPicker();
         },
       },
       h('span.nt-pic', { html: hlogo(id) }),
-      h('span.nt-ptxt', {}, h('b', {}, HARNESS[id] || id), h('small', {}, sub)));
+      h('span.nt-ptxt', {},
+        h('b', { style: 'display:inline-flex;align-items:center;gap:5px' }, HARNESS[id] || id, isQwen ? h('span', { html: qwenPillHtml(qwenHarness, 'nt-qpill') }) : null),
+        h('small', {}, sub)));
     }));
 
+    if (curProv === 'qwen') {
+      acctSec.hidden = true;
+      qwenBox.hidden = false;
+      if (!qwenCtl) {
+        qwenCtl = renderQwen4Panel({
+          container: qwenBox,
+          initialHarness: qwenHarness,
+          onHarnessChange: (nh) => { qwenHarness = nh; paintPicker(); },
+          onReadyChange: ({ ready, harness }) => {
+            qwenReady = ready;
+            qwenHarness = harness;
+            syncSubmit();
+          },
+          compact: true,
+        });
+      }
+      syncSubmit();
+      return;
+    }
+
+    acctSec.hidden = false;
+    qwenBox.hidden = true;
     const list = S.accounts.filter((a) => (a.harness || 'claude') === curProv);
     if (!list.length) {
       acctBox.replaceChildren(h('div.lrow', {},
@@ -946,26 +1052,36 @@ export function newTabSheet(presetHarness = null) {
         const ok = usable(a);
         const on = ok && a.account === selAcct;
         const left = a.effective_left_pct ?? a.five_hour_left_pct;
-        const sub = emailOf(a) || (a.logged_in === false ? 'Signed out' : a.available === false ? 'Out of quota' : 'Ready');
+        const fc = a.quota_forecast || null;
+        const etaNote = fc?.eta_minutes != null && fc.eta_minutes > 0 && fc.eta_minutes <= 90 ? ` · ~${fc.eta_minutes}m left` : '';
+        const recBadge = ok && a.recommended && list.filter(usable).length > 1 ? h('span.nt-rec', { title: `Best predicted headroom (score ${fc?.headroom_score ?? left ?? ''})` }, 'Best') : null;
+        const sub = (emailOf(a) || (a.logged_in === false ? 'Signed out' : a.available === false ? 'Out of quota' : 'Ready')) + etaNote;
         return h('div.nt-acard' + (on ? '.on' : '') + (!ok ? '.off' : ''), {
           role: ok ? 'button' : undefined,
           tabindex: ok ? 0 : -1,
           onclick: () => { if (!ok) return; selAcct = a.account; paintPicker(); },
           onkeydown: (e) => { if (ok && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selAcct = a.account; paintPicker(); } },
         },
-        h('div.nt-amain', {}, h('b', {}, a.label), h('small', {}, sub)),
+        h('div.nt-amain', {}, h('b', {}, a.label, recBadge), h('small', {}, sub)),
         h('div.nt-art', {},
           !ok
             ? h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); openManageProviders(curProv); } }, a.logged_in === false ? 'Sign in' : 'Manage')
             : h('span.nt-apct', {}, left != null ? `${left}% left` : 'Ready')));
       }));
     }
-    if (submitBtn) submitBtn.disabled = selAcct == null || !usable(S.accounts.find((a) => a.account === selAcct) || {});
+    syncSubmit();
   };
 
   const dl = h('datalist', { id: 'folders' }, [...new Set(S.tabs.map((t) => t.folder).filter(Boolean))].map((f) => h('option', { value: f })));
-  const dir = h('input', { type: 'text', placeholder: '~/project or pick a recent folder below', list: 'folders', autocapitalize: 'off', spellcheck: 'false' });
+  const dir = h('input', { type: 'text', value: presetDir || '', placeholder: '~/project or pick a recent folder below', list: 'folders', autocapitalize: 'off', spellcheck: 'false' });
   const name = h('input', { type: 'text', placeholder: 'Optional tab title (or new folder name)' });
+  const wtCheck = h('input', { type: 'checkbox' });
+  const wtBranch = h('input', { type: 'text', placeholder: 'Branch name (optional, e.g. feat/auth)', hidden: true, autocapitalize: 'off', spellcheck: 'false' });
+  wtCheck.onchange = () => { wtBranch.hidden = !wtCheck.checked; if (wtCheck.checked) wtBranch.focus(); };
+  const wtRow = h('div.nt-wt', {},
+    h('label.nt-wt-lbl', { title: 'Create an isolated git worktree beside the repo so parallel agents never collide on files' },
+      wtCheck, h('span', {}, 'Isolated git worktree'), h('small', {}, 'parallel branch, zero file conflicts')),
+    wtBranch);
   const prompt = h('textarea.f', { rows: 3, placeholder: 'Optional first prompt to start working right away (Cmd+Enter to launch)' });
 
   const count = new Map();
@@ -978,12 +1094,31 @@ export function newTabSheet(presetHarness = null) {
   } }, f.replace(/\/+$/, '').split('/').pop() || f))) : null;
 
   const go = async () => {
+    if (curProv === 'qwen') {
+      if (!qwenReady) return toast('Complete Qwen4 setup or start the server first', 'warn');
+      if (dir.value.trim()) store.set('newtab.dir', dir.value.trim());
+      const qh = qwenCtl ? qwenCtl.getHarness() : qwenHarness;
+      closeSheet();
+      await launchQwen4Tab({
+        harness: qh,
+        dir: dir.value,
+        name: name.value,
+        prompt: prompt.value,
+        worktree: wtCheck.checked,
+        worktree_branch: wtBranch.value,
+      });
+      return;
+    }
     if (selAcct == null) return toast('Choose a signed-in account first', 'warn');
     store.set('newtab.acct', +selAcct);
     if (dir.value.trim()) store.set('newtab.dir', dir.value.trim());
     const args = { account: +selAcct };
     if (dir.value.trim()) args.dir = dir.value.trim();
     if (name.value.trim()) args.name = name.value.trim();
+    if (wtCheck.checked) {
+      args.worktree = true;
+      if (wtBranch.value.trim()) args.worktree_branch = wtBranch.value.trim();
+    }
     if (prompt.value.trim()) args.prompt = prompt.value.trim();
     closeSheet();
     toast('Opening tab...', 'info');
@@ -997,6 +1132,11 @@ export function newTabSheet(presetHarness = null) {
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
 
   submitBtn = h('button.btn.pri', { type: 'button', onclick: go }, 'Open tab');
+  acctSec.append(
+    h('div.nt-shead', {},
+      h('span.nt-slbl', {}, 'Account'),
+      addProvBtn),
+    acctBox);
   paintPicker();
 
   const form = h('div.newtab.nt-wrap', {},
@@ -1005,15 +1145,13 @@ export function newTabSheet(presetHarness = null) {
         h('span.nt-slbl', {}, 'Provider'),
         h('button.nt-link', { type: 'button', onclick: () => openManageProviders(null) }, 'Manage providers & accounts ›')),
       provBox),
-    h('div.nt-sec', {},
-      h('div.nt-shead', {},
-        h('span.nt-slbl', {}, 'Account'),
-        addProvBtn),
-      acctBox),
+    acctSec,
+    qwenBox,
     h('div.nt-grid2', {},
       field('Project folder', dir),
       field('Tab name (optional)', name)),
     chips,
+    wtRow,
     dl,
     field('First prompt (optional)', prompt),
     h('div.acts', {}, h('button.btn', { type: 'button', onclick: closeSheet }, 'Cancel'), submitBtn));
@@ -1030,7 +1168,7 @@ export function newTabSheet(presetHarness = null) {
     }
   };
   for (const [m, l] of [['new', 'New session'], ['old', 'Resume existing']]) modes.append(h('button', { type: 'button', 'data-m': m, 'aria-pressed': String(m === 'new'), onclick: () => mode(m) }, l));
-  openSheet({ kind: 'newtab', tall: true, wide: true }, title('New tab'), modes, form, existing);
+  openSheet({ kind: 'newtab', tall: true, wide: true, onClose: () => qwenCtl?.destroy?.() }, title('New tab'), modes, form, existing);
 }
 
 function paceInfo(b) {

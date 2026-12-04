@@ -1,0 +1,704 @@
+import SwiftUI
+
+struct TabsDashboardView: View {
+    @EnvironmentObject private var client: GodTermClient
+    @State private var searchText = ""
+    @State private var selectedFilter: TabFilter = .all
+    @State private var selectedHarness: String? = nil
+    @State private var grouping: TabGrouping = .account
+    @State private var sortOrder: TabSort = .tabOrder
+    @State private var navPath = NavigationPath()
+    @State private var didHandleLaunchTab = false
+
+    @State private var showNewTabSheet = false
+    @State private var newTabPresetDir: String? = nil
+    @State private var renamingTab: GodTermTab? = nil
+    @State private var renameDraft: String = ""
+    @State private var forceArchiveTab: GodTermTab? = nil
+    @State private var forceArchiveReason: String = ""
+
+    private var harnessRingItems: [HarnessFilterRingBar.HarnessRingItem] {
+        var order: [String] = []
+        var accountsByH: [String: [GodTermAccount]] = [:]
+        var tabsByH: [String: [GodTermTab]] = [:]
+
+        for acc in client.accounts {
+            let k = acc.harness.lowercased()
+            if !order.contains(k) { order.append(k) }
+            accountsByH[k, default: []].append(acc)
+        }
+        for tab in client.tabs {
+            let k = tab.harness.lowercased()
+            if !order.contains(k) { order.append(k) }
+            tabsByH[k, default: []].append(tab)
+        }
+
+        return order.map { k in
+            let accts = accountsByH[k] ?? []
+            let tabs = tabsByH[k] ?? []
+            let bestLeft = accts.compactMap(\.bestLeftPct).max()
+            return HarnessFilterRingBar.HarnessRingItem(
+                id: k,
+                harness: k,
+                tabCount: tabs.count,
+                bestLeftPct: bestLeft,
+                isWorking: tabs.contains(where: \.isWorking),
+                needsAttention: tabs.contains(where: \.needsAttention)
+            )
+        }
+    }
+
+    private var filteredTabs: [GodTermTab] {
+        client.tabs.filter { tab in
+            if let h = selectedHarness, tab.harness.lowercased() != h.lowercased() {
+                return false
+            }
+            switch selectedFilter {
+            case .all: break
+            case .needsYou: if !tab.needsAttention { return false }
+            case .working: if !tab.isWorking { return false }
+            case .ready: if !tab.isReady { return false }
+            case .pinned: if !tab.pinned { return false }
+            }
+            if !searchText.isEmpty {
+                let q = searchText.lowercased()
+                let hay = "\(tab.name) \(tab.folder) \(tab.accountLabel) \(tab.harness) \(tab.model) \(tab.preview) \(tab.gitFacts?.branch ?? "")".lowercased()
+                if !hay.contains(q) { return false }
+            }
+            return true
+        }
+    }
+
+    private func sortTabs(_ list: [GodTermTab]) -> [GodTermTab] {
+        list.sorted { a, b in
+            if sortOrder != .recent && a.pinned != b.pinned {
+                return a.pinned && !b.pinned
+            }
+            switch sortOrder {
+            case .tabOrder:
+                if a.positionIndex != b.positionIndex { return a.positionIndex < b.positionIndex }
+                return a.uid < b.uid
+            case .recent:
+                if a.activeAt != b.activeAt { return a.activeAt > b.activeAt }
+                return a.positionIndex < b.positionIndex
+            case .status:
+                if a.stateSortRank != b.stateSortRank { return a.stateSortRank < b.stateSortRank }
+                return a.activeAt > b.activeAt
+            case .name:
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .project:
+                let cmp = a.projectName.localizedCaseInsensitiveCompare(b.projectName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+        }
+    }
+
+    private struct SectionGroup: Identifiable {
+        let id: String
+        let title: String
+        let account: GodTermAccount?
+        let harness: String?
+        let folder: String?
+        let tabs: [GodTermTab]
+    }
+
+    private var groupedSections: [SectionGroup] {
+        if grouping == .none {
+            return [SectionGroup(id: "all", title: "", account: nil, harness: nil, folder: nil, tabs: sortTabs(filteredTabs))]
+        }
+
+        let grouped = Dictionary(grouping: filteredTabs) { tab -> String in
+            switch grouping {
+            case .account: return tab.accountLabel
+            case .project: return tab.projectName
+            case .harness: return tab.harness.lowercased()
+            case .status:
+                if tab.needsAttention { return "Needs You" }
+                if tab.isWorking { return "Working" }
+                return "Ready"
+            case .none: return ""
+            }
+        }
+
+        let sortedKeys = grouped.keys.sorted { lhs, rhs in
+            if grouping == .status {
+                let order = ["Needs You": 0, "Working": 1, "Ready": 2]
+                return (order[lhs] ?? 9) < (order[rhs] ?? 9)
+            }
+            if grouping == .account {
+                let la = client.accounts.first(where: { $0.label == lhs })?.accountNumber ?? 999
+                let ra = client.accounts.first(where: { $0.label == rhs })?.accountNumber ?? 999
+                if la != ra { return la < ra }
+            }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }
+
+        return sortedKeys.map { key in
+            let sectionTabs = sortTabs(grouped[key] ?? [])
+            let matchedAccount: GodTermAccount? = grouping == .account
+                ? (client.accounts.first(where: { $0.label == key })
+                    ?? sectionTabs.first?.accountNumber.flatMap { num in client.accounts.first(where: { $0.accountNumber == num }) })
+                : nil
+            let title: String = grouping == .harness ? GodTermTheme.harnessDisplayName(key) : key
+            let folder: String? = grouping == .project ? sectionTabs.first?.folder : nil
+            return SectionGroup(
+                id: "\(grouping.rawValue)-\(key)",
+                title: title,
+                account: matchedAccount,
+                harness: grouping == .harness ? key : matchedAccount?.harness,
+                folder: folder,
+                tabs: sectionTabs
+            )
+        }
+    }
+
+    var body: some View {
+        NavigationStack(path: $navPath) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    statusSummaryHeader
+
+                    if !harnessRingItems.isEmpty {
+                        HarnessFilterRingBar(
+                            items: harnessRingItems,
+                            totalTabs: client.tabs.count,
+                            anyNeedsAttention: client.tabs.contains(where: \.needsAttention),
+                            selectedHarness: $selectedHarness
+                        )
+                    }
+
+                    filterStrip
+
+                    if filteredTabs.isEmpty {
+                        emptyState
+                    } else {
+                        ForEach(groupedSections) { section in
+                            VStack(alignment: .leading, spacing: 8) {
+                                if !section.title.isEmpty {
+                                    sectionHeader(section)
+                                }
+
+                                ForEach(section.tabs) { tab in
+                                    NavigationLink(value: tab.id) {
+                                        TabRowCard(
+                                            tab: tab,
+                                            onPin: { Task { await client.togglePin(tab: tab) } },
+                                            onRename: {
+                                                renamingTab = tab
+                                                renameDraft = tab.name
+                                            },
+                                            onInterrupt: { Task { await client.interruptTab(tab) } },
+                                            onArchive: { requestArchive(tab) },
+                                            onClose: { Task { await client.closeTab(tab) } }
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        tabContextMenuButtons(for: tab)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
+            }
+            .background(GodTermTheme.bg.ignoresSafeArea())
+            .navigationTitle(client.activeHost?.name ?? "GodTerm")
+            .searchable(text: $searchText, prompt: "Filter tabs, repos, models, or branches")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    connectionPill
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Section("Group By") {
+                            Picker("Group By", selection: $grouping) {
+                                ForEach(TabGrouping.allCases) { g in
+                                    Text(g.rawValue).tag(g)
+                                }
+                            }
+                        }
+                        Section("Sort By") {
+                            Picker("Sort By", selection: $sortOrder) {
+                                ForEach(TabSort.allCases) { s in
+                                    Text(s.rawValue).tag(s)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .foregroundStyle(GodTermTheme.fg)
+                    }
+
+                    Button {
+                        Haptics.light()
+                        newTabPresetDir = nil
+                        showNewTabSheet = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .foregroundStyle(GodTermTheme.sage)
+                    }
+                    .accessibilityLabel("New Tab")
+                }
+            }
+            .navigationDestination(for: String.self) { tabId in
+                TabWorkspaceView(tabId: tabId)
+            }
+            .sheet(isPresented: $showNewTabSheet) {
+                NewTabSheet(
+                    presetHarness: selectedHarness,
+                    presetDir: newTabPresetDir
+                ) { openedId in
+                    if let openedId, !openedId.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            navPath.append(openedId)
+                        }
+                    }
+                }
+            }
+            .alert("Rename Tab", isPresented: Binding(
+                get: { renamingTab != nil },
+                set: { if !$0 { renamingTab = nil } }
+            )) {
+                TextField("Tab name", text: $renameDraft)
+                Button("Save") {
+                    if let tab = renamingTab {
+                        let target = renameDraft
+                        Task { await client.renameTab(tab, to: target) }
+                    }
+                    renamingTab = nil
+                }
+                Button("Cancel", role: .cancel) { renamingTab = nil }
+            }
+            .alert("Archive Working Tab?", isPresented: Binding(
+                get: { forceArchiveTab != nil },
+                set: { if !$0 { forceArchiveTab = nil } }
+            )) {
+                Button("Archive Anyway", role: .destructive) {
+                    if let tab = forceArchiveTab {
+                        Task { _ = await client.archiveTab(tab, force: true) }
+                    }
+                    forceArchiveTab = nil
+                }
+                Button("Cancel", role: .cancel) { forceArchiveTab = nil }
+            } message: {
+                Text(forceArchiveReason.isEmpty ? "This tab is still working. Archiving stops what it is doing." : forceArchiveReason)
+            }
+            .onAppear {
+                handleLaunchArgsIfReady()
+            }
+            .onChange(of: client.tabs.count) { _, _ in
+                handleLaunchArgsIfReady()
+            }
+        }
+    }
+
+    private func handleLaunchArgsIfReady() {
+        guard !didHandleLaunchTab else { return }
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-open-new-tab") {
+            didHandleLaunchTab = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                showNewTabSheet = true
+            }
+            return
+        }
+        if let idx = args.firstIndex(of: "-open-tab"),
+           idx + 1 < args.count {
+            let targetId = args[idx + 1]
+            if targetId == "first", let first = client.tabs.first {
+                didHandleLaunchTab = true
+                navPath.append(first.id)
+            } else if client.tabs.contains(where: { $0.id == targetId }) {
+                didHandleLaunchTab = true
+                navPath.append(targetId)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sectionHeader(_ section: SectionGroup) -> some View {
+        HStack(spacing: 8) {
+            if let h = section.harness {
+                HarnessLogoView(harness: h, size: 13)
+            }
+
+            Text(section.title)
+                .font(.caption.weight(.bold))
+                .textCase(.uppercase)
+                .foregroundStyle(GodTermTheme.faint)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if let acc = section.account, let left = acc.bestLeftPct {
+                HStack(spacing: 5) {
+                    QuotaMeterBar(leftPct: left, width: 44, height: 4)
+                    Text("\(left)%")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(GodTermTheme.quotaColor(leftPct: left))
+                }
+            }
+
+            Text("\(section.tabs.count)")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(GodTermTheme.dim)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(GodTermTheme.surfaceElevated, in: Capsule())
+
+            if grouping == .project, let folder = section.folder {
+                Button {
+                    Haptics.light()
+                    newTabPresetDir = folder
+                    showNewTabSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(GodTermTheme.sage)
+                        .padding(4)
+                        .background(GodTermTheme.sage.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func tabContextMenuButtons(for tab: GodTermTab) -> some View {
+        Button {
+            Task { await client.togglePin(tab: tab) }
+        } label: {
+            Label(tab.pinned ? "Unpin" : "Pin", systemImage: tab.pinned ? "pin.slash" : "pin")
+        }
+
+        Button {
+            renamingTab = tab
+            renameDraft = tab.name
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+
+        if tab.isWorking {
+            Button {
+                Task { await client.interruptTab(tab) }
+            } label: {
+                Label("Interrupt (Esc)", systemImage: "stop.circle")
+            }
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            requestArchive(tab)
+        } label: {
+            Label("Archive Tab", systemImage: "archivebox")
+        }
+
+        Button(role: .destructive) {
+            Task { await client.closeTab(tab) }
+        } label: {
+            Label("Close Tab", systemImage: "xmark.circle")
+        }
+    }
+
+    private func requestArchive(_ tab: GodTermTab) {
+        Task {
+            let res = await client.archiveTab(tab, force: false)
+            if res.needsForce {
+                forceArchiveTab = tab
+                forceArchiveReason = res.error ?? "This tab is working. Archiving stops what it is doing."
+            }
+        }
+    }
+
+    private var connectionPill: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(
+                    client.isDemo || client.status.isReconnecting
+                        ? GodTermTheme.sand
+                        : GodTermTheme.sage
+                )
+                .frame(width: 7, height: 7)
+            Text(client.isDemo ? "Demo" : (client.status.isReconnecting ? "Offline" : "Live"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(GodTermTheme.fg)
+                .lineLimit(1)
+        }
+        .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
+
+    private var statusSummaryHeader: some View {
+        HStack(spacing: 10) {
+            summaryTile(
+                value: "\(client.tabs.count)",
+                label: "Active Tabs",
+                color: GodTermTheme.slate
+            )
+            summaryTile(
+                value: "\(client.tabs.filter(\.isWorking).count)",
+                label: "Working",
+                color: GodTermTheme.sage
+            )
+            Button {
+                Haptics.light()
+                client.selectedMainTab = 1
+            } label: {
+                summaryTile(
+                    value: "\(client.approvals.count)",
+                    label: "Approvals",
+                    color: client.approvals.isEmpty ? GodTermTheme.dim : GodTermTheme.sand
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func summaryTile(value: String, label: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value)
+                .font(.title2.monospacedDigit().weight(.bold))
+                .foregroundStyle(color)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(GodTermTheme.dim)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(GodTermTheme.border, lineWidth: 1))
+    }
+
+    private var filterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(TabFilter.allCases) { filter in
+                    let active = selectedFilter == filter
+                    Button {
+                        Haptics.light()
+                        selectedFilter = filter
+                    } label: {
+                        Text(filter.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(active ? GodTermTheme.bg : GodTermTheme.fg)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(active ? GodTermTheme.sage : GodTermTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(active ? Color.clear : GodTermTheme.border, lineWidth: 1))
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "tray")
+                .font(.largeTitle)
+                .foregroundStyle(GodTermTheme.faint)
+            Text("No matching tabs")
+                .font(.headline)
+                .foregroundStyle(GodTermTheme.fg)
+            Text(selectedHarness != nil
+                 ? "No \(GodTermTheme.harnessDisplayName(selectedHarness!)) tabs match this filter."
+                 : "Adjust your filter or tap + to open a new agent tab.")
+                .font(.caption)
+                .foregroundStyle(GodTermTheme.dim)
+            if selectedHarness != nil || selectedFilter != .all || !searchText.isEmpty {
+                Button("Reset Filters") {
+                    selectedHarness = nil
+                    selectedFilter = .all
+                    searchText = ""
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(GodTermTheme.sage)
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    }
+}
+
+private struct TabRowCard: View {
+    let tab: GodTermTab
+    let onPin: () -> Void
+    let onRename: () -> Void
+    let onInterrupt: () -> Void
+    let onArchive: () -> Void
+    let onClose: () -> Void
+
+    private var statusColor: Color {
+        if tab.needsAttention { return GodTermTheme.sand }
+        if tab.isWorking { return GodTermTheme.sage }
+        return GodTermTheme.dim
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                HarnessBadgeView(harness: tab.harness, boxSize: 26, cornerRadius: 7)
+
+                Text(tab.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(GodTermTheme.fg)
+                    .lineLimit(1)
+
+                if tab.pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(GodTermTheme.faint)
+                }
+
+                if tab.queuedPrompts > 0 {
+                    Text("+\(tab.queuedPrompts)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(GodTermTheme.slate)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(GodTermTheme.slate.opacity(0.16), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                // Active loops / scheduled jobs dots matching GodTerm Web
+                if tab.activeIndicatorCount > 0 || tab.pausedIndicatorCount > 0 {
+                    HStack(spacing: 3) {
+                        ForEach(0..<tab.activeIndicatorCount, id: \.self) { _ in
+                            Circle()
+                                .fill(GodTermTheme.sage)
+                                .frame(width: 5, height: 5)
+                        }
+                        ForEach(0..<tab.pausedIndicatorCount, id: \.self) { _ in
+                            Circle()
+                                .fill(GodTermTheme.faint)
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+                }
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                    Text(tab.statusText)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(statusColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(statusColor.opacity(0.13), in: Capsule())
+
+                Menu {
+                    Button { onPin() } label: {
+                        Label(tab.pinned ? "Unpin" : "Pin", systemImage: tab.pinned ? "pin.slash" : "pin")
+                    }
+                    Button { onRename() } label: {
+                        Label("Rename", systemImage: "pencil")
+                    }
+                    if tab.isWorking {
+                        Button { onInterrupt() } label: {
+                            Label("Interrupt (Esc)", systemImage: "stop.circle")
+                        }
+                    }
+                    Divider()
+                    Button(role: .destructive) { onArchive() } label: {
+                        Label("Archive Tab", systemImage: "archivebox")
+                    }
+                    Button(role: .destructive) { onClose() } label: {
+                        Label("Close Tab", systemImage: "xmark.circle")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.dim)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+            }
+
+            if !tab.preview.isEmpty {
+                Text(Self.cleanPreview(tab.preview))
+                    .font(.caption)
+                    .foregroundStyle(GodTermTheme.dim)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 7) {
+                Label(tab.folder, systemImage: "folder")
+                    .font(.caption2)
+                    .foregroundStyle(GodTermTheme.faint)
+                    .lineLimit(1)
+
+                if let git = tab.gitFacts {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9))
+                        Text(git.branch)
+                            .lineLimit(1)
+                        if git.dirty > 0 {
+                            Text("+\(git.dirty)")
+                                .foregroundStyle(GodTermTheme.sand)
+                        }
+                        if git.unpushed > 0 {
+                            Text("↑\(git.unpushed)")
+                                .foregroundStyle(GodTermTheme.sage)
+                        }
+                        if git.behind > 0 {
+                            Text("↓\(git.behind)")
+                                .foregroundStyle(GodTermTheme.coral)
+                        }
+                        if tab.isGitHazard {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(GodTermTheme.coral)
+                        }
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(GodTermTheme.slate)
+                }
+
+                Spacer(minLength: 4)
+
+                if !tab.model.isEmpty {
+                    Text(tab.model)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(GodTermTheme.faint)
+                        .lineLimit(1)
+                } else {
+                    Text(GodTermTheme.harnessDisplayName(tab.harness))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(GodTermTheme.harnessColor(tab.harness).opacity(0.85))
+                }
+            }
+        }
+        .padding(14)
+        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(tab.needsAttention ? GodTermTheme.sand.opacity(0.45) : GodTermTheme.border, lineWidth: 1)
+        )
+    }
+
+    private static func cleanPreview(_ raw: String) -> String {
+        var s = raw
+        s = s.replacingOccurrences(of: "**", with: "")
+        s = s.replacingOccurrences(of: "__", with: "")
+        s = s.replacingOccurrences(of: "`", with: "")
+        s = s.replacingOccurrences(of: "### ", with: "")
+        s = s.replacingOccurrences(of: "## ", with: "")
+        s = s.replacingOccurrences(of: "# ", with: "")
+        return s.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}

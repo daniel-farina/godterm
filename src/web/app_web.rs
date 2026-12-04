@@ -284,6 +284,13 @@ impl App {
                 if let Some(id) = &tab.session_id {
                     v["session_id"] = json!(id);
                 }
+                if let Some(qh) = tab.qwen_harness {
+                    v["qwen_harness"] = json!(qh.id());
+                } else if let Some(a) = self.panes[s].account {
+                    if self.cfg.accounts[a].harness() == crate::harness::Harness::Qwen {
+                        v["qwen_harness"] = json!(self.cfg.accounts[a].qwen_harness().id());
+                    }
+                }
                 let harness = self.panes[s]
                     .account
                     .map(|a| self.cfg.accounts[a].harness())
@@ -292,12 +299,7 @@ impl App {
                     let a = self.panes[s].account?;
                     let sid = tab.session_id.as_deref()?;
                     let cdir = self.cfg.accounts[a].config_dir();
-                    crate::handoff::source_transcript(
-                        harness,
-                        &cdir,
-                        &tab.cwd,
-                        sid,
-                    )
+                    crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
                 });
                 if let Some(prev) = tpath
                     .as_deref()
@@ -358,11 +360,15 @@ impl App {
             if !sh.is_null() {
                 a["sharing"] = sh;
             }
+            if acc.harness() == crate::harness::Harness::Qwen {
+                a["qwen_harness"] = json!(acc.qwen_harness().id());
+            }
         }
         json!(v)
     }
 
     pub fn web_approvals(&self) -> Vec<Value> {
+        let policies = crate::approval_policy::ApprovalPolicies::load();
         let mut v = vec![];
         for p in self.pending_confirms.iter().filter(|p| p.answerable()) {
             let mut tabs: Vec<u64> = vec![];
@@ -373,17 +379,21 @@ impl App {
                 tabs.extend(us.iter().filter_map(|v| v.as_u64()));
             }
             tabs.retain(|u| self.find_tab(*u).is_some());
+            let (risk, risk_reason) = policies.classify(None, &format!("{} {}", p.tool, p.summary));
             v.push(json!({
                 "id": format!("confirm:{}", p.token), "kind": "confirm", "tab": Value::Null,
                 "tabs": tabs, "tool": p.tool,
                 "question": p.summary, "choices": ["yes", "no"],
+                "risk": risk.as_str(), "risk_reason": risk_reason,
             }));
         }
         v.extend(self.tab_asks_json());
         if let Some(a) = &self.assistant.selfswitch.asked {
+            let (risk, risk_reason) = policies.classify(None, &a.question);
             v.push(json!({
                 "id": "switch", "kind": "switch", "tab": Value::Null,
                 "question": a.question, "choices": ["yes", "no"],
+                "risk": risk.as_str(), "risk_reason": risk_reason,
             }));
         }
         for (s, t) in self.all_tabs() {
@@ -424,9 +434,12 @@ impl App {
                         .collect()
                 }
             };
+            let (risk, risk_reason) = policies.classify(Some(&tab.cwd), &q);
             v.push(json!({
                 "id": format!("tab:{}", tab.uid), "kind": "tab", "tab": tab.uid,
-                "name": tab.name(), "question": q, "choices": choices,
+                "name": tab.name(), "folder": crate::config::tilde(&tab.cwd),
+                "question": q, "choices": choices,
+                "risk": risk.as_str(), "risk_reason": risk_reason,
             }));
         }
         v

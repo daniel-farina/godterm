@@ -148,28 +148,42 @@ pub fn from_file(path: &Path, roots: &[PathBuf]) -> Result<String> {
 const DIRS: &[&str] = &[
     "",
     "public",
+    "public/icons",
+    "public/images",
     "static",
     "assets",
+    "assets/icons",
     "assets/images",
     "assets/img",
+    "icons",
     "images",
     "img",
+    "app",
+    "src/app",
+    "src/assets",
+    "app/assets",
+    "web",
+    "web/public",
+    "web/static",
+    "web/assets",
+    "frontend/public",
+    "client/public",
     "docs",
     "docs/assets",
     "docs/images",
     ".github",
     ".github/assets",
-    "web",
-    "web/public",
-    "src/assets",
-    "app/assets",
     "resources",
     "branding",
     "media",
 ];
 const STEMS: &[&str] = &[
     "logo",
+    "app-icon",
+    "appicon",
     "icon",
+    "brand",
+    "mark",
     "apple-touch-icon",
     "favicon",
     "avatar",
@@ -240,6 +254,17 @@ pub fn from_project(cwd: &Path) -> Result<String> {
         bail!("no logo, icon or favicon image found in this tab's folder (looked for logo, icon, apple-touch-icon, favicon, avatar and og images in the folder, public, assets, docs and .github)");
     };
     from_file(&p, &roots_of(cwd))
+}
+
+pub fn auto_from_project(cwd: &Path) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = crate::config::home_dir();
+    if cwd == home || cwd == Path::new("/") {
+        return None;
+    }
+    from_project(cwd).ok()
 }
 
 pub fn new_variation() -> String {

@@ -136,6 +136,7 @@ pub fn ask_accounts(input: &mut dyn BufRead, base: Config) -> Result<Config> {
             scrollback_lines: None,
             config_dir: None,
             harness,
+            qwen_harness: None,
         });
     }
     println!("\nNext: GodTerm opens the slots. Follow each CLI's native login steps.");

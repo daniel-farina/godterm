@@ -27,6 +27,20 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  web-js:
+    name: web JS syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check every ES module in web/js/
+        run: |
+          for f in web/js/*.js; do
+            node --check "$f"
+          done
+
   test:
     name: test (${{ matrix.os }})
     strategy:

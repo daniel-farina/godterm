@@ -172,6 +172,8 @@ pub fn settings_for(sec: Section, cfg: &Config) -> Vec<Setting> {
             g("usage.auto_failover", "When an account runs out", Kind::Choice(&["ask", "auto", "off"]), "ask: a notice offers to move the tab to the account of the same provider with the most left, one yes (Ctrl-a F, a click, or \"move it\") moves it; auto: idle tabs move by themselves and it says so, busy ones are offered; off: nothing."),
             g("ui.blink_attention", "Blink when approval is needed", Kind::Toggle, "The Approvals button in the menu bar turns brick red and blinks slowly (once a second) while anything waits for your yes. Off: it stays solid red without blinking. The blink pauses while the terminal window is not in front."),
             g("tabs.jobs_tools", "Job tools for tab agents", Kind::Toggle, "Give the agent in each Claude and Grok tab a godterm server with only create_job, list_jobs, update_job, delete_job and adopt_loop, limited to that tab, plus a hint to prefer them over CronCreate and /loop (GodTerm jobs survive restarts and show in Loops & schedules). Each new job asks you first. Applies to tabs started or resumed from now on. Codex, Cursor, Antigravity and OpenCode tabs get the tools their CLI can take (docs/CLI_HARNESSES.md)."),
+            g("tabs.cross_tab_messaging", "Cross-tab messaging & handoffs", Kind::Toggle, "Let tab agents discover sibling tabs (list_sibling_tabs), send structured handoffs or questions to another tab (send_tab_message), and read another tab's recent turns (read_sibling_tab). Messages are tagged with the sender tab's name and id. Turn off to isolate tabs from each other."),
+            g("tabs.auto_approve_safe", "Auto-approve safe prompts", Kind::Toggle, "Automatically approve read-only, test, and lint permission prompts (cargo test, git status, pytest, etc.) across tabs. Destructive commands (rm -rf, git push, deploys, sudo) always require explicit review. Per-project overrides can also be configured in ~/.godterm/approval-policies.json."),
             g("codex_bin", "Codex CLI binary", Kind::Text, "Path to codex; empty uses PATH."),
             g("cursor_bin", "Cursor CLI binary", Kind::Text, "Path to cursor-agent or agent; empty detects either on PATH."),
             g("antigravity_bin", "Antigravity CLI binary", Kind::Text, "Path to agy; empty uses PATH."),
@@ -1456,6 +1458,9 @@ pub fn append_account(path: &Path, a: &crate::config::AccountCfg) -> Result<()> 
     t["color"] = value(&a.color);
     if a.harness != "claude" {
         t["harness"] = value(&a.harness);
+    }
+    if let Some(qh) = &a.qwen_harness {
+        t["qwen_harness"] = value(qh);
     }
     if let Some(c) = &a.cwd {
         t["cwd"] = value(c);

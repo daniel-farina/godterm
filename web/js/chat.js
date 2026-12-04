@@ -543,19 +543,63 @@ function choicesOf(a) {
   const c = Array.isArray(a.choices) && (a.choices.length || a.kind === 'tab') ? a.choices : ['yes', 'always', 'no'];
   return c.map((x) => (typeof x === 'string' ? { id: x, label: x[0].toUpperCase() + x.slice(1) } : { id: x.id ?? x.value ?? x.label, label: x.label ?? x.id }));
 }
+const RISKY_RE = /\b(rm\s+-rf|sudo|git\s+push|--force|-f\b|drop\s+table|delete|deploy|publish|truncate|chmod\s+777|bypass|remote_control|privacy\s+off|logout)\b/i;
+const isRiskyAsk = (a) => a?.risk === 'risky' || (!a?.risk && RISKY_RE.test([a?.question, a?.name, a?.kind].filter(Boolean).join(' ')));
+const isSafeAsk = (a) => a?.risk === 'safe';
+const approveChoiceOf = (a) => choicesOf(a).find((c) => /^(yes|approve|allow)/i.test(c.id));
+const denyChoiceOf = (a) => choicesOf(a).find((c) => /^(no|deny|reject)/i.test(c.id));
+
 export function approvalsSheet() {
-  const cards = [...approvals.values()].map((a) => {
+  const list = [...approvals.values()];
+  const safeApprovable = list.filter((a) => !isRiskyAsk(a) && approveChoiceOf(a));
+  const allApprovable = list.filter((a) => approveChoiceOf(a));
+  const allDeniable = list.filter((a) => denyChoiceOf(a));
+
+  const batchBar = list.length >= 2 ? h('div.appr-batch', {},
+    safeApprovable.length ? h('button.btn.sm.pri', {
+      type: 'button',
+      title: 'Approve every pending prompt that looks safe (skips risky commands like push, rm -rf, deploy)',
+      onclick: () => {
+        for (const a of safeApprovable) { const c = approveChoiceOf(a); if (c) answerAsk(a, c.id); }
+        if (!approvals.size) closeSheet(); else approvalsSheet();
+      },
+    }, `Approve all safe (${safeApprovable.length})`) : null,
+    allApprovable.length > safeApprovable.length ? h('button.btn.sm', {
+      type: 'button',
+      onclick: () => {
+        for (const a of allApprovable) { const c = approveChoiceOf(a); if (c) answerAsk(a, c.id); }
+        if (!approvals.size) closeSheet(); else approvalsSheet();
+      },
+    }, `Approve all (${allApprovable.length})`) : null,
+    allDeniable.length ? h('button.btn.sm.bad', {
+      type: 'button',
+      onclick: () => {
+        for (const a of allDeniable) { const c = denyChoiceOf(a); if (c) answerAsk(a, c.id); }
+        if (!approvals.size) closeSheet(); else approvalsSheet();
+      },
+    }, 'Deny all') : null,
+  ) : null;
+
+  const cards = list.map((a) => {
     const t = tabById(typeof a.tab === 'number' ? 't' + a.tab : a.tab);
     const at = t || tabById(askTabs(a)[0]);
+    const risky = isRiskyAsk(a);
+    const safe = isSafeAsk(a);
     const kind = isGod(a) ? ['GodTerm asks: ' + askWhat(a), askAge(a), at ? '' : a.kind === 'tabjob' ? 'its tab is closed' : ''].filter(Boolean).join(' · ') : 'Prompt in the tab\'s terminal';
-    return h('div.lrow.appr', { 'data-id': a.id, 'data-kind': a.kind || '' }, h('div.ct', {}, h('b', {}, t ? t.name : a.name || (a.kind === 'confirm' || a.kind === 'switch' ? 'Assistant' : 'GodTerm')), h('span.cs', {}, t?.account_label || '')),
+    return h('div.lrow.appr' + (risky ? '.risky' : safe ? '.safe' : ''), { 'data-id': a.id, 'data-kind': a.kind || '' },
+      h('div.ct', {}, h('b', {}, t ? t.name : a.name || (a.kind === 'confirm' || a.kind === 'switch' ? 'Assistant' : 'GodTerm')),
+        risky ? h('span.appr-risk', { title: a.risk_reason || 'Needs review' }, 'Review') : null,
+        safe ? h('span.appr-safe', { title: a.risk_reason || 'Classified safe by approval policy' }, 'Safe') : null,
+        h('span.cs', {}, t?.account_label || '')),
       h('div.appr-k', {}, h('span', {}, kind), at && choicesOf(a).length ? h('button.appr-go', { type: 'button', onclick: () => showTab(at.id) }, 'Show the tab') : null),
       h('div.appr-q', {}, a.question || ''),
       h('div.appr-btns', {}, choicesOf(a).length ? choicesOf(a).map((c) => h('button.btn' + (/^(yes|approve|allow)/i.test(c.id) ? '.pri' : /^(no|deny|reject)/i.test(c.id) ? '.bad' : ''), {
         onclick: () => { answerAsk(a, c.id); if (!approvals.size) closeSheet(); },
       }, c.label)) : [h('span.dim', {}, 'GodTerm cannot read this prompt: answer it in the tab'), t ? h('button.btn.pri', { onclick: () => showTab(t.id) }, 'Show the tab') : null]));
   });
-  openSheet({ kind: 'approvals' }, h('div.sh-title', {}, h('span', {}, 'Approvals'), h('button.ib', { 'aria-label': 'Close', onclick: closeSheet, html: icon('x') })),
+  openSheet({ kind: 'approvals' },
+    h('div.sh-title', {}, h('span', {}, list.length ? `Approvals (${list.length})` : 'Approvals'), h('button.ib', { 'aria-label': 'Close', onclick: closeSheet, html: icon('x') })),
+    batchBar,
     cards.length ? h('div.list', {}, cards) : emptyState('Nothing waits for you', 'A tab at a permission prompt, or a yes GodTerm asks you for, shows up here.', { label: 'Close', fn: closeSheet }));
 }
 

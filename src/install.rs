@@ -250,15 +250,120 @@ fn chmod_x(p: &Path) -> Result<()> {
 
 const MACOS_APP_M: &str = include_str!("mac_app.m");
 
+fn parse_codesign_identity(out: &str) -> Option<String> {
+    let mut dev_id: Option<String> = None;
+    let mut apple_dev: Option<String> = None;
+    for line in out.lines() {
+        if line.contains("CSSMERR_TP_CERT_") || line.contains("REVOKED") || line.contains("EXPIRED")
+        {
+            continue;
+        }
+        let trimmed = line.trim();
+        let mut parts = trimmed.split_whitespace();
+        let _idx = parts.next();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if line.contains("\"Developer ID Application:") && dev_id.is_none() {
+            dev_id = Some(hash.to_string());
+        } else if line.contains("\"Apple Development:") && apple_dev.is_none() {
+            apple_dev = Some(hash.to_string());
+        }
+    }
+    dev_id.or(apple_dev)
+}
+
+pub fn pick_codesign_identity() -> String {
+    if let Ok(explicit) = std::env::var("GODTERM_CODESIGN_IDENTITY") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if !cfg!(target_os = "macos") || cfg!(test) {
+        return "-".into();
+    }
+    Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_codesign_identity(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn shell_stamp(plist_xml: &str, bin: &Path, identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(MACOS_APP_M.as_bytes());
+    h.update(b"\0");
+    h.update(plist_xml.as_bytes());
+    h.update(b"\0");
+    h.update(LAUNCHER.as_bytes());
+    h.update(b"\0");
+    h.update(bin.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(identity.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn app_signature_valid(app: &Path) -> bool {
+    Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn sign_binary_stable(bin: &Path, identity: &str) {
+    if identity == "-" || !bin.is_file() {
+        return;
+    }
+    let _ = Command::new("/usr/bin/codesign")
+        .args(["--force", "-s", identity, "--identifier", "dev.godterm.cli"])
+        .arg(bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub fn write_app(app: &Path, bin: &Path) -> Result<()> {
     let contents = app.join("Contents");
+    let exe = contents.join("MacOS/GodTerm");
+    let stamp_path = contents.join("Resources/shell.sha");
+    let plist_xml = plist(env!("CARGO_PKG_VERSION"));
+
+    let mac_native = cfg!(target_os = "macos") && !cfg!(test);
+    let identity = if mac_native {
+        pick_codesign_identity()
+    } else {
+        "-".into()
+    };
+    let want_stamp = shell_stamp(&plist_xml, bin, &identity);
+
+    // If the bundle already matches this exact build+identity and its code signature is valid,
+    // leave the sealed bundle untouched so macOS TCC (Full Disk Access, Accessibility) stays intact.
+    if mac_native {
+        sign_binary_stable(bin, &identity);
+        let unchanged = exe.is_file()
+            && std::fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|s| s.trim() == want_stamp)
+            && app_signature_valid(app);
+        if unchanged {
+            return Ok(());
+        }
+    }
+
     std::fs::create_dir_all(contents.join("MacOS"))?;
     std::fs::create_dir_all(contents.join("Resources"))?;
     std::fs::write(contents.join("Resources/godterm.icns"), ICON)?;
-    std::fs::write(
-        contents.join("Info.plist"),
-        plist(env!("CARGO_PKG_VERSION")),
-    )?;
+    std::fs::write(contents.join("Info.plist"), &plist_xml)?;
     let run = contents.join("Resources/run.sh");
     std::fs::write(&run, run_sh(bin))?;
     chmod_x(&run)?;
@@ -269,13 +374,22 @@ pub fn write_app(app: &Path, bin: &Path) -> Result<()> {
         contents.join("Resources/bin.path"),
         format!("{}\n", bin.display()),
     )?;
-    let exe = contents.join("MacOS/GodTerm");
+
     let mut built_macho = false;
-    if cfg!(target_os = "macos") && !cfg!(test) {
+    if mac_native {
+        // Write shell.sha BEFORE codesign so the sealed bundle contains it and verifies cleanly.
+        let _ = std::fs::write(&stamp_path, format!("{want_stamp}\n"));
         let tmp_m = std::env::temp_dir().join(format!("godterm-shell-{}.m", std::process::id()));
         if std::fs::write(&tmp_m, MACOS_APP_M).is_ok() {
             let ok = Command::new("/usr/bin/cc")
-                .args(["-x", "objective-c", "-fobjc-arc", "-O2", "-Wall"])
+                .args([
+                    "-x",
+                    "objective-c",
+                    "-fobjc-arc",
+                    "-mmacosx-version-min=12.0",
+                    "-O2",
+                    "-Wall",
+                ])
                 .arg(&tmp_m)
                 .args(["-framework", "Cocoa", "-framework", "WebKit", "-o"])
                 .arg(&exe)
@@ -286,19 +400,35 @@ pub fn write_app(app: &Path, bin: &Path) -> Result<()> {
             let _ = std::fs::remove_file(&tmp_m);
             if ok {
                 let _ = chmod_x(&exe);
-                let _ = Command::new("/usr/bin/codesign")
+                let signed = Command::new("/usr/bin/codesign")
                     .args([
                         "--force",
                         "--deep",
                         "-s",
-                        "-",
+                        &identity,
                         "--identifier",
                         "dev.godterm.launcher",
                     ])
                     .arg(app)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .status();
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !signed && identity != "-" {
+                    let _ = Command::new("/usr/bin/codesign")
+                        .args([
+                            "--force",
+                            "--deep",
+                            "-s",
+                            "-",
+                            "--identifier",
+                            "dev.godterm.launcher",
+                        ])
+                        .arg(app)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
                 built_macho = true;
             }
         }
@@ -574,5 +704,28 @@ mod tests {
         std::fs::write(&link, "not a link").unwrap();
         assert!(!link_cli(&link, &bin).unwrap());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn picks_valid_developer_id_skipping_revoked_certs() {
+        let sample = r#"
+  1) 27524689932B923923DB6921850155F2BFDF3044 "Apple Development: Daniel Farina (589K868KGM)" (CSSMERR_TP_CERT_REVOKED)
+  2) DF23E745E6884B7C1B5014219CEA03C5681B4D87 "Apple Development: Daniel Farina (589K868KGM)"
+  3) 2835EC126AFA5B2ABC0C157DCA9C414A52C2EFCE "Developer ID Application: Daniel Farina (ST6RKUS2KP)"
+  4) 8261BB680A3938FC590376E4C7E42DB80901C237 "Apple Distribution: Daniel Farina (ST6RKUS2KP)"
+"#;
+        assert_eq!(
+            parse_codesign_identity(sample).as_deref(),
+            Some("2835EC126AFA5B2ABC0C157DCA9C414A52C2EFCE")
+        );
+        let dev_only = r#"
+  1) 27524689932B923923DB6921850155F2BFDF3044 "Apple Development: Test" (CSSMERR_TP_CERT_REVOKED)
+  2) DF23E745E6884B7C1B5014219CEA03C5681B4D87 "Apple Development: Test"
+"#;
+        assert_eq!(
+            parse_codesign_identity(dev_only).as_deref(),
+            Some("DF23E745E6884B7C1B5014219CEA03C5681B4D87")
+        );
+        assert_eq!(parse_codesign_identity("0 valid identities found"), None);
     }
 }

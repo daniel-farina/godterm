@@ -241,7 +241,7 @@ export function qrMatrix(text) {
   return bestGrid;
 }
 
-export function qrSvg(text, quiet = 3) {
+export function qrSvg(text, quiet = 4) {
   const g = qrMatrix(text);
   const n = g.length;
   const full = n + quiet * 2;
@@ -251,5 +251,5 @@ export function qrSvg(text, quiet = 3) {
       if (g[r][c]) d += `M${c + quiet},${r + quiet}h1v1h-1z`;
     }
   }
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${full} ${full}" shape-rendering="crispEdges" role="img" aria-label="QR code to open GodTerm on your phone"><rect width="${full}" height="${full}" fill="#ffffff" rx="2"/><path d="${d}" fill="#111317"/></svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${full} ${full}" shape-rendering="crispEdges" stroke="none" stroke-width="0" style="stroke:none;stroke-width:0;fill:none" role="img" aria-label="QR code to open GodTerm on your phone"><rect width="${full}" height="${full}" fill="#ffffff" stroke="none" rx="2"/><path d="${d}" fill="#111317" stroke="none"/></svg>`;
 }

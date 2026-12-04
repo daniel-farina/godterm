@@ -2,7 +2,7 @@ import { $, h, esc, on, emit, store, icon, isDesk, pctClass, debounce, hscroll, 
 import { S } from './state.js';
 import { emailOf } from './emails.js';
 import { panes } from './term.js';
-import { HARNESS, HCOLOR, HGLYPH, hlogo, harnessOf, hbadge, avatarHtml, avatarsOn } from './avatar.js';
+import { HARNESS, HCOLOR, HGLYPH, hlogo, harnessOf, hbadge, avatarHtml, avatarsOn, qwenPillHtml, qwenPillMeta, qwenCornerBadgeHtml } from './avatar.js';
 import { findText, foundHtml, foundClick, onFound, foundNone } from './find.js';
 import { waitWords, needsOk } from './asks.js';
 
@@ -71,20 +71,30 @@ function cmp(a, b) {
 
 const STATUS = ['Needs you', 'Working', 'Ready', 'Other'];
 const statusOf = (t) => waits(t) ? 0 : BUSY.has(t.state) || t.busy ? 1 : t.state === 'ready' ? 2 : 3;
+function projectMeta(folder) {
+  const raw = String(folder || '').trim().replace(/\/+$/, '');
+  if (!raw || raw === '~') return { key: raw || 'Other', name: raw === '~' ? 'Home (~)' : 'No project', folder: raw };
+  // Collapse sibling worktree directories like repo-wt-feat back under their base project name when present.
+  const base = raw.split('/').pop() || raw;
+  const canonical = base.replace(/-wt-[^/]+$/i, '') || base;
+  const parent = raw.slice(0, raw.length - base.length);
+  return { key: parent + canonical, name: canonical, folder: parent + canonical };
+}
 function groups(tabs) {
   if (grp === 'none') return [{ label: '', tabs: [...tabs].sort(cmp) }];
   const by = new Map();
   for (const t of tabs) {
-    let k = t.account_label || 'Other', label = k, rank = 0;
+    let k = t.account_label || 'Other', label = k, rank = 0, folder = '';
     if (grp === 'harness') { k = harnessOf(t); label = HARNESS[k] || k; }
+    else if (grp === 'project') { const pm = projectMeta(t.folder); k = pm.key; label = pm.name; folder = pm.folder; }
     else if (grp === 'folder') k = label = t.folder || 'No folder';
     else if (grp === 'state') { rank = statusOf(t); k = label = STATUS[rank]; }
-    if (!by.has(k)) by.set(k, { label, rank, acct: t.account, tabs: [] });
+    if (!by.has(k)) by.set(k, { label, rank, acct: t.account, folder, tabs: [] });
     by.get(k).tabs.push(t);
   }
   const out = [...by.values()];
   if (grp === 'state') out.sort((a, b) => a.rank - b.rank);
-  if (grp === 'folder') out.sort((a, b) => a.label.localeCompare(b.label));
+  if (grp === 'folder' || grp === 'project') out.sort((a, b) => a.label.localeCompare(b.label));
   for (const g of out) g.tabs.sort(cmp);
   return out;
 }
@@ -108,9 +118,9 @@ function sub(t) {
   else if (t.state && t.state !== 'ready') bits.push(t.state);
   if (t.waiting_for) bits.push(t.waiting_for);
   if (t.move_pending) bits.push('→ ' + t.move_pending.to + ' when ' + t.move_pending.waiting_for + ' end');
-  if (t.folder && grp !== 'folder') bits.push(t.folder);
+  if (t.folder && grp !== 'folder' && grp !== 'project') bits.push(t.folder);
   if (t.active_at && (sort === 'recent' || sort === 'oldest')) bits.push(agoWords(activeAt(t)));
-  if (grp === 'harness' && t.account_label) bits.push(t.account_label);
+  if ((grp === 'harness' || grp === 'project') && t.account_label) bits.push(t.account_label);
   return bits.join(' · ');
 }
 
@@ -121,7 +131,11 @@ function render() {
   if (!seen()) { dirty = true; return; }
   dirty = false;
   const list = $('#list');
-  const shown = new Set(panes.visible().map((p) => p.id));
+  const vis = panes.visible();
+  const paneSlot = new Map();
+  vis.forEach((p, idx) => { if (p.id && !paneSlot.has(p.id)) paneSlot.set(p.id, idx + 1); });
+  const focusId = panes.focused()?.id || '';
+  const multi = panes.n > 1;
   let html = '';
   const av = avatarsOn();
   const open = S.tabs.filter(keep);
@@ -131,20 +145,49 @@ function render() {
     if (grp === 'account') {
       const a = S.accounts.find((x) => x.account === g.acct);
       const left = a?.effective_left_pct ?? a?.five_hour_left_pct;
+      const eta = a?.quota_forecast?.eta_minutes;
+      const etaTip = eta != null && eta > 0 && eta <= 90 ? ` (~${eta}m left at current burn)` : '';
       html += `<div class="acct"><span class="an">${esc(g.label)}${a?.harness && a.harness !== 'claude' ? ' · ' + esc(a.harness) : ''}${emailOf(a) ? ` <span class="em">${esc(emailOf(a))}</span>` : ''}</span>`;
-      if (left != null) html += `<span class="meter" title="${esc(left)}% left"><i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i></span>`;
+      if (left != null) html += `<span class="meter" title="${esc(left)}% left${esc(etaTip)}"><i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i></span>`;
       html += `<span>${g.tabs.length}</span></div>`;
+    } else if (grp === 'project') {
+      const gitTab = g.tabs.find((t) => t.git);
+      const branch = gitTab ? String(gitTab.git).split(/\s+/)[0] : '';
+      const hasBrowser = g.tabs.some((t) => t.browser_bound || (Array.isArray(t.bound_profiles) && t.bound_profiles.length));
+      const busyCount = g.tabs.filter((t) => BUSY.has(t.state) || t.busy).length;
+      html += `<div class="acct proj-hd"><span class="an" title="${esc(g.folder || g.label)}">${esc(g.label)}${branch ? ` <span class="proj-br">${esc(branch)}</span>` : ''}${hasBrowser ? ' <span class="proj-br" title="Chrome profile bound">Chrome</span>' : ''}</span>` +
+        `<span class="proj-rt">${busyCount ? `<span class="proj-busy" title="${busyCount} working">${busyCount}●</span>` : ''}<span>${g.tabs.length}</span>${g.folder ? `<button type="button" class="proj-add" data-proj-new="${esc(g.folder)}" title="New tab in ${esc(g.label)}" aria-label="New tab in ${esc(g.label)}">+</button>` : ''}</span></div>`;
     } else if (grp !== 'none') {
       html += `<div class="acct"><span class="an" title="${esc(g.label)}">${esc(g.label)}</span><span>${g.tabs.length}</span></div>`;
     }
+const cleanPreview = (s) => String(s || '')
+  .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  .replace(/`([^`]*)`/g, '$1')
+  .replace(/\*\*([^*]+)\*\*/g, '$1')
+  .replace(/__([^_]+)__/g, '$1')
+  .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?:;]|$)/g, '$1$2')
+  .replace(/^\s{0,3}(?:#{1,6}|>|[-*+])\s+/gm, '')
+  .replace(/\s+/g, ' ')
+  .trim();
+const isGitHazard = (w) => /conflict|detach|rebase|merge|diverge|behind|error|fail|corrupt/i.test(String(w || ''));
+
     for (const t of g.tabs) {
       const need = needsOk(t);
       const qn = t.queued_prompts || 0;
       const meta = sub(t);
-      const prev = !need && t.preview ? t.preview : '';
-      html += `<div class="row${shown.has(t.id) ? ' on' : ''}${av ? ' hasav' : ''}${tcOf(t) ? ' tc" style="' + tcStyle(t) : ''}" role="listitem" tabindex="0" aria-current="${shown.has(t.id)}" data-id="${esc(t.id)}" draggable="${isDesk()}">` +
-        `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t))}${esc(t.name)}${t.pinned ? ' <span class="pin">pinned</span>' : ''}${need ? ' <span class="need-q" title="Needs your input">?</span>' : ''}${qn > 0 ? ` <span class="q-pill" title="${qn} queued prompt${qn > 1 ? 's' : ''}">+${qn}</span>` : ''}${t.git_warn ? ` <span class="gitw" style="color:var(--warn)" title="Git: ${esc(t.git_warn)}">⚠</span>` : ''}</span>` +
-        `<span class="s${need ? ' need' : ''}">${t.route ? `<span class="rtb" data-s="${t.route.state === 'on' || t.route.state === 'idle' ? 'on' : 'warn'}" title="${esc(t.route.detail || 'Routed via ' + t.route.name)}">via ${esc(t.route.name)}</span> ` : ''}${prev ? `<span class="prev" title="${esc(prev)}">${esc(prev)}</span>` : esc(meta)}</span>${prev && meta ? `<span class="s s-meta">${esc(meta)}</span>` : ''}</span>${indicators(t)}<button class="ib ar" data-arch="1" aria-label="${!t.running && !t.session_id ? 'Remove empty tab ' : 'Archive '}${esc(t.name)}" title="${!t.running && !t.session_id ? 'Remove empty tab' : 'Archive (undo for 5 s)'}">${icon(!t.running && !t.session_id ? 'x' : 'archive')}</button><button class="ib" data-act="1" aria-label="Tab actions" title="Tab actions">${icon('dots')}</button></div>`;
+      const prev = !need && t.preview ? cleanPreview(t.preview) : '';
+      const gitTag = !t.git_warn ? ''
+        : isGitHazard(t.git_warn)
+          ? ` <span class="gitw" style="color:var(--warn)" title="Git: ${esc(t.git_warn)}">⚠</span>`
+          : ` <span class="gitd" title="Git: ${esc(t.git_warn)}"></span>`;
+      const isShown = paneSlot.has(t.id);
+      const isCur = isShown && t.id === focusId;
+      const slot = multi ? paneSlot.get(t.id) : 0;
+      const paneTag = slot ? `<span class="pane-pill${isCur ? ' cur' : ''}" title="Split pane ${slot}${isCur ? ' (selected)' : ''}" aria-label="Pane ${slot}${isCur ? ', selected' : ''}">${slot}</span>` : '';
+      const qhBadge = harnessOf(t) === 'qwen' ? ` ${qwenPillHtml(t.qwen_harness || S.accounts.find((a) => a.account === t.account)?.qwen_harness || 'claude', 'row-qpill')}` : '';
+      html += `<div class="row${isShown ? ' on' : ''}${isCur ? ' cur' : ''}${av ? ' hasav' : ''}${tcOf(t) ? ' tc" style="' + tcStyle(t) : ''}" role="listitem" tabindex="0" aria-current="${isCur ? 'true' : isShown ? 'location' : 'false'}" data-id="${esc(t.id)}" draggable="${isDesk()}">` +
+        `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t), t)}${esc(t.name)}${qhBadge}${t.pinned ? ` <span class="pin-ic" title="Pinned" aria-label="Pinned">${icon('pin')}</span>` : ''}${need ? ' <span class="need-q" title="Needs your input">?</span>' : ''}${qn > 0 ? ` <span class="q-pill" title="${qn} queued prompt${qn > 1 ? 's' : ''}">+${qn}</span>` : ''}${gitTag}</span>` +
+        `<span class="s${need ? ' need' : ''}">${t.route ? `<span class="rtb" data-s="${t.route.state === 'on' || t.route.state === 'idle' ? 'on' : 'warn'}" title="${esc(t.route.detail || 'Routed via ' + t.route.name)}">via ${esc(t.route.name)}</span> ` : ''}${prev ? `<span class="prev" title="${esc(prev)}">${esc(prev)}</span>` : esc(meta)}</span>${prev && meta ? `<span class="s s-meta">${esc(meta)}</span>` : ''}</span>${indicators(t)}${paneTag}<button class="ib ar" data-arch="1" aria-label="${!t.running && !t.session_id ? 'Remove empty tab ' : 'Archive '}${esc(t.name)}" title="${!t.running && !t.session_id ? 'Remove empty tab' : 'Archive (undo for 5 s)'}">${icon(!t.running && !t.session_id ? 'x' : 'archive')}</button><button class="ib act-b" data-act="1" aria-label="Tab actions" title="Tab actions">${icon('dots')}</button></div>`;
     }
   }
 
@@ -175,6 +218,8 @@ function renderDock() {
     if (!byH.has(k)) byH.set(k, { key: k, accts: [], tabs: [] });
     byH.get(k).tabs.push(t);
   }
+  // Always surface Qwen4 as a first-class circular ring in #side-dock so users can launch/configure it in 1 click.
+  if (!byH.has('qwen')) byH.set('qwen', { key: 'qwen', accts: [], tabs: [] });
   const items = [...byH.values()];
   if (items.length === 0) { dock.hidden = true; return; }
   dock.hidden = false;
@@ -204,18 +249,34 @@ function renderDock() {
     const on = hfilter.has(k);
     const dim = filtering && !on;
     const dash = ((100 - pct) / 100) * C;
-    const tip = `${HARNESS[k] || k} · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}${best != null ? ` · ${best}% best left` : ''}${need ? ' · needs input' : busy ? ' · working' : ''} (click to focus, Shift/⌘-click to multi-select, right-click for actions)`;
+    const isQwen = k === 'qwen';
+    const qh = isQwen ? (it.tabs[0]?.qwen_harness || it.accts[0]?.qwen_harness || store.get('qwen.harness', 'claude') || 'claude') : null;
+    const qLabel = qh ? qwenPillMeta(qh).label : '';
+    const tip = isQwen
+      ? `Qwen4 (${qLabel} harness) · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}${it.tabs.length ? ' (click to focus, right-click for setup/new tab)' : ' (click to launch or set up Qwen4)'}`
+      : `${HARNESS[k] || k} · ${it.tabs.length} ${it.tabs.length === 1 ? 'tab' : 'tabs'}${best != null ? ` · ${best}% best left` : ''}${need ? ' · needs input' : busy ? ' · working' : ''} (click to focus, Shift/⌘-click to multi-select, right-click for actions)`;
     const mark = hlogo(k) || `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">${HGLYPH[k] || '<circle cx="12" cy="12" r="5"/>'}</svg>`;
-    html += `<button type="button" class="dock-ring${on ? ' on' : ''}${dim ? ' dim' : ''}${busy ? ' busy' : ''}${need ? ' need' : ''}${best != null && best < 15 ? ' low' : ''}" data-h="${esc(k)}" style="--hc:${col}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">` +
+    const cornerBadge = isQwen && qh !== 'qwen_code' ? qwenCornerBadgeHtml(qh) : '';
+    html += `<button type="button" class="dock-ring${on ? ' on' : ''}${dim ? ' dim' : ''}${busy ? ' busy' : ''}${need ? ' need' : ''}${best != null && best < 15 ? ' low' : ''}" data-h="${esc(k)}" data-tabs="${it.tabs.length}" style="--hc:${col}" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tip)}">` +
       `<svg class="dr-svg" viewBox="0 0 38 38" aria-hidden="true"><circle class="dr-bg" cx="19" cy="19" r="16"/><circle class="dr-arc" cx="19" cy="19" r="16" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${dash.toFixed(1)}"/></svg>` +
       `<span class="dr-ic" aria-hidden="true">${mark}</span>` +
-      `${need ? '<i class="dr-dot"></i>' : ''}</button>`;
+      `${cornerBadge}${need ? '<i class="dr-dot"></i>' : ''}</button>`;
   }
   if (html === lastDock) return;
   lastDock = html;
   dock.innerHTML = html;
 }
 export const renderTabs = () => { if (dirty || seen()) render(); };
+export const getGroupMode = () => grp;
+export function setGroupMode(next) {
+  const sel = $('#tgroup');
+  if (sel && [...sel.options].some((o) => o.value === next)) {
+    grp = next;
+    sel.value = next;
+    store.set('tgroup', next);
+    render();
+  }
+}
 
 export const tabOrder = () => groups(S.tabs).flatMap((g) => g.tabs).map((t) => t.id);
 
@@ -237,6 +298,13 @@ export function initTabs() {
   onFound(render);
   const list = $('#list');
   list.addEventListener('click', (e) => {
+    const pbtn = e.target.closest('[data-proj-new]');
+    if (pbtn) {
+      e.stopPropagation();
+      const dir = pbtn.dataset.projNew || '';
+      import('./manage.js').then((m) => m.newTabSheet(null, dir));
+      return;
+    }
     if (foundClick(e)) return;
     const row = e.target.closest('.row');
     if (!row) return;
@@ -280,6 +348,10 @@ export function initTabs() {
       const b = e.target.closest('.dock-ring');
       if (!b) return;
       const k = b.dataset.h || '';
+      if (k === 'qwen' && Number(b.dataset.tabs || 0) === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        import('./qwen4.js').then((m) => m.qwen4Sheet());
+        return;
+      }
       if (!k) {
         hfilter.clear();
       } else if (e.metaKey || e.ctrlKey || e.shiftKey) {
@@ -298,15 +370,18 @@ export function initTabs() {
       e.preventDefault();
       const k = b.dataset.h;
       const r = b.getBoundingClientRect();
-      const [{ openMenu, closeSheet }, { newTabSheet }, { accountsSheet }] = await Promise.all([
+      const [{ openMenu, closeSheet }, { newTabSheet }, { accountsSheet }, qwenMod] = await Promise.all([
         import('./sheet.js'),
         import('./manage.js'),
         import('./accounts.js'),
+        k === 'qwen' ? import('./qwen4.js') : Promise.resolve(null),
       ]);
       const onlyK = hfilter.size === 1 && hfilter.has(k);
       openMenu({ x: r.left, y: r.top - 8, up: true }, h('div.mbody.slide', {},
         h('div.mhead', {}, h('div.mt', {}, HARNESS[k] || k)),
         h('div.list', {},
+          k === 'qwen' ? h('button.li', { type: 'button', onclick: () => { closeSheet(); qwenMod.qwen4Sheet(); } },
+            h('span.ll', {}, 'Launch / Configure Qwen4 (Harness & Server)')) : null,
           h('button.li', { type: 'button', onclick: () => { closeSheet(); if (onlyK) hfilter.clear(); else hfilter = new Set([k]); render(); } },
             h('span.ll', {}, onlyK ? 'Show all providers' : `Only ${HARNESS[k] || k}`)),
           h('button.li', { type: 'button', onclick: () => { closeSheet(); if (hfilter.has(k)) hfilter.delete(k); else hfilter.add(k); render(); } },

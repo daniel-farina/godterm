@@ -42,6 +42,9 @@ pub struct AccountCfg {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen_harness: Option<String>,
 }
 
 pub const PERMISSION_MODES: &[&str] = &[
@@ -100,6 +103,8 @@ pub struct Config {
     pub antigravity_bin: Option<String>,
     #[serde(default)]
     pub opencode_bin: Option<String>,
+    #[serde(default)]
+    pub qwen_bin: Option<String>,
 
     #[serde(default)]
     pub grok_claude_compat: GrokCompat,
@@ -436,11 +441,17 @@ impl Default for UiCfg {
 #[serde(default)]
 pub struct TabsCfg {
     pub jobs_tools: bool,
+    pub cross_tab_messaging: bool,
+    pub auto_approve_safe: bool,
 }
 
 impl Default for TabsCfg {
     fn default() -> Self {
-        TabsCfg { jobs_tools: true }
+        TabsCfg {
+            jobs_tools: true,
+            cross_tab_messaging: true,
+            auto_approve_safe: false,
+        }
     }
 }
 
@@ -988,6 +999,7 @@ impl Default for Config {
             cursor_bin: None,
             antigravity_bin: None,
             opencode_bin: None,
+            qwen_bin: None,
             grok_claude_compat: GrokCompat::default(),
             autostart: true,
             refresh_secs: 60,
@@ -1048,6 +1060,7 @@ impl Default for Config {
                     scrollback_lines: None,
                     config_dir: None,
                     harness: crate::config::default_harness(),
+                    qwen_harness: None,
                 })
                 .collect(),
             voice: VoiceCfg::default(),
@@ -1372,6 +1385,13 @@ impl AccountCfg {
         crate::harness::Harness::of(&self.harness)
     }
 
+    pub fn qwen_harness(&self) -> crate::qwen4::QwenHarness {
+        self.qwen_harness
+            .as_deref()
+            .map(crate::qwen4::QwenHarness::of)
+            .unwrap_or(crate::qwen4::QwenHarness::Claude)
+    }
+
     pub fn config_dir(&self) -> PathBuf {
         match self.config_dir.as_deref().filter(|d| !d.trim().is_empty()) {
             Some(d) => expand_tilde(d),
@@ -1403,6 +1423,7 @@ impl Config {
             Harness::Cursor => &self.cursor_bin,
             Harness::Antigravity => &self.antigravity_bin,
             Harness::OpenCode => &self.opencode_bin,
+            Harness::Qwen => &self.qwen_bin,
         };
         h.bin(configured.as_deref())
     }
@@ -1516,6 +1537,7 @@ impl Config {
         let h = a.harness();
         if !h.integrated()
             && h != crate::harness::Harness::Antigravity
+            && h != crate::harness::Harness::Qwen
             && self.permission_mode == "bypass"
         {
             return "default".into();

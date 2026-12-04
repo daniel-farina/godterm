@@ -112,18 +112,32 @@ pub fn status(run: Run, web_port: u16) -> Remote {
         return r;
     };
     if let Some(web) = serve["Web"].as_object() {
+        let mut fallback: Option<(String, u16, bool)> = None;
         for (hp, cfg) in web {
             if proxies_to(cfg, web_port) {
                 let (host, port) = split_hostport(hp);
-                r.https_port = port;
-                r.url = if port == 443 {
+                let url = if port == 443 {
                     format!("https://{host}")
                 } else {
                     format!("https://{host}:{port}")
                 };
-                r.public = serve["AllowFunnel"][hp.as_str()].as_bool() == Some(true);
-                break;
+                let public = serve["AllowFunnel"][hp.as_str()].as_bool() == Some(true);
+                if !r.host.is_empty() && host.eq_ignore_ascii_case(&r.host) {
+                    r.https_port = port;
+                    r.url = url;
+                    r.public = public;
+                    fallback = None;
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some((url, port, public));
+                }
             }
+        }
+        if let Some((url, port, public)) = fallback {
+            r.https_port = port;
+            r.url = url;
+            r.public = public;
         }
     }
     r
@@ -336,5 +350,38 @@ mod tests {
         assert!(create(&none, 7878, false)
             .unwrap_err()
             .contains("not installed"));
+    }
+
+    #[test]
+    fn prefers_current_tailscale_hostname_over_stale_serve_entry() {
+        let run = |a: &[String]| -> Option<(bool, String)> {
+            let w: Vec<&str> = a.iter().map(String::as_str).collect();
+            match w.as_slice() {
+                ["version"] => Some((true, "1.80.0\n".into())),
+                ["status", "--json"] => Some((
+                    true,
+                    json!({"BackendState": "Running", "Self": {"DNSName": "hub.tail0a9452.ts.net."}})
+                        .to_string(),
+                )),
+                ["serve", "status", "--json"] => Some((
+                    true,
+                    json!({
+                        "Web": {
+                            "aaa-old-mac.tail0a9452.ts.net:7878": {
+                                "Handlers": {"/": {"Proxy": "http://127.0.0.1:7878"}}
+                            },
+                            "hub.tail0a9452.ts.net:7878": {
+                                "Handlers": {"/": {"Proxy": "http://127.0.0.1:7878"}}
+                            }
+                        }
+                    })
+                    .to_string(),
+                )),
+                _ => Some((false, String::new())),
+            }
+        };
+        let s = status(&run, 7878);
+        assert_eq!(s.url, "https://hub.tail0a9452.ts.net:7878");
+        assert_eq!(s.https_port, 7878);
     }
 }

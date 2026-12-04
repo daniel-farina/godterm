@@ -47,6 +47,7 @@ impl Flavor {
             Harness::Cursor => Flavor::Cursor,
             Harness::Antigravity => Flavor::Antigravity,
             Harness::OpenCode => Flavor::OpenCode,
+            Harness::Qwen => Flavor::Claude,
         }
     }
 

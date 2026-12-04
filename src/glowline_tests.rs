@@ -25,30 +25,78 @@ fn parsed(lines: &[String]) -> Vec<Value> {
 #[test]
 fn glowline_phase_maps_only_real_tab_states() {
     let run = PaneState::Running;
-    assert_eq!(phase_of(&run, Activity::Working, false, false, false), Phase::Working);
-    assert_eq!(phase_of(&run, Activity::Permission, false, false, false), Phase::Needs);
-    assert_eq!(phase_of(&run, Activity::Ready, false, false, false), Phase::Rest);
-    assert_eq!(phase_of(&run, Activity::Ready, false, true, false), Phase::Working);
-    assert_eq!(phase_of(&run, Activity::Starting, false, false, false), Phase::Rest);
-    assert_eq!(phase_of(&run, Activity::Ready, false, false, true), Phase::Needs);
-    assert_eq!(phase_of(&run, Activity::Working, true, false, false), Phase::Rest);
     assert_eq!(
-        phase_of(&PaneState::Failed("no binary".into()), Activity::Exited, false, false, false),
-        Phase::Failed
+        phase_of(&run, Activity::Working, false, false, false),
+        Phase::Working
     );
     assert_eq!(
-        phase_of(&PaneState::Exited(Some(1)), Activity::Exited, false, false, false),
-        Phase::Failed
+        phase_of(&run, Activity::Permission, false, false, false),
+        Phase::Needs
     );
     assert_eq!(
-        phase_of(&PaneState::Exited(Some(0)), Activity::Exited, false, false, false),
+        phase_of(&run, Activity::Ready, false, false, false),
         Phase::Rest
     );
     assert_eq!(
-        phase_of(&PaneState::Exited(None), Activity::Exited, false, false, false),
+        phase_of(&run, Activity::Ready, false, true, false),
+        Phase::Working
+    );
+    assert_eq!(
+        phase_of(&run, Activity::Starting, false, false, false),
         Phase::Rest
     );
-    assert_eq!(phase_of(&PaneState::Idle, Activity::Idle, false, false, false), Phase::Rest);
+    assert_eq!(
+        phase_of(&run, Activity::Ready, false, false, true),
+        Phase::Needs
+    );
+    assert_eq!(
+        phase_of(&run, Activity::Working, true, false, false),
+        Phase::Rest
+    );
+    assert_eq!(
+        phase_of(
+            &PaneState::Failed("no binary".into()),
+            Activity::Exited,
+            false,
+            false,
+            false
+        ),
+        Phase::Failed
+    );
+    assert_eq!(
+        phase_of(
+            &PaneState::Exited(Some(1)),
+            Activity::Exited,
+            false,
+            false,
+            false
+        ),
+        Phase::Failed
+    );
+    assert_eq!(
+        phase_of(
+            &PaneState::Exited(Some(0)),
+            Activity::Exited,
+            false,
+            false,
+            false
+        ),
+        Phase::Rest
+    );
+    assert_eq!(
+        phase_of(
+            &PaneState::Exited(None),
+            Activity::Exited,
+            false,
+            false,
+            false
+        ),
+        Phase::Rest
+    );
+    assert_eq!(
+        phase_of(&PaneState::Idle, Activity::Idle, false, false, false),
+        Phase::Rest
+    );
 }
 
 #[test]
@@ -57,12 +105,25 @@ fn glowline_working_and_needs_tabs_become_pills_and_the_most_urgent_strip() {
     let d = t.observe(&[tab(1, "docs", Phase::Rest)], 0);
     assert_eq!(d, Desired::default());
 
-    let d = t.observe(&[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Rest)], 100);
+    let d = t.observe(
+        &[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Rest)],
+        100,
+    );
     assert_eq!(d.strip, "working");
     assert_eq!(d.pills.len(), 1);
-    assert_eq!((d.pills[0].id.as_str(), d.pills[0].kind, d.pills[0].text.as_str()), ("t1", "working", "docs"));
+    assert_eq!(
+        (
+            d.pills[0].id.as_str(),
+            d.pills[0].kind,
+            d.pills[0].text.as_str()
+        ),
+        ("t1", "working", "docs")
+    );
 
-    let d = t.observe(&[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Needs)], 200);
+    let d = t.observe(
+        &[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Needs)],
+        200,
+    );
     assert_eq!(d.strip, "needs");
     assert_eq!(d.pills[0].id, "t2");
     assert_eq!(d.pills[0].kind, "needs");
@@ -113,24 +174,38 @@ fn glowline_a_failure_is_shown_for_a_while_but_not_for_a_tab_first_seen_failed()
     let d = t.observe(&[tab(1, "old", Phase::Failed)], 0);
     assert_eq!(d, Desired::default());
 
-    t.observe(&[tab(1, "old", Phase::Failed), tab(2, "api", Phase::Working)], 10);
-    let d = t.observe(&[tab(1, "old", Phase::Failed), tab(2, "api", Phase::Failed)], 1_000);
+    t.observe(
+        &[tab(1, "old", Phase::Failed), tab(2, "api", Phase::Working)],
+        10,
+    );
+    let d = t.observe(
+        &[tab(1, "old", Phase::Failed), tab(2, "api", Phase::Failed)],
+        1_000,
+    );
     assert_eq!(d.strip, "blocked");
     assert_eq!(d.pills.len(), 1);
     assert_eq!(d.pills[0].kind, "blocked");
     assert_eq!(d.pills[0].text, "api failed");
-    let d = t.observe(&[tab(1, "old", Phase::Failed), tab(2, "api", Phase::Failed)], 1_000 + FAIL_MS);
+    let d = t.observe(
+        &[tab(1, "old", Phase::Failed), tab(2, "api", Phase::Failed)],
+        1_000 + FAIL_MS,
+    );
     assert_eq!(d, Desired::default());
 }
 
 #[test]
 fn glowline_pills_are_capped_with_a_count_of_the_rest_and_closed_tabs_are_forgotten() {
     let mut t = Tracker::default();
-    let many: Vec<TabIn> = (1..=9).map(|i| tab(i, &format!("tab{i}"), Phase::Working)).collect();
+    let many: Vec<TabIn> = (1..=9)
+        .map(|i| tab(i, &format!("tab{i}"), Phase::Working))
+        .collect();
     let d = t.observe(&many, 0);
     assert_eq!(d.pills.len(), MAX_PILLS + 1);
     let last = d.pills.last().unwrap();
-    assert_eq!((last.id.as_str(), last.kind, last.text.as_str()), ("more", "info", "+3"));
+    assert_eq!(
+        (last.id.as_str(), last.kind, last.text.as_str()),
+        ("more", "info", "+3")
+    );
 
     let d = t.observe(&many[..2], 10);
     assert_eq!(d.pills.len(), 2);
@@ -152,10 +227,19 @@ fn glowline_names_are_single_line_and_short() {
 #[test]
 fn glowline_diff_sends_only_what_changed() {
     let mut t = Tracker::default();
-    let a = t.observe(&[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Working)], 0);
+    let a = t.observe(
+        &[
+            tab(1, "docs", Phase::Working),
+            tab(2, "api", Phase::Working),
+        ],
+        0,
+    );
     assert!(diff(&a, &a).is_empty());
 
-    let b = t.observe(&[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Needs)], 10);
+    let b = t.observe(
+        &[tab(1, "docs", Phase::Working), tab(2, "api", Phase::Needs)],
+        10,
+    );
     let lines = parsed(&diff(&a, &b));
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["op"], "pill");
@@ -248,7 +332,9 @@ fn glowline_socket_path_prefers_the_override() {
     );
     assert_eq!(
         socket_path(Some("".into()), Some(PathBuf::from("/home/u"))),
-        Some(PathBuf::from("/home/u/Library/Application Support/Glowline/glowline.sock"))
+        Some(PathBuf::from(
+            "/home/u/Library/Application Support/Glowline/glowline.sock"
+        ))
     );
     assert_eq!(socket_path(None, None), None);
     if std::env::var_os("GLOWLINE_SOCK").is_none() {
@@ -280,7 +366,10 @@ mod wire {
                 let Ok(conn) = conn else { break };
                 for line in BufReader::new(conn).lines() {
                     let Ok(line) = line else { break };
-                    if tx.send(serde_json::from_str(&line).expect("json line")).is_err() {
+                    if tx
+                        .send(serde_json::from_str(&line).expect("json line"))
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -290,7 +379,8 @@ mod wire {
     }
 
     fn next(rx: &Receiver<Value>) -> Value {
-        rx.recv_timeout(Duration::from_secs(10)).expect("a line from the client")
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("a line from the client")
     }
 
     fn quiet(rx: &Receiver<Value>) -> bool {
@@ -309,7 +399,10 @@ mod wire {
         client.send(a.clone());
         assert_eq!(next(&rx)["op"], "clear");
         let p = next(&rx);
-        assert_eq!((p["op"].as_str(), p["id"].as_str(), p["text"].as_str()), (Some("pill"), Some("t1"), Some("docs")));
+        assert_eq!(
+            (p["op"].as_str(), p["id"].as_str(), p["text"].as_str()),
+            (Some("pill"), Some("t1"), Some("docs"))
+        );
         assert_eq!(next(&rx)["effect"], "working");
 
         client.send(a);
@@ -318,7 +411,10 @@ mod wire {
         let b = t.observe(&[tab(1, "docs", Phase::Needs)], 10);
         client.send(b);
         let p = next(&rx);
-        assert_eq!((p["op"].as_str(), p["kind"].as_str()), (Some("pill"), Some("needs")));
+        assert_eq!(
+            (p["op"].as_str(), p["kind"].as_str()),
+            (Some("pill"), Some("needs"))
+        );
         assert_eq!(next(&rx)["effect"], "needs");
 
         client.shutdown();

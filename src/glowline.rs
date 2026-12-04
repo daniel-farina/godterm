@@ -112,7 +112,8 @@ fn harness_icon(harness: &str, kind: &str) -> &'static str {
 
 impl Tracker {
     pub fn observe(&mut self, tabs: &[TabIn], now: u64) -> Desired {
-        self.seen.retain(|uid, _| tabs.iter().any(|t| t.uid == *uid));
+        self.seen
+            .retain(|uid, _| tabs.iter().any(|t| t.uid == *uid));
         for t in tabs {
             match self.seen.get_mut(&t.uid) {
                 None => {
@@ -156,7 +157,8 @@ impl Tracker {
             };
             let name = clean(&t.name);
             let id = format!("t{}", t.uid);
-            let recent = |at: Option<u64>, window: u64| at.is_some_and(|a| now.saturating_sub(a) < window);
+            let recent =
+                |at: Option<u64>, window: u64| at.is_some_and(|a| now.saturating_sub(a) < window);
             let made = match t.phase {
                 Phase::Needs => Some((0, "needs", format!("{name} needs you"), 0)),
                 Phase::Failed if recent(s.failed_at, FAIL_MS) => {

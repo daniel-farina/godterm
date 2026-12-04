@@ -90,6 +90,8 @@ pub struct LaunchSpec {
     pub extra_env: Vec<(String, String)>,
 
     pub harness: crate::harness::Harness,
+
+    pub qwen_harness: Option<crate::qwen4::QwenHarness>,
 }
 
 struct Proc {
@@ -300,6 +302,8 @@ pub struct Pane {
 
     pub harness: crate::harness::Harness,
 
+    pub qwen_harness: Option<crate::qwen4::QwenHarness>,
+
     pub web: Arc<crate::web::tap::Tap>,
 
     pub web_size: Option<(u16, u16)>,
@@ -322,6 +326,7 @@ impl Pane {
 
     pub fn new(cwd: PathBuf) -> Pane {
         let uid = alloc_uid();
+        let avatar = crate::tab_avatar::auto_from_project(&cwd);
         let parser = Arc::new(Mutex::new(vt100::Parser::new(24, 80, scrollback())));
         Pane {
             live_cwd: None,
@@ -330,7 +335,7 @@ impl Pane {
             cwd,
             custom_name: None,
             accent: None,
-            avatar: None,
+            avatar,
             session_id: None,
             launch_id: None,
             started: std::time::SystemTime::now(),
@@ -381,6 +386,7 @@ impl Pane {
             model_stamp: None,
             model_set: None,
             harness: crate::harness::Harness::Claude,
+            qwen_harness: None,
         }
     }
 
@@ -470,6 +476,7 @@ impl Pane {
         self.scroll = 0;
         self.suspended = false;
         self.harness = spec.harness;
+        self.qwen_harness = spec.qwen_harness;
         self.kind = spec.kind.clone();
         self.cwd = spec.cwd.clone();
         self.started = std::time::SystemTime::now();
@@ -739,7 +746,13 @@ impl Pane {
             .unwrap_or_else(|e| e.into_inner())
             .screen()
             .contents();
-        let next = crate::prompt_cli::activity_for(self.harness, &text)
+        let eff_harness = match (self.harness, self.qwen_harness) {
+            (crate::harness::Harness::Qwen, Some(crate::qwen4::QwenHarness::OpenCode)) => {
+                crate::harness::Harness::OpenCode
+            }
+            (h, _) => h,
+        };
+        let next = crate::prompt_cli::activity_for(eff_harness, &text)
             .unwrap_or_else(|| detect_activity(&text));
         let next = if self.harness == crate::harness::Harness::Antigravity {
             crate::antigravity::blend(self.uid, self.started, next)

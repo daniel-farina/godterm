@@ -78,6 +78,7 @@ const ALLOWED: &[&str] = &[
     "rm",
     "merge-base",
     "branch",
+    "worktree",
 ];
 
 const WITH_VALUE: &[&str] = &["-m", "--message", "--format", "-n", "-b", "-C", "-c"];
@@ -143,6 +144,11 @@ pub fn forbidden(args: &[String]) -> Option<String> {
     }
     let has = |x: &str| opts.contains(&x);
     match sub {
+        "worktree" => {
+            if !matches!(pos.first().copied(), Some("add" | "list")) {
+                return Some("worktree only allows add and list".into());
+            }
+        }
         "push" => {
             for o in &opts {
                 if matches!(*o, "-d" | "--prune" | "--all" | "--tags" | "--follow-tags") {
@@ -899,6 +905,88 @@ pub fn diff_text(ctx: &Ctx, staged_only: bool, file: Option<&str>, cap: usize) -
         format!("{}\n[... cut at {cap} bytes]", &t[..end])
     } else {
         t
+    }
+}
+
+fn sanitize_wt_branch(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = true;
+    for c in raw.trim().chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '/') {
+            out.push(c.to_ascii_lowercase());
+            prev_sep = false;
+        } else if matches!(c, '-' | ' ' | '.') && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    out.trim_matches(|c| matches!(c, '-' | '/' | '.'))
+        .replace("..", "-")
+}
+
+/// Create an isolated git worktree for a tab beside the repository under
+/// `<repo-parent>/.godterm-worktrees/<repo-name>/<dir>`, returning `(path, branch)`.
+pub fn create_worktree(
+    repo_dir: &Path,
+    branch_hint: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let ctx = Ctx::new(repo_dir);
+    let top = read(&ctx, &["rev-parse", "--show-toplevel"])
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{} is not inside a git repository", repo_dir.display()))?;
+    let root = PathBuf::from(&top);
+    let repo_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("repo");
+    let parent = root
+        .parent()
+        .ok_or_else(|| "cannot resolve parent folder for worktree".to_string())?;
+    let wt_base = parent.join(".godterm-worktrees").join(repo_name);
+    std::fs::create_dir_all(&wt_base)
+        .map_err(|e| format!("could not create {}: {e}", wt_base.display()))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 0xffff)
+        .unwrap_or(1);
+    let base_branch = branch_hint
+        .map(sanitize_wt_branch)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("wt-{stamp:04x}"));
+
+    let mut branch = base_branch.clone();
+    let mut dir_name = branch.replace('/', "-");
+    let mut path = wt_base.join(&dir_name);
+    for n in 2..=20 {
+        if !path.exists() {
+            break;
+        }
+        branch = format!("{base_branch}-{n}");
+        dir_name = branch.replace('/', "-");
+        path = wt_base.join(&dir_name);
+    }
+    if path.exists() {
+        return Err(format!("worktree path already exists: {}", path.display()));
+    }
+
+    let root_ctx = Ctx::new(&root);
+    let p_str = path.to_string_lossy().to_string();
+    let add_new = v(&["worktree", "add", "-b", &branch, &p_str]);
+    match run(&root_ctx, &add_new) {
+        Ok(_) => Ok((path, branch)),
+        Err(first_err) => {
+            // If branch already exists, try checking it out directly in the new worktree.
+            let add_existing = v(&["worktree", "add", &p_str, &branch]);
+            match run(&root_ctx, &add_existing) {
+                Ok(_) => Ok((path, branch)),
+                Err(_) => Err(format!("{first_err:?}")),
+            }
+        }
     }
 }
 

@@ -1,0 +1,1221 @@
+import Foundation
+import SwiftUI
+import UIKit
+import WebKit
+
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+@MainActor
+final class GodTermClient: ObservableObject {
+    @Published var savedHosts: [SavedHost] = []
+    @Published var activeHost: SavedHost?
+    @Published var status: ConnectionStatus = .disconnected
+    @Published var serverVersion: String = ""
+    @Published var tabs: [GodTermTab] = []
+    @Published var accounts: [GodTermAccount] = []
+    @Published var approvals: [GodTermApproval] = []
+    @Published var assistantMessages: [AssistantMessage] = []
+    @Published var assistantLiveText: String = ""
+    @Published var latestAssistantReply: AssistantMessage?
+    @Published var transcripts: [String: [TranscriptTurn]] = [:]
+    @Published var screenTails: [String: String] = [:]
+    @Published var toastMessage: String?
+    @Published var selectedMainTab: Int = 0
+    @Published var activeCookies: [HTTPCookie] = []
+
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var urlSession: URLSession?
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var cookieHeader: String = ""
+    private var reqCounter: Int = 1
+    private var pendingWaiters: [String: CheckedContinuation<[String: Any], Never>] = [:]
+    private var intentionalDisconnect = false
+    private var hasConnectedCurrentHost = false
+    private var reconnectAttempt = 0
+
+    init() {
+        savedHosts = KeychainStore.loadHosts()
+    }
+
+    var isDemo: Bool {
+        status == .demo
+    }
+
+    var needsAttentionCount: Int {
+        approvals.count
+    }
+
+    var currentCookieHeader: String {
+        cookieHeader
+    }
+
+    // MARK: - Pairing URL Parsing
+
+    static func parsePairingString(_ raw: String) -> (baseURL: String, token: String, suggestedName: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Support godterm://connect?url=...&token=... or standard https://host/?t=TOKEN
+        if trimmed.lowercased().hasPrefix("godterm://"),
+           let comps = URLComponents(string: trimmed) {
+            let items = comps.queryItems ?? []
+            if let urlVal = items.first(where: { $0.name == "url" })?.value {
+                let tok = items.first(where: { $0.name == "token" || $0.name == "t" })?.value ?? ""
+                return normalize(urlString: urlVal, fallbackToken: tok)
+            }
+        }
+
+        let withScheme: String
+        if trimmed.contains("://") {
+            withScheme = trimmed
+        } else if trimmed.hasPrefix("100.") || trimmed.hasPrefix("192.168.") || trimmed.hasPrefix("10.") || trimmed.hasPrefix("127.") || trimmed.hasPrefix("localhost") {
+            withScheme = "http://\(trimmed)"
+        } else {
+            withScheme = "https://\(trimmed)"
+        }
+        return normalize(urlString: withScheme, fallbackToken: "")
+    }
+
+    private static func normalize(urlString: String, fallbackToken: String) -> (baseURL: String, token: String, suggestedName: String)? {
+        guard var comps = URLComponents(string: urlString), let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        let path = comps.path.lowercased()
+        let pairCode = (path.hasSuffix("/auth/pair") || path.contains("/auth/pair"))
+            ? comps.queryItems?.first(where: { $0.name == "c" })?.value
+            : nil
+        let token: String
+        if let pairCode, !pairCode.isEmpty {
+            token = "pair:\(pairCode)"
+        } else {
+            token = comps.queryItems?.first(where: { $0.name == "t" || $0.name == "token" })?.value ?? fallbackToken
+        }
+        comps.queryItems = nil
+        comps.fragment = nil
+        comps.path = ""
+        guard let cleanBase = comps.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) else {
+            return nil
+        }
+        let isIPv4 = host.allSatisfy { $0.isNumber || $0 == "." }
+        let niceName: String
+        if host == "127.0.0.1" || host.lowercased() == "localhost" || host == "::1" {
+            niceName = "Local Mac"
+        } else if isIPv4 {
+            niceName = "Mac (\(host))"
+        } else {
+            let trimmedHost = host
+                .replacingOccurrences(of: ".ts.net", with: "")
+                .split(separator: ".")
+                .first
+                .map(String.init) ?? host
+            niceName = trimmedHost.isEmpty ? "My Mac" : trimmedHost
+        }
+        return (cleanBase, token, niceName)
+    }
+
+    // MARK: - Host Persistence
+
+    func upsertHost(name: String, baseURL: String, token: String) -> SavedHost {
+        let normalizedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = savedHosts.firstIndex(where: { $0.baseURL.caseInsensitiveCompare(normalizedBase) == .orderedSame }) {
+            savedHosts[idx].name = cleanName.isEmpty ? savedHosts[idx].name : cleanName
+            if !token.isEmpty {
+                savedHosts[idx].token = token
+            }
+            savedHosts[idx].lastConnectedAt = Date()
+            let updated = savedHosts.remove(at: idx)
+            savedHosts.insert(updated, at: 0)
+            KeychainStore.saveHosts(savedHosts)
+            return updated
+        } else {
+            let host = SavedHost(
+                name: cleanName.isEmpty ? (URL(string: normalizedBase)?.host ?? "Mac") : cleanName,
+                baseURL: normalizedBase,
+                token: token,
+                lastConnectedAt: Date()
+            )
+            savedHosts.insert(host, at: 0)
+            KeychainStore.saveHosts(savedHosts)
+            return host
+        }
+    }
+
+    func removeHost(_ host: SavedHost) {
+        savedHosts.removeAll { $0.id == host.id }
+        KeychainStore.saveHosts(savedHosts)
+        if activeHost?.id == host.id {
+            disconnect()
+        }
+    }
+
+    func attemptAutoReconnectIfEnabled() {
+        let autoEnabled = UserDefaults.standard.object(forKey: "godterm.autoReconnect") as? Bool ?? true
+        guard autoEnabled,
+              status == .disconnected,
+              let lastHost = savedHosts.first else {
+            return
+        }
+        connect(to: lastHost)
+    }
+
+    // MARK: - Demo Mode
+
+    func startDemoMode() {
+        teardownConnection()
+        intentionalDisconnect = true
+        hasConnectedCurrentHost = true
+        activeHost = SavedHost(name: "Mac Studio (Demo)", baseURL: "https://mac-studio.demo.local", token: "demo")
+        serverVersion = "demo-2.0"
+        tabs = DemoDataset.initialTabs
+        accounts = DemoDataset.accounts
+        approvals = DemoDataset.initialApprovals
+        transcripts = DemoDataset.initialTranscripts
+        assistantMessages = DemoDataset.initialAssistantMessages
+        assistantLiveText = ""
+        latestAssistantReply = nil
+        status = .demo
+        selectedMainTab = 0
+        Haptics.success()
+    }
+
+    // MARK: - Live Connection
+
+    func connect(to host: SavedHost) {
+        teardownConnection()
+        intentionalDisconnect = false
+        hasConnectedCurrentHost = false
+        reconnectAttempt = 0
+        activeHost = host
+        status = .connecting
+
+        Task {
+            await performHandshakeAndConnect(host: host)
+        }
+    }
+
+    func retryReconnect() {
+        guard let host = activeHost, !isDemo else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
+        intentionalDisconnect = false
+        status = hasConnectedCurrentHost ? .reconnecting("Reconnecting to \(host.name)…") : .connecting
+        Task {
+            await performHandshakeAndConnect(host: host)
+        }
+    }
+
+    func disconnect() {
+        intentionalDisconnect = true
+        hasConnectedCurrentHost = false
+        teardownConnection()
+        activeHost = nil
+        status = .disconnected
+        tabs = []
+        accounts = []
+        approvals = []
+        assistantMessages = []
+        assistantLiveText = ""
+        latestAssistantReply = nil
+        transcripts = [:]
+        screenTails = [:]
+        activeCookies = []
+        cookieHeader = ""
+    }
+
+    private func teardownConnection() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        for (_, cont) in pendingWaiters {
+            cont.resume(returning: ["ok": false, "error": "disconnected"])
+        }
+        pendingWaiters.removeAll()
+    }
+
+    private static func makeCookie(name: String, value: String, baseURL: URL) -> HTTPCookie? {
+        guard let host = baseURL.host, !host.isEmpty else { return nil }
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .domain: host,
+            .path: "/",
+            .name: name,
+            .value: value,
+        ]
+        // CRITICAL: Only include `.secure` for HTTPS — passing `false` still marks cookies Secure in Foundation!
+        if baseURL.scheme?.lowercased() == "https" {
+            props[.secure] = "TRUE"
+        }
+        return HTTPCookie(properties: props)
+    }
+
+    private func performHandshakeAndConnect(host: SavedHost) async {
+        guard let baseURL = URL(string: host.baseURL) else {
+            status = .failed("Invalid server URL")
+            return
+        }
+
+        // Step 1: Authenticate via saved session cookie(s), one-time /auth/pair?c=CODE, GET /?t=TOKEN, or Tailscale identity
+        var cookies: [HTTPCookie] = []
+        if host.token.hasPrefix("cookie:") {
+            let rawCookies = String(host.token.dropFirst("cookie:".count))
+            for pair in rawCookies.split(separator: ";") {
+                let parts = pair.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+                if parts.count == 2,
+                   let cookie = Self.makeCookie(name: String(parts[0]), value: String(parts[1]), baseURL: baseURL) {
+                    cookies.append(cookie)
+                }
+            }
+        } else {
+            var loginURL = baseURL
+            if host.token.hasPrefix("pair:") {
+                let code = String(host.token.dropFirst("pair:".count))
+                if var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+                    comps.path = "/auth/pair"
+                    comps.queryItems = [URLQueryItem(name: "c", value: code)]
+                    if let u = comps.url { loginURL = u }
+                }
+            } else if !host.token.isEmpty, var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+                comps.queryItems = [URLQueryItem(name: "t", value: host.token)]
+                if let u = comps.url { loginURL = u }
+            }
+
+            let noRedirectDelegate = NoRedirectDelegate()
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 12
+            config.timeoutIntervalForResource = 30
+            let handshakeSession = URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
+            defer { handshakeSession.finishTasksAndInvalidate() }
+
+            do {
+                var req = URLRequest(url: loginURL)
+                req.httpMethod = "GET"
+                req.setValue("text/html", forHTTPHeaderField: "Accept")
+                let (_, resp) = try await handshakeSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 403 || http.statusCode == 429 {
+                        let msg = "Pairing code expired or access denied (HTTP \(http.statusCode)) — generate a fresh QR code or token link on your Mac."
+                        handleConnectionError(msg, fatalAuth: true)
+                        return
+                    }
+                    if http.statusCode == 401 {
+                        let msg = "Authentication required — scan a fresh QR code or paste your `godterm web-url` link."
+                        handleConnectionError(msg, fatalAuth: true)
+                        return
+                    }
+                    var stringHeaders: [String: String] = [:]
+                    for (k, v) in http.allHeaderFields {
+                        if let ks = k as? String, let vs = v as? String {
+                            stringHeaders[ks] = vs
+                        }
+                    }
+                    cookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: baseURL)
+                }
+            } catch {
+                handleConnectionError("Could not reach \(host.displayHost): \(error.localizedDescription)", fatalAuth: false)
+                return
+            }
+
+            // Persist session cookie(s) from one-time /auth/pair?c=CODE so future reconnects work without re-scanning
+            if host.token.hasPrefix("pair:"), !cookies.isEmpty {
+                let encoded = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                let persisted = "cookie:\(encoded)"
+                let updated = upsertHost(name: host.name, baseURL: host.baseURL, token: persisted)
+                activeHost = updated
+            }
+        }
+
+        activeCookies = cookies
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        for c in cookies {
+            HTTPCookieStorage.shared.setCookie(c)
+            await cookieStore.setCookie(c)
+        }
+        cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+
+        // Step 2: Open WebSocket to /ws
+        guard var wsComps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            status = .failed("Invalid WebSocket URL")
+            return
+        }
+        wsComps.scheme = (wsComps.scheme?.lowercased() == "https") ? "wss" : "ws"
+        wsComps.path = "/ws"
+        guard let wsURL = wsComps.url else {
+            status = .failed("Invalid WebSocket URL")
+            return
+        }
+
+        let wsConfig = URLSessionConfiguration.default
+        wsConfig.waitsForConnectivity = true
+        let session = URLSession(configuration: wsConfig)
+        urlSession = session
+
+        var wsReq = URLRequest(url: wsURL)
+        wsReq.setValue(host.baseURL, forHTTPHeaderField: "Origin")
+        if !cookieHeader.isEmpty {
+            wsReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+
+        let task = session.webSocketTask(with: wsReq)
+        webSocketTask = task
+        task.resume()
+
+        startReceiveLoop(task: task)
+        startPingLoop(task: task)
+    }
+
+    private func handleConnectionError(_ message: String, fatalAuth: Bool) {
+        if hasConnectedCurrentHost && !fatalAuth && !intentionalDisconnect {
+            scheduleReconnect(reason: "Reconnecting to \(activeHost?.name ?? "Mac")…")
+        } else {
+            status = .failed(message)
+        }
+    }
+
+    private func startPingLoop(task: URLSessionWebSocketTask) {
+        pingTask?.cancel()
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let self, self.webSocketTask === task else { break }
+                self.sendJSON(["t": "ping", "id": Int(Date().timeIntervalSince1970)])
+            }
+        }
+    }
+
+    private func startReceiveLoop(task: URLSessionWebSocketTask) {
+        receiveTask?.cancel()
+        receiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await task.receive()
+                    guard let self else { break }
+                    switch message {
+                    case .string(let text):
+                        self.handleTextFrame(text)
+                    case .data:
+                        break
+                    @unknown default:
+                        break
+                    }
+                } catch {
+                    guard let self else { break }
+                    if !self.intentionalDisconnect && self.webSocketTask === task {
+                        if self.hasConnectedCurrentHost {
+                            self.scheduleReconnect(reason: "Connection lost — reconnecting…")
+                        } else {
+                            self.status = .failed("WebSocket closed before handshake: \(error.localizedDescription)")
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private func scheduleReconnect(reason: String = "Reconnecting…") {
+        guard let host = activeHost, !intentionalDisconnect else { return }
+        reconnectAttempt += 1
+        let delaySecs = min(8.0, 2.0 + Double(reconnectAttempt - 1) * 1.5)
+        status = hasConnectedCurrentHost ? .reconnecting(reason) : .connecting
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySecs * 1_000_000_000))
+            guard !Task.isCancelled, let self, !self.intentionalDisconnect else { return }
+            await self.performHandshakeAndConnect(host: host)
+        }
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard let task = webSocketTask,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else {
+            return
+        }
+        task.send(.string(str)) { _ in }
+    }
+
+    // MARK: - Frame Handling
+
+    private func handleTextFrame(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["t"] as? String else {
+            return
+        }
+
+        switch type {
+        case "hello":
+            let wasReconnecting = status.isReconnecting
+            status = .connected
+            hasConnectedCurrentHost = true
+            reconnectAttempt = 0
+            serverVersion = json["version"] as? String ?? ""
+            if let st = json["state"] as? [String: Any] {
+                applyState(st)
+            }
+            if let msgs = json["messages"] as? [[String: Any]] {
+                assistantMessages = msgs.compactMap(parseAssistantMessage)
+            }
+            assistantLiveText = json["live"] as? String ?? ""
+            if wasReconnecting {
+                showToast("Reconnected to \(activeHost?.name ?? "Mac")")
+            }
+            Haptics.success()
+
+        case "state":
+            if let st = json["state"] as? [String: Any] {
+                applyState(st)
+            }
+
+        case "assistant":
+            let id = "\(json["id"] ?? "")"
+            let text = json["text"] as? String ?? ""
+            let done = json["done"] as? Bool ?? true
+            if id == "live" {
+                assistantLiveText = done ? "" : text
+            } else if let msg = parseAssistantMessage(json) {
+                let isNew = !assistantMessages.contains(where: { $0.id == msg.id })
+                if let idx = assistantMessages.firstIndex(where: { $0.id == msg.id }) {
+                    assistantMessages[idx] = msg
+                } else {
+                    assistantMessages.append(msg)
+                }
+                if isNew && msg.role == "assistant" && msg.done {
+                    latestAssistantReply = msg
+                }
+            }
+
+        case "assistant_reset":
+            if let msgs = json["messages"] as? [[String: Any]] {
+                assistantMessages = msgs.compactMap(parseAssistantMessage)
+            }
+
+        case "result":
+            let id = "\(json["id"] ?? "")"
+            if let cont = pendingWaiters.removeValue(forKey: id) {
+                // Server ws.rs wraps control.rs `ok(v)` = `{"ok": true, "result": v}` inside `{"t": "result", "id": id, "result": r}`.
+                // Flatten inner `result` dict into the outer dict while keeping top-level `ok`/`error`/`token`/`needs_confirmation`.
+                let outer = json["result"] as? [String: Any] ?? json
+                var merged = outer
+                if let inner = outer["result"] as? [String: Any] {
+                    for (k, v) in inner where merged[k] == nil {
+                        merged[k] = v
+                    }
+                }
+                cont.resume(returning: merged)
+            }
+
+        case "image", "git":
+            let id = "\(json["id"] ?? "")"
+            if let cont = pendingWaiters.removeValue(forKey: id) {
+                cont.resume(returning: json)
+            }
+
+        case "toast":
+            if let msg = json["text"] as? String, !msg.isEmpty {
+                showToast(msg)
+            }
+
+        case "error":
+            let id = "\(json["id"] ?? "")"
+            if !id.isEmpty, let cont = pendingWaiters.removeValue(forKey: id) {
+                cont.resume(returning: ["ok": false, "error": json["error"] as? String ?? "error"])
+            } else if let msg = json["error"] as? String, !msg.isEmpty {
+                showToast(msg)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func parseAssistantMessage(_ dict: [String: Any]) -> AssistantMessage? {
+        if dict["hidden"] as? Bool == true { return nil }
+        let role = dict["role"] as? String ?? "note"
+        if role == "tool" || role == "preamble" { return nil }
+        let text = (dict["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return AssistantMessage(
+            id: "\(dict["id"] ?? UUID().uuidString)",
+            role: role,
+            text: text,
+            tabName: dict["tab_name"] as? String,
+            done: dict["done"] as? Bool ?? true
+        )
+    }
+
+    private func applyState(_ st: [String: Any]) {
+        // Parse accounts using real GodTerm state_json fields
+        var accountHarnessMap: [Int: String] = [:]
+        if let rawAccounts = st["accounts"] as? [[String: Any]] {
+            accounts = rawAccounts.enumerated().map { idx, a in
+                let accountNum = (a["account"] as? NSNumber)?.intValue ?? (idx + 1)
+                let label = a["label"] as? String ?? a["name"] as? String ?? "Account \(accountNum)"
+                let harness = a["harness"] as? String ?? "claude"
+                let email = a["email"] as? String ?? ""
+                let available = a["available"] as? Bool ?? true
+                let loggedIn = a["logged_in"] as? Bool ?? true
+                let tabsCount = (a["tabs"] as? NSNumber)?.intValue ?? 0
+                let recommended = a["recommended"] as? Bool ?? false
+
+                // Real server puts `effective_left_pct`, `five_hour_left_pct`, `week_left_pct` top-level
+                let effectiveLeft = (a["effective_left_pct"] as? NSNumber)?.intValue
+                let fiveHourLeft = (a["five_hour_left_pct"] as? NSNumber)?.intValue
+                let weekLeft = (a["week_left_pct"] as? NSNumber)?.intValue
+                let pct5hLeft = effectiveLeft ?? fiveHourLeft
+
+                accountHarnessMap[accountNum] = harness
+                return GodTermAccount(
+                    id: "acc-\(accountNum)",
+                    accountNumber: accountNum,
+                    label: label,
+                    harness: harness,
+                    email: email,
+                    available: available,
+                    loggedIn: loggedIn,
+                    tabsCount: tabsCount,
+                    recommended: recommended,
+                    pct5hLeft: pct5hLeft,
+                    pct7dLeft: weekLeft
+                )
+            }
+        }
+
+        // Parse active loops & scheduled jobs per tab for indicators
+        var loopsByTabId: [String: Int] = [:]
+        if let rawLoops = st["loops"] as? [[String: Any]] {
+            for l in rawLoops {
+                if let tid = l["tab"] as? String {
+                    loopsByTabId[tid, default: 0] += 1
+                }
+            }
+        }
+        var liveJobsByTabName: [String: Int] = [:]
+        var pausedJobsByTabName: [String: Int] = [:]
+        if let jobsObj = st["jobs"] as? [String: Any],
+           let rawJobs = jobsObj["jobs"] as? [[String: Any]] {
+            for j in rawJobs {
+                if let tname = j["tab"] as? String {
+                    let isPaused = (j["paused"] as? Bool == true)
+                        || ((j["status"] as? String ?? "").lowercased().contains("pause"))
+                    if isPaused {
+                        pausedJobsByTabName[tname, default: 0] += 1
+                    } else {
+                        liveJobsByTabName[tname, default: 0] += 1
+                    }
+                }
+            }
+        }
+
+        if let rawTabs = st["tabs"] as? [[String: Any]] {
+            tabs = rawTabs.enumerated().compactMap { idx, t -> GodTermTab? in
+                if t["placeholder"] as? Bool == true { return nil }
+                let uid = (t["uid"] as? NSNumber)?.intValue ?? 0
+                let id = t["id"] as? String ?? "t\(uid)"
+                let name = t["name"] as? String ?? id
+                let folder = t["folder"] as? String ?? t["cwd"] as? String ?? "~"
+                let accountNum = (t["account"] as? NSNumber)?.intValue
+                let accountLabel = t["account_label"] as? String ?? "Default"
+                let harness = (t["harness"] as? String)
+                    ?? accountNum.flatMap { accountHarnessMap[$0] }
+                    ?? "claude"
+                let state = t["state"] as? String ?? "ready"
+                let label = t["label"] as? String ?? state
+                let busy = t["busy"] as? Bool ?? false
+                let pinned = t["pinned"] as? Bool ?? false
+                let running = t["running"] as? Bool ?? true
+                let activeAt = (t["active_at"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970
+                let preview = t["preview"] as? String ?? ""
+                let model = t["model"] as? String ?? ""
+                let gitWarn = t["git_warn"] as? String ?? ""
+                let queuedPrompts = (t["queued_prompts"] as? NSNumber)?.intValue ?? 0
+                let loopsCount = (t["loops"] as? NSNumber)?.intValue ?? loopsByTabId[id] ?? 0
+                let sessionId = t["session_id"] as? String
+
+                // Parse position like "tab 2 of 5"
+                let posStr = t["position"] as? String ?? ""
+                let posIndex: Int = {
+                    if let numStr = posStr.replacingOccurrences(of: "tab ", with: "").split(separator: " ").first,
+                       let n = Int(numStr) {
+                        return n
+                    }
+                    return idx + 1
+                }()
+
+                var gitFacts: GitFacts?
+                if let g = t["git_facts"] as? [String: Any], let branch = g["branch"] as? String, !branch.isEmpty {
+                    gitFacts = GitFacts(
+                        branch: branch,
+                        dirty: (g["dirty"] as? NSNumber)?.intValue ?? 0,
+                        unpushed: (g["unpushed"] as? NSNumber)?.intValue ?? 0,
+                        behind: (g["behind"] as? NSNumber)?.intValue ?? 0,
+                        hasError: g["error"] as? Bool ?? false
+                    )
+                }
+
+                return GodTermTab(
+                    uid: uid,
+                    id: id,
+                    name: name,
+                    folder: folder,
+                    accountNumber: accountNum,
+                    accountLabel: accountLabel,
+                    harness: harness,
+                    state: state,
+                    label: label,
+                    busy: busy,
+                    pinned: pinned,
+                    running: running,
+                    activeAt: activeAt,
+                    preview: preview,
+                    model: model,
+                    gitFacts: gitFacts,
+                    gitWarn: gitWarn,
+                    positionIndex: posIndex,
+                    queuedPrompts: queuedPrompts,
+                    loopsCount: loopsCount,
+                    scheduledJobsCount: liveJobsByTabName[name] ?? 0,
+                    pausedJobsCount: pausedJobsByTabName[name] ?? 0,
+                    sessionId: sessionId
+                )
+            }
+        }
+
+        if let rawApprovals = st["approvals"] as? [[String: Any]] {
+            approvals = rawApprovals.map { a in
+                let tabUid = (a["tab"] as? NSNumber)?.intValue
+                let tabUids = (a["tabs"] as? [NSNumber])?.map(\.intValue) ?? []
+                return GodTermApproval(
+                    id: a["id"] as? String ?? UUID().uuidString,
+                    kind: a["kind"] as? String ?? "tab",
+                    tabUid: tabUid,
+                    tabUids: tabUids,
+                    tabName: a["name"] as? String ?? (tabUid.map { "Tab \($0)" } ?? "GodTerm"),
+                    folder: a["folder"] as? String ?? "",
+                    tool: a["tool"] as? String ?? "",
+                    question: a["question"] as? String ?? "Approval requested",
+                    choices: a["choices"] as? [String] ?? ["yes", "no"],
+                    risk: a["risk"] as? String ?? "review",
+                    riskReason: a["risk_reason"] as? String ?? ""
+                )
+            }
+        }
+    }
+
+    // MARK: - Generic Request / Tool Helpers
+
+    func callTool(_ name: String, args: [String: Any], timeoutSeconds: Double = 20) async -> [String: Any] {
+        guard !isDemo else { return ["ok": true] }
+        let reqId = "tool-\(reqCounter)"
+        reqCounter += 1
+
+        return await withCheckedContinuation { cont in
+            pendingWaiters[reqId] = cont
+            sendJSON([
+                "t": "tool",
+                "id": reqId,
+                "name": name,
+                "args": args,
+            ])
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                if let waiter = self?.pendingWaiters.removeValue(forKey: reqId) {
+                    waiter.resume(returning: ["ok": false, "error": "Request timed out"])
+                }
+            }
+        }
+    }
+
+    // MARK: - Transcripts & Prompt Delivery
+
+    func fetchTranscript(for tab: GodTermTab) async {
+        if isDemo { return }
+        let response = await callTool("read_tab", args: [
+            "tab": tab.id,
+            "what": "transcript",
+            "limit": 35,
+        ], timeoutSeconds: 12)
+
+        if let rawTurns = response["turns"] as? [[String: Any]] {
+            let parsed = rawTurns.enumerated().map { idx, item in
+                TranscriptTurn(
+                    id: "\(tab.id)-\(idx)",
+                    user: item["user"] as? String ?? "",
+                    assistant: item["assistant"] as? String ?? "",
+                    tools: item["tools"] as? [String] ?? []
+                )
+            }
+            transcripts[tab.id] = parsed
+        }
+        if let tail = response["screen_tail"] as? String {
+            screenTails[tab.id] = tail
+        }
+    }
+
+    /// Dispatches a locally-composed prompt atomically via GodTerm's real `send_prompt` tool (zero local typing lag).
+    @discardableResult
+    func sendPrompt(to tab: GodTermTab, text: String, imagePaths: [String] = []) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !imagePaths.isEmpty else { return false }
+        Haptics.medium()
+
+        if isDemo {
+            let existing = transcripts[tab.id] ?? []
+            let turnId = "\(tab.id)-\(existing.count + 1)"
+            let imgNote = imagePaths.isEmpty ? "" : " (with \(imagePaths.count) attached image\(imagePaths.count == 1 ? "" : "s"))"
+            let reply = "Received instantaneously via GodTerm's zero-lag composer\(imgNote)! In a live Mac session, this dispatches atomically to \(GodTermTheme.harnessDisplayName(tab.harness)) in `\(tab.folder)` without per-keystroke network latency."
+            transcripts[tab.id] = existing + [
+                TranscriptTurn(id: turnId, user: trimmed.isEmpty ? "[Attached image]" : trimmed, assistant: reply, tools: ["read_file", "edit_file"])
+            ]
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].preview = reply
+                tabs[idx].activeAt = Date().timeIntervalSince1970
+            }
+            showToast("Sent atomically to \(tab.name)")
+            return true
+        }
+
+        var args: [String: Any] = [
+            "tab": tab.id,
+            "text": trimmed,
+            "mode": tab.isWorking ? "queue" : "auto",
+        ]
+        if !imagePaths.isEmpty {
+            args["images"] = imagePaths
+        }
+        let resp = await callTool("send_prompt", args: args, timeoutSeconds: 30)
+        if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return false
+        }
+        if resp["ok"] as? Bool == false {
+            showToast("Could not deliver prompt")
+            return false
+        }
+        if tab.isWorking {
+            showToast("Queued behind current work")
+        }
+        // Auto-refresh transcript 1s after sending
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            await self?.fetchTranscript(for: tab)
+        }
+        return true
+    }
+
+    func sendRawKey(to tab: GodTermTab, sequence: String) {
+        Haptics.light()
+        if isDemo {
+            showToast("Sent key signal to \(tab.name)")
+            return
+        }
+        sendJSON(["t": "input", "tab": tab.uid, "data": sequence])
+    }
+
+    // MARK: - Tab Lifecycle & Actions (open_tab, pin, rename, interrupt, archive, close)
+
+    @discardableResult
+    func openTab(
+        account: Int,
+        dir: String?,
+        name: String?,
+        prompt: String?,
+        worktree: Bool = false,
+        worktreeBranch: String? = nil
+    ) async -> String? {
+        Haptics.medium()
+        if isDemo {
+            let nextUid = (tabs.map(\.uid).max() ?? 100) + 1
+            let acc = accounts.first(where: { $0.accountNumber == account }) ?? accounts.first
+            let cleanDir = (dir ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalDir = cleanDir.isEmpty ? "~/code/new-project" : cleanDir
+            let cleanName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = cleanName.isEmpty ? (finalDir.split(separator: "/").last.map(String.init) ?? "New Tab") : cleanName
+            let cleanPrompt = (prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let newTab = GodTermTab(
+                uid: nextUid,
+                id: "t\(nextUid)",
+                name: finalName,
+                folder: finalDir,
+                accountNumber: acc?.accountNumber ?? 1,
+                accountLabel: acc?.label ?? "Claude Pro",
+                harness: acc?.harness ?? "claude",
+                state: cleanPrompt.isEmpty ? "ready" : "working",
+                label: cleanPrompt.isEmpty ? "ready" : "working",
+                busy: !cleanPrompt.isEmpty,
+                pinned: false,
+                running: true,
+                activeAt: Date().timeIntervalSince1970,
+                preview: cleanPrompt.isEmpty ? "New agent session ready." : "Started working on: \(cleanPrompt)",
+                model: "",
+                gitFacts: worktree ? GitFacts(branch: (worktreeBranch?.isEmpty == false ? worktreeBranch! : "wt/new"), dirty: 0, unpushed: 0, behind: 0) : nil,
+                positionIndex: tabs.count + 1,
+                sessionId: "sess-demo-\(nextUid)"
+            )
+            tabs.insert(newTab, at: 0)
+            if !cleanPrompt.isEmpty {
+                transcripts[newTab.id] = [
+                    TranscriptTurn(id: "\(newTab.id)-1", user: cleanPrompt, assistant: "Session started in `\(finalDir)` — working on your request now.", tools: [])
+                ]
+            }
+            showToast("Opened \(finalName)")
+            return newTab.id
+        }
+
+        var args: [String: Any] = ["account": account]
+        if let dir, !dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["dir"] = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["name"] = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if worktree {
+            args["worktree"] = true
+            if let branch = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+                args["worktree_branch"] = branch
+            }
+        }
+        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["prompt"] = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let resp = await callTool("open_tab", args: args, timeoutSeconds: 30)
+        if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return nil
+        }
+        let openedId: String? = (resp["tab"] as? String)
+            ?? (resp["tab_id"] as? String)
+            ?? (resp["tabs"] as? [String])?.first
+        showToast(resp["say"] as? String ?? "Tab opened")
+        return openedId
+    }
+
+    func togglePin(tab: GodTermTab) async {
+        Haptics.light()
+        if isDemo {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].pinned.toggle()
+                showToast(tabs[idx].pinned ? "Pinned \(tab.name)" : "Unpinned \(tab.name)")
+            }
+            return
+        }
+        let toolName = tab.pinned ? "unpin_tab" : "pin_tab"
+        let resp = await callTool(toolName, args: ["tab": tab.id], timeoutSeconds: 12)
+        if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+        } else {
+            showToast(tab.pinned ? "Unpinned \(tab.name)" : "Pinned \(tab.name)")
+        }
+    }
+
+    func renameTab(_ tab: GodTermTab, to newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Haptics.light()
+        if isDemo {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].name = trimmed
+            }
+            showToast("Renamed to \(trimmed)")
+            return
+        }
+        let resp = await callTool("rename_tab", args: ["tab": tab.id, "name": trimmed], timeoutSeconds: 12)
+        if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+        } else {
+            showToast("Renamed to \(trimmed)")
+        }
+    }
+
+    func interruptTab(_ tab: GodTermTab) async {
+        Haptics.warning()
+        if isDemo {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].busy = false
+                tabs[idx].state = "ready"
+                tabs[idx].label = "ready"
+            }
+            showToast("Sent Esc to interrupt \(tab.name)")
+            return
+        }
+        _ = await callTool("press_key", args: ["tab": tab.id, "key": "escape"], timeoutSeconds: 10)
+        showToast("Sent Esc to interrupt")
+    }
+
+    func archiveTab(_ tab: GodTermTab, force: Bool = false) async -> (ok: Bool, needsForce: Bool, error: String?) {
+        Haptics.medium()
+        if isDemo {
+            tabs.removeAll { $0.id == tab.id }
+            showToast("Archived \(tab.name)")
+            return (true, false, nil)
+        }
+        if tab.isEmptyTab {
+            await closeTab(tab)
+            return (true, false, nil)
+        }
+        var args: [String: Any] = ["tab": tab.id]
+        if force { args["force"] = true }
+        let resp = await callTool("archive_tabs", args: args, timeoutSeconds: 15)
+        let err = resp["error"] as? String ?? ""
+        if resp["ok"] as? Bool == false || !err.isEmpty {
+            if !tab.running && (err.localizedCaseInsensitiveContains("nothing to resume") || err.localizedCaseInsensitiveContains("session id")) {
+                await closeTab(tab)
+                return (true, false, nil)
+            }
+            if err.localizedCaseInsensitiveContains("force") {
+                return (false, true, err)
+            }
+            showToast(err.isEmpty ? "Could not archive tab" : err)
+            return (false, false, err)
+        }
+        showToast(resp["say"] as? String ?? "Archived \(tab.name)")
+        return (true, false, nil)
+    }
+
+    func closeTab(_ tab: GodTermTab) async {
+        Haptics.medium()
+        if isDemo {
+            tabs.removeAll { $0.id == tab.id }
+            showToast("Closed \(tab.name)")
+            return
+        }
+        let resp = await callTool("close_tabs", args: ["tab": tab.id], timeoutSeconds: 15)
+        if let token = resp["token"] as? String, resp["needs_confirmation"] != nil {
+            // Confirm close directly since user already confirmed on iPhone
+            _ = await callTool("close_tabs", args: ["confirm_token": token], timeoutSeconds: 15)
+        } else if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        showToast("Closed \(tab.name)")
+    }
+
+    // MARK: - Git Status / Diff View
+
+    func fetchGitView(for tab: GodTermTab) async -> Result<GitViewData, Error> {
+        if isDemo {
+            return .success(DemoDataset.demoGitView(for: tab))
+        }
+        let reqId = "git-\(reqCounter)"
+        reqCounter += 1
+
+        let response: [String: Any] = await withCheckedContinuation { cont in
+            pendingWaiters[reqId] = cont
+            sendJSON([
+                "t": "git",
+                "id": reqId,
+                "op": "view",
+                "tab": tab.id,
+            ])
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if let waiter = self?.pendingWaiters.removeValue(forKey: reqId) {
+                    waiter.resume(returning: ["ok": false, "error": "Git status timed out"])
+                }
+            }
+        }
+
+        if response["ok"] as? Bool == false {
+            let msg = response["error"] as? String ?? "Could not load git status"
+            return .failure(NSError(domain: "GodTerm", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]))
+        }
+        guard let v = response["view"] as? [String: Any] else {
+            return .failure(NSError(domain: "GodTerm", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing git view payload"]))
+        }
+
+        let ch = v["changes"] as? [String: Any] ?? [:]
+        let rawFiles = ch["files"] as? [[String: Any]] ?? []
+        let files: [GitFileChange] = rawFiles.enumerated().map { idx, f in
+            GitFileChange(
+                id: "gf-\(idx)-\(f["path"] as? String ?? "")",
+                path: f["path"] as? String ?? "",
+                staged: f["staged"] as? Bool ?? false,
+                added: (f["added"] as? NSNumber)?.intValue ?? 0,
+                removed: (f["removed"] as? NSNumber)?.intValue ?? 0
+            )
+        }
+        let rawCommits = v["commits"] as? [[String: Any]] ?? []
+        let commits: [GitCommitItem] = rawCommits.enumerated().map { idx, c in
+            GitCommitItem(
+                id: "gc-\(idx)-\(c["hash"] as? String ?? "")",
+                hash: c["hash"] as? String ?? "",
+                subject: c["subject"] as? String ?? "",
+                author: c["author"] as? String ?? "",
+                when: c["when"] as? String ?? "",
+                unpushed: c["unpushed"] as? Bool ?? false
+            )
+        }
+
+        return .success(GitViewData(
+            isRepo: v["is_repo"] as? Bool ?? false,
+            dir: v["top"] as? String ?? v["dir"] as? String ?? tab.folder,
+            branch: v["branch"] as? String ?? "",
+            remote: v["remote"] as? String ?? "",
+            state: v["state"] as? String ?? "",
+            ahead: (v["ahead"] as? NSNumber)?.intValue ?? 0,
+            behind: (v["behind"] as? NSNumber)?.intValue ?? 0,
+            fetched: v["fetched"] as? String ?? "",
+            warnings: v["warnings"] as? [String] ?? [],
+            stagedCount: (ch["staged_n"] as? NSNumber)?.intValue ?? 0,
+            unstagedCount: (ch["unstaged_n"] as? NSNumber)?.intValue ?? 0,
+            addedLines: (ch["added"] as? NSNumber)?.intValue ?? 0,
+            removedLines: (ch["removed"] as? NSNumber)?.intValue ?? 0,
+            files: files,
+            untracked: ch["untracked"] as? [String] ?? [],
+            commits: commits
+        ))
+    }
+
+    // MARK: - Image Upload & Resizing
+
+    nonisolated static func prepareJPEGData(from rawData: Data, maxSide: CGFloat = 2000, quality: CGFloat = 0.85) -> Data? {
+        guard let image = UIImage(data: rawData) else { return nil }
+        let size = image.size
+        let longest = max(size.width, size.height)
+        let scale = longest > maxSide ? (maxSide / longest) : 1.0
+        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return resized.jpegData(compressionQuality: quality)
+    }
+
+    func uploadImage(jpegData: Data) async -> Result<String, Error> {
+        if isDemo {
+            let fakePath = "/tmp/godterm-demo-\(Int(Date().timeIntervalSince1970)).jpg"
+            return .success(fakePath)
+        }
+        let reqId = "img-\(reqCounter)"
+        reqCounter += 1
+        let dataURL = "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
+
+        let resp: [String: Any] = await withCheckedContinuation { cont in
+            pendingWaiters[reqId] = cont
+            sendJSON([
+                "t": "image",
+                "id": reqId,
+                "data": dataURL,
+            ])
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                if let waiter = self?.pendingWaiters.removeValue(forKey: reqId) {
+                    waiter.resume(returning: ["ok": false, "error": "Image upload timed out"])
+                }
+            }
+        }
+
+        if let path = resp["path"] as? String, !path.isEmpty {
+            return .success(path)
+        }
+        let err = resp["error"] as? String ?? "Image upload failed"
+        return .failure(NSError(domain: "GodTerm", code: 3, userInfo: [NSLocalizedDescriptionKey: err]))
+    }
+
+    func pasteImagePath(to tab: GodTermTab, path: String) {
+        let prefix = tab.harness.lowercased() == "grok" ? "Image: " : ""
+        let payload = "\(prefix)\(path) "
+        if isDemo {
+            showToast("Pasted \(path) into \(tab.name)")
+            return
+        }
+        sendJSON(["t": "input", "tab": tab.uid, "data": payload])
+        showToast("Image path pasted into \(tab.name)")
+    }
+
+    // MARK: - Approvals & Assistant
+
+    func answerApproval(_ approval: GodTermApproval, choice: String) {
+        Haptics.success()
+        if isDemo {
+            approvals.removeAll { $0.id == approval.id }
+            if let uid = approval.tabUid, let idx = tabs.firstIndex(where: { $0.uid == uid }) {
+                tabs[idx].state = choice == "no" ? "ready" : "working"
+                tabs[idx].label = tabs[idx].state
+                tabs[idx].busy = choice != "no"
+                tabs[idx].preview = choice == "no"
+                    ? "Denied by user from iPhone."
+                    : "Approved from iPhone — continuing execution…"
+            }
+            showToast(choice == "no" ? "Denied \(approval.tabName)" : "Approved \(approval.tabName)")
+            return
+        }
+        sendJSON(["t": "answer", "id": approval.id, "choice": choice])
+    }
+
+    func approveAllSafe() {
+        let safeOnes = approvals.filter { $0.isSafe }
+        guard !safeOnes.isEmpty else { return }
+        Haptics.success()
+        for item in safeOnes {
+            answerApproval(item, choice: "yes")
+        }
+        showToast("Approved \(safeOnes.count) safe \(safeOnes.count == 1 ? "request" : "requests")")
+    }
+
+    func sendAssistantMessage(_ text: String, imageDataURLs: [String] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !imageDataURLs.isEmpty else { return }
+        Haptics.light()
+
+        if isDemo {
+            let userLabel = trimmed.isEmpty
+                ? "[Sent \(imageDataURLs.count) image\(imageDataURLs.count == 1 ? "" : "s")]"
+                : trimmed
+            assistantMessages.append(
+                AssistantMessage(id: UUID().uuidString, role: "user", text: userLabel, tabName: nil, done: true)
+            )
+            let workingCount = tabs.filter(\.isWorking).count
+            let replyText = "Here's your live status across \(tabs.count) tabs: \(workingCount) working, \(approvals.count) awaiting approval. Tap any tab to inspect transcripts or reply with zero lag."
+            let reply = AssistantMessage(id: UUID().uuidString, role: "assistant", text: replyText, tabName: nil, done: true)
+            assistantMessages.append(reply)
+            latestAssistantReply = reply
+            return
+        }
+
+        var frame: [String: Any] = ["t": "say", "text": trimmed]
+        if !imageDataURLs.isEmpty {
+            frame["images"] = imageDataURLs
+        }
+        sendJSON(frame)
+    }
+
+    func webTerminalURL(for tab: GodTermTab) -> URL? {
+        guard let host = activeHost, !isDemo else { return nil }
+        return URL(string: "\(host.baseURL)/?tab=t\(tab.uid)")
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if self.toastMessage == message {
+                self.toastMessage = nil
+            }
+        }
+    }
+}

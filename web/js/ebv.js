@@ -61,6 +61,16 @@ export function stopEbv(id) {
   setEbvMode(id, 'off');
 }
 
+export function openEbvUrl(id, url) {
+  if (!url) return;
+  if (!ebvAvailable() || !id) { window.open(url, '_blank', 'noopener'); return; }
+  const was = ebvShown(id);
+  setEbvMode(id, 'on');
+  const go = () => { for (const v of all) if (v.pane.id === id) v.go(url); };
+  if (was) go();
+  else setTimeout(go, 450);
+}
+
 let styled = false;
 function style() {
   if (styled) return;

@@ -1096,7 +1096,8 @@ impl App {
                 tab.session_id = t.session_id.clone();
                 tab.custom_name = t.name.clone();
                 tab.accent = t.accent.clone();
-                tab.avatar = crate::tab_avatar::clean(t.avatar.clone());
+                tab.avatar = crate::tab_avatar::clean(t.avatar.clone())
+                    .or_else(|| crate::tab_avatar::auto_from_project(&tab.cwd));
                 tab.group = t.group.clone();
                 tab.pinned = t.pinned;
                 tab.browser = t.browser.clone();
@@ -1322,10 +1323,12 @@ impl App {
                 continue;
             };
             let h = self.cfg.accounts[a].harness();
-            if !h.integrated() {
+            let qwen_claude = h == crate::harness::Harness::Qwen
+                && self.cfg.accounts[a].qwen_harness() == crate::qwen4::QwenHarness::Claude;
+            if !h.integrated() && !qwen_claude {
                 continue;
             }
-            let claude = h == crate::harness::Harness::Claude;
+            let claude = h == crate::harness::Harness::Claude || qwen_claude;
             let dir = self.cfg.accounts[a].config_dir();
             for ti in 0..self.panes[si].tabs.len() {
                 if matches!(self.panes[si].tabs[ti].kind, LaunchKind::Login) {
@@ -1398,13 +1401,21 @@ impl App {
         }
         ensure_dir(&a);
         let h = a.harness();
+        let qwen_sub = (h == crate::harness::Harness::Qwen).then(|| a.qwen_harness());
+        let claude_like = h == crate::harness::Harness::Claude
+            || qwen_sub == Some(crate::qwen4::QwenHarness::Claude);
 
-        let mut args = h.base_args(&dir);
-        args.extend(h.permission_args(&self.cfg.mode_for(acct)));
-        args.extend(a.args.iter().cloned());
+        let mut args = if h == crate::harness::Harness::Qwen {
+            vec![]
+        } else {
+            let mut v = h.base_args(&dir);
+            v.extend(h.permission_args(&self.cfg.mode_for(acct)));
+            v.extend(a.args.iter().cloned());
+            v
+        };
 
         let mut tab_env = vec![];
-        if kind != LaunchKind::Login {
+        if kind != LaunchKind::Login && h != crate::harness::Harness::Qwen {
             let uid = self.panes[pane].cur().uid;
             let plan = self.cfg.mode_for(acct) == "plan";
             tab_env = self.tab_jobs_launch(h, uid, &dir, &mut args, plan);
@@ -1431,8 +1442,7 @@ impl App {
             }
             LaunchKind::Login => {}
             LaunchKind::Resume(id)
-                if h == crate::harness::Harness::Claude
-                    && crate::sessions::claude_session_is_empty(&dir, id) =>
+                if claude_like && crate::sessions::claude_session_is_empty(&dir, id) =>
             {
                 crate::log::info(&format!(
                     "launch: session {id} has no messages, starting a new conversation"
@@ -1440,7 +1450,9 @@ impl App {
                 self.flash("That conversation was empty: started a new one");
             }
             LaunchKind::Resume(id) => {
-                args.extend(h.resume_args(id));
+                if h != crate::harness::Harness::Qwen {
+                    args.extend(h.resume_args(id));
+                }
                 resuming = Some(id.clone());
             }
         }
@@ -1459,8 +1471,8 @@ impl App {
             (
                 Some(crate::session_ids::NextLaunch::Fork),
                 LaunchKind::Resume(_),
-                crate::harness::Harness::Claude,
-            ) => args.push("--fork-session".into()),
+                crate::harness::Harness::Claude | crate::harness::Harness::Qwen,
+            ) if claude_like => args.push("--fork-session".into()),
             _ => {}
         }
         if let LaunchKind::Resume(id) = &kind {
@@ -1474,7 +1486,47 @@ impl App {
         let attaching = matches!(next, Some(crate::session_ids::NextLaunch::Attach(_)));
         let forking = args.last().is_some_and(|a| a == "--fork-session");
         let mut launch_id = None;
-        if h == crate::harness::Harness::Claude
+        let mut qwen_program: Option<String> = None;
+        let mut qwen_home_env: Option<&'static str> = None;
+        if let Some(qh) = qwen_sub {
+            let uid = self.panes[pane].cur().uid;
+            let base = crate::qwen4::base_url();
+            let model_id = crate::qwen4::active_model_id();
+            let mode = self.cfg.mode_for(acct);
+            let oc_mcp = (qh == crate::qwen4::QwenHarness::OpenCode)
+                .then(|| self.qwen_opencode_mcp(uid))
+                .flatten();
+            let mut plan = crate::qwen4::build_launch_plan(
+                qh,
+                &self.cfg,
+                &base,
+                &model_id,
+                &mode,
+                &a.args,
+                resuming.as_deref(),
+                uid,
+                oc_mcp,
+            );
+            if forking {
+                plan.args.push("--fork-session".into());
+            }
+            if qh == crate::qwen4::QwenHarness::Claude && kind != LaunchKind::Login {
+                let is_plan = mode == "plan";
+                let claude_tab_env = self.tab_jobs_launch(
+                    crate::harness::Harness::Claude,
+                    uid,
+                    &dir,
+                    &mut plan.args,
+                    is_plan,
+                );
+                plan.extra_env.extend(claude_tab_env);
+            }
+            qwen_program = Some(plan.program);
+            qwen_home_env = Some(plan.home_env);
+            args = plan.args;
+            tab_env = plan.extra_env;
+        }
+        if claude_like
             && kind != LaunchKind::Login
             && !attaching
             && (fresh || forking)
@@ -1502,7 +1554,9 @@ impl App {
         } else {
             vec![]
         };
-        extra_env.extend(crate::providers::claude::no_reporting_env(h));
+        if h != crate::harness::Harness::Qwen {
+            extra_env.extend(crate::providers::claude::no_reporting_env(h));
+        }
         if h == crate::harness::Harness::Antigravity {
             let uid = self.panes[pane].cur().uid;
             extra_env.extend(crate::antigravity::launch(&dir, uid, &mut args));
@@ -1521,8 +1575,10 @@ impl App {
         extra_env.extend(tab_env);
         extra_env.extend(route_env);
         let spec = LaunchSpec {
-            program: self.cfg.harness_bin(h),
-            home_env: if (h == crate::harness::Harness::Antigravity
+            program: qwen_program.unwrap_or_else(|| self.cfg.harness_bin(h)),
+            home_env: if let Some(he) = qwen_home_env {
+                he
+            } else if (h == crate::harness::Harness::Antigravity
                 && !crate::antigravity::isolated(&dir))
                 || (h == crate::harness::Harness::Cursor && !crate::cursor::isolated(&dir))
             {
@@ -1538,10 +1594,11 @@ impl App {
             pass_env: self.cfg.pass_env.clone(),
             type_when_idle,
             harness: h,
+            qwen_harness: qwen_sub,
         };
         self.state_dirty = true;
 
-        if h == crate::harness::Harness::Claude
+        if claude_like
             && self.cfg.trust_for(acct)
             && crate::trust::dir_allowed(&spec.cwd, &self.cfg.trusted_dirs)
         {
@@ -1617,6 +1674,7 @@ impl App {
             pass_env: self.cfg.pass_env.clone(),
             type_when_idle: None,
             harness: crate::harness::Harness::Claude,
+            qwen_harness: None,
         };
         self.focus = pane;
         if let Err(e) = self.panes[pane].cur_mut().spawn(spec, self.tx.clone()) {
@@ -1692,6 +1750,81 @@ impl App {
         self.view = View::Grid;
     }
 
+    pub fn ensure_qwen4_account(
+        &mut self,
+        qh: crate::qwen4::QwenHarness,
+    ) -> Result<(usize, AccountCfg), String> {
+        // Persist preferred harness
+        let mut prefs = crate::qwen4::load_prefs();
+        prefs.harness = qh;
+        let _ = crate::qwen4::save_prefs(&prefs);
+
+        // Reuse existing matching Qwen4 account if present
+        if let Some(idx) =
+            self.cfg.accounts.iter().position(|a| {
+                a.harness() == crate::harness::Harness::Qwen && a.qwen_harness() == qh
+            })
+        {
+            let acct = self.cfg.accounts[idx].clone();
+            let snap = snapshot_of(&acct, false);
+            if let Some(st) = self.accounts.get_mut(idx) {
+                st.profile = snap.profile;
+                st.login = snap.login;
+            }
+            return Ok((idx, acct));
+        }
+
+        let name = qh.account_name().to_string();
+        let taken: Vec<String> = self.cfg.accounts.iter().map(|a| a.name.clone()).collect();
+        let final_name = if taken.contains(&name) {
+            crate::setup::slug(qh.account_label(), &taken, self.cfg.accounts.len() + 1)
+        } else {
+            name
+        };
+        let acct = AccountCfg {
+            name: final_name,
+            label: qh.account_label().to_string(),
+            color: "mauve".into(),
+            cwd: Some("~".into()),
+            args: vec![],
+            permission_mode: None,
+            auto_trust: Some(true),
+            show_email: Some(false),
+            new_tab_base: None,
+            scrollback_lines: None,
+            config_dir: None,
+            harness: "qwen".into(),
+            qwen_harness: Some(qh.id().into()),
+        };
+        ensure_dir(&acct);
+
+        let saved = if Config::path().exists() {
+            crate::settings::append_account(&Config::path(), &acct)
+        } else {
+            let mut c = self.cfg.clone();
+            c.accounts.push(acct.clone());
+            c.save()
+        };
+        if let Err(e) = saved {
+            crate::log::error(&format!("qwen4_ensure_account save config: {e:#}"));
+        }
+
+        let snap = snapshot_of(&acct, false);
+        let mut st = AccountState::default();
+        st.profile = snap.profile;
+        st.login = snap.login;
+        self.cfg.accounts.push(acct.clone());
+        self.accounts.push(st);
+        self.config_mtime = config_mtime();
+        let idx = self.cfg.accounts.len() - 1;
+        if !self.panes.iter().any(|p| p.account == Some(idx)) {
+            self.panes.push(Slot::new(Some(idx), acct.work_dir()));
+        }
+        self.state_dirty = true;
+        self.web_changed();
+        Ok((idx, acct))
+    }
+
     pub(crate) fn assign(&mut self, pane: usize, acct: usize) {
         if self.panes[pane].account == Some(acct) {
             return;
@@ -1741,6 +1874,7 @@ impl App {
             scrollback_lines: None,
             config_dir: None,
             harness: crate::harness::Harness::of(harness).name().to_string(),
+            qwen_harness: None,
         };
         ensure_dir(&acct);
 
@@ -2051,6 +2185,7 @@ impl App {
         self.control_tick();
         self.jobs_tick();
         self.tab_jobs_tick();
+        self.auto_approve_safe_tick();
         self.sync_tick();
         self.lease_tick();
         self.local_voices_tick();
@@ -4331,6 +4466,19 @@ pub fn snapshot_of(a: &AccountCfg, with_usage: bool) -> StatusSnapshot {
                 usage: None,
             }
         }
+        crate::harness::Harness::Qwen => StatusSnapshot {
+            profile: creds::Profile {
+                onboarded: true,
+                ..Default::default()
+            },
+            login: LoginInfo {
+                cli_managed: true,
+                source: Some(creds::CredSource::File),
+                subscription: Some(format!("Local · {}", a.qwen_harness().pill())),
+                ..Default::default()
+            },
+            usage: None,
+        },
         _ => StatusSnapshot {
             profile: Profile::default(),
             login: LoginInfo {

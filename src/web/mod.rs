@@ -513,11 +513,7 @@ impl Hub {
             let Some(tab) = req.param("tab") else {
                 return http::text(s, "400 Bad Request", "missing tab");
             };
-            let uid = tab
-                .strip_prefix('t')
-                .unwrap_or(&tab)
-                .parse::<u64>()
-                .ok();
+            let uid = tab.strip_prefix('t').unwrap_or(&tab).parse::<u64>().ok();
             match op {
                 "approve" | "always" | "deny" => {
                     let Some(uid) = uid else {
@@ -922,7 +918,8 @@ pub fn keep_ip_listener(
 
 pub fn wanted(cfg: &crate::config::Config) -> bool {
     cfg.web.enabled
-        || std::env::args().any(|a| a == "--web" || a == "--headless" || a == "serve" || a == "daemon")
+        || std::env::args()
+            .any(|a| a == "--web" || a == "--headless" || a == "serve" || a == "daemon")
 }
 
 pub fn resolved_app_mode(cfg: &crate::config::Config) -> &'static str {
