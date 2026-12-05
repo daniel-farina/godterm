@@ -615,6 +615,7 @@ on('msg:ui', (m) => {
 
 connect();
 initTabs();
+import('./qwen4.js').then((m) => m.initQwenOptionsBar());
 setTabActions(tabActions);
 setTabArchive((id) => manage().then((m) => m.archiveSoon(id)));
 panes.init();

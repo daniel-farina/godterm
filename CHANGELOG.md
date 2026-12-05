@@ -7,6 +7,13 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-05
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Toggleable `Looped-Qwen4-35B-A3B` Recurrent Depth & Sidebar `Qwen4 Options` Drawer**: added a collapsible **`Qwen4 Options`** toggle bar directly under the Qwen row above the bottom dock (and mirrored inside the Qwen4 modal) to view and toggle local Qwen4 model add-ons and runtime settings in one click — including **Looped Depth (`Off` / `T=2` / `T=3`)** with automatic 23 MB sidecar download (`sliderforthewin/Looped-Qwen4-35B-A3B`), live hot-toggle **LoopCD-Hidden (`ω=0.15`)**, **MTP Speculative Decode**, **TurboQuant 4-bit KV Cache**, **PLE SSD Offload**, **Memory Guard tier (`Safe` / `Balanced` / `Aggressive`)**, and **Apply & Reload oMLX** (`qwen4_set_options`).
+
 ## [0.5.7] - 2026-12-04
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

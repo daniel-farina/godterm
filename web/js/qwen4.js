@@ -1,4 +1,4 @@
-import { h, esc, store, toast, icon, idOf } from './util.js';
+import { $, h, esc, store, toast, icon, idOf, on, emit } from './util.js';
 import { tool } from './conn.js';
 import { S } from './state.js';
 import { openSheet, closeSheet } from './sheet.js';
@@ -51,7 +51,257 @@ export async function fetchQwen4Status(harness = null) {
   if (r.ok === false || r.error) {
     return { ok: false, error: r.error || r.result?.error || 'Could not check Qwen4 status' };
   }
-  return { ok: true, data: r.result || r };
+  const data = r.result || r;
+  emit('qwen4-status', data);
+  return { ok: true, data };
+}
+
+export async function setQwen4Options(opts = {}) {
+  const r = await tool('qwen4_set_options', opts, 60000);
+  if (r.ok === false || r.error) {
+    return { ok: false, error: r.error || r.result?.error || 'Could not update Qwen4 options' };
+  }
+  const data = r.result || r;
+  emit('qwen4-status', data);
+  return { ok: true, data };
+}
+
+function anyQwenTabBusy() {
+  return (S.tabs || []).some((t) => {
+    const hName = t.harness || S.accounts?.find((a) => a.account === t.account)?.harness;
+    return hName === 'qwen' && (t.busy || t.state === 'working');
+  });
+}
+
+function buildQwenOptionsSection(st, { busy = false, compact = false, onApply }) {
+  const opts = st?.options || {
+    loop_depth: 1,
+    active_loop_depth: 1,
+    loop_cd_omega: 0,
+    loop_adapter_installed: false,
+    loop_patch_installed: false,
+    mtp_enabled: true,
+    turboquant_kv_enabled: false,
+    ple_ssd_offload: false,
+    memory_guard_tier: 'balanced',
+    restart_needed: false,
+  };
+  const depth = Number(opts.loop_depth || 1);
+  const activeDepth = Number(opts.active_loop_depth || 1);
+  const loopCdOn = Number(opts.loop_cd_omega || 0) > 0.001;
+  const srvUp = !!st?.server?.running;
+
+  const seg = (items, cur, pick) => h('div.qw-seg', {}, items.map(([val, lbl, tip]) =>
+    h('button.qw-sb' + (cur === val ? '.on' : ''), {
+      type: 'button',
+      disabled: busy,
+      title: tip || lbl,
+      onclick: () => pick(val),
+    }, lbl)));
+
+  const sw = (checked, label, tip, disabled, toggle) => h('button.qw-sw' + (checked ? '.on' : ''), {
+    type: 'button',
+    role: 'switch',
+    'aria-checked': String(!!checked),
+    'aria-label': label,
+    title: tip || label,
+    disabled: busy || disabled,
+    onclick: () => toggle(!checked),
+  }, h('i'));
+
+  const rows = [];
+
+  // 1. Looped-Qwen4 Recurrent Depth (T=1 / T=2 / T=3)
+  const loopSub = !opts.loop_adapter_installed
+    ? '23 MB sidecar · +18.3 pp LiveCodeBench (click T=2/T=3 to download)'
+    : depth > 1
+      ? (activeDepth === depth
+          ? `Active T=${activeDepth} (${depth === 2 ? '56' : '72'} layers · +18.3 pp LCB)`
+          : `Saved T=${depth} (running T=${activeDepth} — reload oMLX to apply)`)
+      : 'Off (40 layers) · 23 MB sidecar ready';
+
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'Looped Depth', depth > 1 ? h('span.qw-obadge.on', {}, `T=${depth}`) : null),
+      h('small', {}, loopSub)),
+    seg([
+      [1, 'Off', 'Standard 40-layer pass (T=1, fastest)'],
+      [2, 'T=2', '56 effective layers (+40% KV, ~1.4x compute)'],
+      [3, 'T=3', '72 effective layers (+18.3 pp LiveCodeBench, +80% KV)'],
+    ], depth, (d) => onApply({ loop_depth: d }, d > 1 && !opts.loop_adapter_installed ? 'Downloading 23 MB Looped-Qwen4 sidecar…' : `Setting Looped Depth to ${d === 1 ? 'Off (T=1)' : `T=${d}`}…`))));
+
+  // 2. LoopCD-Hidden (ω=0.15) — live hot-toggle when T>=2
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'LoopCD-Hidden', loopCdOn && depth > 1 ? h('span.qw-obadge.on', {}, '0.15') : null),
+      h('small', {}, depth > 1 ? 'ω=0.15 contrastive depth (live hot-toggle, +3 pp LCB Hard)' : 'Requires Looped Depth T=2 or T=3')),
+    sw(loopCdOn, 'LoopCD-Hidden', 'Toggle LoopCD-Hidden ω=0.15', depth <= 1, (on) =>
+      onApply({ loop_cd_omega: on ? 0.15 : 0.0 }, on ? 'Enabling LoopCD-Hidden (ω=0.15)…' : 'Disabling LoopCD-Hidden…'))));
+
+  // 3. MTP Speculative Decode
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'MTP Speculative'),
+      h('small', {}, 'Embedded multi-token draft head (faster decode)')),
+    sw(opts.mtp_enabled, 'MTP Speculative', 'Toggle Qwen4 Lightning MTP speculative decode', false, (on) =>
+      onApply({ mtp_enabled: on }, `${on ? 'Enabling' : 'Disabling'} MTP…`))));
+
+  // 4. TurboQuant 4-bit KV Cache
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'TurboQuant KV'),
+      h('small', {}, '4-bit KV cache (~50% less context RAM; great with T=2/T=3)')),
+    sw(opts.turboquant_kv_enabled, 'TurboQuant KV', 'Toggle 4-bit TurboQuant KV cache', false, (on) =>
+      onApply({ turboquant_kv_enabled: on }, `${on ? 'Enabling' : 'Disabling'} TurboQuant 4-bit KV…`))));
+
+  // 5. PLE SSD Offload
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'PLE SSD Offload'),
+      h('small', {}, 'Stream L2 3-gram table from SSD (saves ~10 GB RAM)')),
+    sw(opts.ple_ssd_offload, 'PLE SSD Offload', 'Toggle PLE SSD offload', false, (on) =>
+      onApply({ ple_ssd_offload: on }, `${on ? 'Enabling' : 'Disabling'} PLE SSD offload…`))));
+
+  // 6. Memory Guard Tier
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'Memory Guard'),
+      h('small', {}, 'oMLX prefill RAM ceiling tier')),
+    seg([
+      ['safe', 'Safe', 'Conservative RAM headroom'],
+      ['balanced', 'Bal', 'Balanced RAM headroom (default)'],
+      ['aggressive', 'Aggr', 'Max context headroom for 400K+ sessions'],
+    ], opts.memory_guard_tier || 'balanced', (tier) =>
+      onApply({ memory_guard_tier: tier }, `Setting Memory Guard to ${tier}…`))));
+
+  const reloadBtn = h('button.btn.sm' + (opts.restart_needed ? '.pri' : ''), {
+    type: 'button',
+    disabled: busy,
+    onclick: () => {
+      if (anyQwenTabBusy()) {
+        if (!window.confirm('A Qwen4 tab is currently working. Reload oMLX server now? (Active generation will be interrupted; your conversation stays saved.)')) return;
+      }
+      onApply({ restart_server: true }, srvUp ? 'Reloading oMLX server…' : 'Starting oMLX server…');
+    },
+  }, srvUp ? (opts.restart_needed ? 'Apply & Reload oMLX' : 'Reload oMLX') : 'Start oMLX');
+
+  const footKids = [reloadBtn];
+  if (compact) {
+    footKids.push(h('button.btn.sm', { type: 'button', disabled: busy, onclick: () => qwen4Sheet() }, 'Setup…'));
+  }
+
+  return h('div.qw-opts' + (compact ? '.compact' : ''), {},
+    !compact ? h('div.qw-shead', {},
+      h('span.qw-lbl', {}, 'Qwen4 Model Options & Add-ons'),
+      opts.restart_needed ? h('span.qw-obadge.warn', {}, 'Reload to apply') : null) : null,
+    h('div.qw-olist', {}, rows),
+    h('div.qw-ofoot', {}, footKids));
+}
+
+export function initQwenOptionsBar() {
+  const host = $('#qwen-bar');
+  if (!host || host.dataset.wired) return;
+  host.dataset.wired = '1';
+
+  let open = store.get('qwen.opts.open', false) === true;
+  let status = null;
+  let busy = false;
+  let busyMsg = '';
+  let fetchedOnce = false;
+
+  const hasQwenPresence = () => {
+    const hasAcct = (S.accounts || []).some((a) => a.harness === 'qwen');
+    const hasTab = (S.tabs || []).some((t) => (t.harness || S.accounts?.find((a) => a.account === t.account)?.harness) === 'qwen');
+    const hasLocal = !!(status?.model?.installed || status?.runtime?.installed || status?.server?.running);
+    return hasAcct || hasTab || hasLocal;
+  };
+
+  const apply = async (payload, label) => {
+    busy = true;
+    busyMsg = label || 'Updating…';
+    paint();
+    const r = await setQwen4Options(payload);
+    busy = false;
+    busyMsg = '';
+    if (!r.ok) {
+      toast(r.error || 'Qwen4 option update failed', 'error');
+    } else {
+      status = r.data;
+      if (payload.restart_server) toast('oMLX server reloaded', 'ok');
+      else if (payload.loop_cd_omega != null && Number(status?.options?.active_loop_depth || 1) > 1) {
+        toast(`LoopCD-Hidden ${payload.loop_cd_omega > 0 ? 'On (live)' : 'Off (live)'}`, 'ok');
+      } else if (status?.options?.restart_needed) {
+        toast('Saved — click Apply & Reload oMLX when ready', 'info');
+      } else {
+        toast('Qwen4 options saved', 'ok');
+      }
+    }
+    paint();
+  };
+
+  const refresh = async () => {
+    fetchedOnce = true;
+    const r = await fetchQwen4Status(null);
+    if (r.ok) {
+      status = r.data;
+      paint();
+    }
+  };
+
+  const paint = () => {
+    const show = hasQwenPresence();
+    host.hidden = !show;
+    if (!show) return;
+
+    const opts = status?.options;
+    const depth = Number(opts?.loop_depth || 1);
+    const activeDepth = Number(opts?.active_loop_depth || 1);
+    const reload = !!opts?.restart_needed;
+
+    const pillText = busy ? (busyMsg || 'Working…')
+      : reload ? 'Reload oMLX'
+        : depth > 1 ? `Loop T=${activeDepth || depth}${Number(opts?.loop_cd_omega || 0) > 0.001 ? '+CD' : ''}`
+          : 'Loop Off';
+    const pillCls = busy ? '.info' : reload ? '.warn' : depth > 1 ? '.on' : '';
+
+    const head = h('button.qb-head', {
+      type: 'button',
+      'aria-expanded': String(open),
+      title: 'Toggle Qwen4 model options (Looped Depth, LoopCD, MTP, TurboQuant KV, PLE, Memory Guard)',
+      onclick: () => {
+        open = !open;
+        store.set('qwen.opts.open', open);
+        paint();
+        if (open) refresh();
+      },
+    },
+    h('span.qb-ic', { html: hlogo('qwen') }),
+    h('span.qb-title', {}, 'Qwen4 Options'),
+    h('span.qb-pill' + pillCls, {}, pillText),
+    h('span.qb-chev', {}, open ? '▴' : '▾'));
+
+    const kids = [head];
+    if (open) {
+      kids.push(h('div.qb-body', {},
+        status
+          ? buildQwenOptionsSection(status, { busy, compact: true, onApply: apply })
+          : h('div.qb-loading', {}, 'Loading Qwen4 options…')));
+    }
+    host.replaceChildren(...kids);
+  };
+
+  on('qwen4-status', (data) => {
+    if (data && typeof data === 'object') {
+      status = data;
+      paint();
+    }
+  });
+  on('state', () => {
+    paint();
+    if (!fetchedOnce && hasQwenPresence()) refresh();
+  });
+  on('hello', () => setTimeout(() => { if (!fetchedOnce) refresh(); }, 600));
+  paint();
 }
 
 export async function launchQwen4Tab({ harness = 'claude', dir = '', name = '', prompt = '', worktree = false, worktree_branch = '' } = {}) {
@@ -277,7 +527,30 @@ export function renderQwen4Panel({
         h('button.btn.sm.pri', { type: 'button', onclick: () => runInstall(false) }, '1-Click Install & Configure')));
     }
 
-    // 3. Checklist (always shown if not ready or not compact)
+    // 3. Model Options & Add-ons (Looped-Qwen4, LoopCD, MTP, TurboQuant, PLE, Memory Guard)
+    if (st.options && (mdl.installed || rt.installed || srv.running)) {
+      kids.push(buildQwenOptionsSection(st, {
+        busy: !!busyAction,
+        compact: false,
+        onApply: async (payload, label) => {
+          busyAction = label || 'Updating Qwen4 options…';
+          paint();
+          const r = await setQwen4Options(payload);
+          busyAction = '';
+          if (!r.ok) toast(r.error || 'Could not update Qwen4 options', 'error');
+          else {
+            status = r.data;
+            if (payload.restart_server) toast('oMLX server reloaded', 'ok');
+            else if (status?.options?.restart_needed) toast('Saved — click Apply & Reload oMLX when ready', 'info');
+            else toast('Qwen4 options updated', 'ok');
+          }
+          paint();
+          notifyReady();
+        },
+      }));
+    }
+
+    // 4. Checklist (always shown if not ready or not compact)
     if (!ready || !compact) {
       const hwLabel = `${st.platform === 'macos' ? 'macOS' : st.platform === 'windows' ? 'Windows' : 'Linux'} (${st.arch || '?'})${st.ram_gb ? ` · ${st.ram_gb} GB RAM` : ''}`;
       const hwDetail = [st.gpu, st.recommended_ple_offload ? 'SSD PLE offload recommended (<64 GB)' : ''].filter(Boolean).join(' · ');

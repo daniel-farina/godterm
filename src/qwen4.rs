@@ -12,6 +12,11 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8092";
 pub const DEFAULT_MODEL_ID: &str = "Qwen4-35B-A3B-oQ6e-mtp";
 pub const DEFAULT_HF_REPO: &str = "mlx-community/Qwen4-35B-A3B-oQ6e-mtp";
 pub const DEFAULT_LINUX_MODEL_ID: &str = "Qwen/Qwen4-35B-A3B";
+pub const LOOP_ADAPTER_HF_REPO: &str = "sliderforthewin/Looped-Qwen4-35B-A3B";
+
+fn default_loop_depth() -> u8 {
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +99,12 @@ pub struct QwenPrefs {
     pub harness: QwenHarness,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    #[serde(default = "default_loop_depth")]
+    pub loop_depth: u8,
+    #[serde(default)]
+    pub loop_cd_omega: f32,
+    #[serde(default)]
+    pub pending_restart: bool,
 }
 
 impl Default for QwenPrefs {
@@ -102,6 +113,9 @@ impl Default for QwenPrefs {
             harness: QwenHarness::Claude,
             model: None,
             base_url: None,
+            loop_depth: 1,
+            loop_cd_omega: 0.0,
+            pending_restart: false,
         }
     }
 }
@@ -245,6 +259,21 @@ impl Default for SetupJobSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QwenOptionsStatus {
+    pub loop_depth: u8,
+    pub active_loop_depth: u8,
+    pub loop_cd_omega: f32,
+    pub loop_adapter_installed: bool,
+    pub loop_patch_installed: bool,
+    pub loop_adapter_dir: String,
+    pub mtp_enabled: bool,
+    pub turboquant_kv_enabled: bool,
+    pub ple_ssd_offload: bool,
+    pub memory_guard_tier: String,
+    pub restart_needed: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Qwen4Status {
     pub platform: String,
@@ -258,6 +287,7 @@ pub struct Qwen4Status {
     pub runtime: RuntimeStatus,
     pub model: ModelStatus,
     pub server: ServerStatus,
+    pub options: QwenOptionsStatus,
     pub ready: bool,
     pub ready_by_harness: BTreeMap<String, bool>,
     pub can_start: bool,
@@ -912,6 +942,8 @@ pub fn status(cfg: &crate::config::Config) -> Qwen4Status {
             .into_owned(),
     );
 
+    let options = read_options(&home, &app_home, &runtime, &server, &prefs);
+
     Qwen4Status {
         platform: platform.into(),
         arch: arch.into(),
@@ -924,6 +956,7 @@ pub fn status(cfg: &crate::config::Config) -> Qwen4Status {
         runtime,
         model,
         server,
+        options,
         ready,
         ready_by_harness,
         can_start,
@@ -1774,6 +1807,348 @@ pub fn build_launch_plan(
     }
 }
 
+pub fn loop_adapter_dir_for(app_home: &Path) -> PathBuf {
+    app_home.join("qwen4").join("loop-adapter")
+}
+
+pub fn loop_runtime_path_for(app_home: &Path) -> PathBuf {
+    app_home.join("qwen4").join("loop_runtime.json")
+}
+
+pub fn loop_active_path_for(app_home: &Path) -> PathBuf {
+    app_home.join("qwen4").join("loop_active.json")
+}
+
+fn has_loop_sidecars(dir: &Path) -> bool {
+    ["default_t2", "default_t3"].iter().all(|v| {
+        let sub = dir.join("mlx").join(v);
+        sub.join("loop_adapter_mlx.safetensors").is_file()
+            && sub.join("loop_adapter_mlx.json").is_file()
+    })
+}
+
+fn detect_omlx_loop_patch(runtime: &RuntimeStatus, home: &Path, app_home: &Path) -> bool {
+    let mut roots: Vec<PathBuf> = vec![];
+    if let Some(ref p) = runtime.path {
+        if let Some(venv) = Path::new(p).parent().and_then(Path::parent) {
+            roots.push(venv.to_path_buf());
+        }
+    }
+    roots.push(home.join("qwen4/.venv"));
+    roots.push(app_home.join("qwen4/.venv"));
+    for root in roots {
+        let lib = root.join("lib");
+        let Ok(rd) = std::fs::read_dir(&lib) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e
+                .path()
+                .join("site-packages/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/loop_adapter.py");
+            if p.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn write_loop_runtime(app_home: &Path, loop_depth: u8, loop_cd_omega: f32) -> anyhow::Result<()> {
+    let dir = app_home.join("qwen4");
+    std::fs::create_dir_all(&dir)?;
+    let adapter_dir = loop_adapter_dir_for(app_home);
+    let payload = json!({
+        "loop_depth": loop_depth.clamp(1, 3),
+        "loop_cd_omega": loop_cd_omega,
+        "adapter_dir": adapter_dir.to_string_lossy(),
+    });
+    crate::config::write_private(
+        &loop_runtime_path_for(app_home),
+        serde_json::to_string_pretty(&payload)?,
+    )?;
+    Ok(())
+}
+
+pub fn read_options(
+    home: &Path,
+    app_home: &Path,
+    runtime: &RuntimeStatus,
+    server: &ServerStatus,
+    prefs: &QwenPrefs,
+) -> QwenOptionsStatus {
+    let adapter_dir = loop_adapter_dir_for(app_home);
+    let loop_adapter_installed = has_loop_sidecars(&adapter_dir);
+    let loop_patch_installed = detect_omlx_loop_patch(runtime, home, app_home);
+
+    let mut loop_depth = prefs.loop_depth.clamp(1, 3);
+    let mut loop_cd_omega = prefs.loop_cd_omega;
+    if let Ok(txt) = std::fs::read_to_string(loop_runtime_path_for(app_home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let Some(d) = v["loop_depth"].as_u64() {
+                loop_depth = (d as u8).clamp(1, 3);
+            }
+            if let Some(o) = v["loop_cd_omega"].as_f64() {
+                loop_cd_omega = o as f32;
+            }
+        }
+    }
+
+    let mut active_loop_depth = 1u8;
+    if server.running {
+        if let Ok(txt) = std::fs::read_to_string(loop_active_path_for(app_home)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(d) = v["loop_depth"].as_u64() {
+                    active_loop_depth = (d as u8).clamp(1, 3);
+                }
+            }
+        }
+    }
+
+    let mut mtp_enabled = true;
+    let mut turboquant_kv_enabled = false;
+    let mut ple_ssd_offload = false;
+    if let Ok(txt) = std::fs::read_to_string(omlx_model_settings_path(home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            let m = &v["models"][DEFAULT_MODEL_ID];
+            if let Some(b) = m["mtp_enabled"].as_bool() {
+                mtp_enabled = b;
+            }
+            if let Some(b) = m["turboquant_kv_enabled"].as_bool() {
+                turboquant_kv_enabled = b;
+            }
+            if let Some(b) = m["qwen4_ple_ssd_offload"].as_bool() {
+                ple_ssd_offload = b;
+            }
+        }
+    }
+
+    let mut memory_guard_tier = "balanced".to_string();
+    if let Ok(txt) = std::fs::read_to_string(omlx_settings_path(home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let Some(t) = v["memory"]["memory_guard_tier"].as_str() {
+                let low = t.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "safe" | "balanced" | "aggressive") {
+                    memory_guard_tier = low;
+                }
+            }
+        }
+    }
+
+    let restart_needed = server.running && (loop_depth != active_loop_depth || prefs.pending_restart);
+
+    QwenOptionsStatus {
+        loop_depth,
+        active_loop_depth,
+        loop_cd_omega,
+        loop_adapter_installed,
+        loop_patch_installed,
+        loop_adapter_dir: adapter_dir.to_string_lossy().into_owned(),
+        mtp_enabled,
+        turboquant_kv_enabled,
+        ple_ssd_offload,
+        memory_guard_tier,
+        restart_needed,
+    }
+}
+
+pub fn download_loop_adapter(dest: &Path) -> Result<(), String> {
+    let base = format!("https://huggingface.co/{LOOP_ADAPTER_HF_REPO}/resolve/main");
+    for variant in ["default_t2", "default_t3"] {
+        let dir = dest.join("mlx").join(variant);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        for fname in ["loop_adapter_mlx.json", "loop_adapter_mlx.safetensors"] {
+            let target = dir.join(fname);
+            if target.is_file()
+                && std::fs::metadata(&target)
+                    .map(|m| m.len() > 100)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let tmp = dir.join(format!("{fname}.tmp"));
+            let url = format!("{base}/mlx/{variant}/{fname}");
+            let out = Command::new("curl")
+                .args(["-fL", "--retry", "3", "-sS", "-o"])
+                .arg(&tmp)
+                .arg(&url)
+                .output()
+                .map_err(|e| format!("curl failed for {url}: {e}"))?;
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(
+                    "download failed for {variant}/{fname}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            std::fs::rename(&tmp, &target)
+                .map_err(|e| format!("renaming {}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn stop_local_omlx_server(home: &Path, app_home: &Path) {
+    let mut pids: Vec<u32> = vec![];
+    for p in [
+        app_home.join("qwen4/omlx_server.pid"),
+        home.join("qwen4/omlx_server.pid"),
+    ] {
+        if let Ok(txt) = std::fs::read_to_string(&p) {
+            if let Ok(pid) = txt.trim().parse::<u32>() {
+                if pid > 1 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("lsof")
+            .args([
+                "-tiTCP:8092",
+                "-sTCP:LISTEN",
+            ])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    if pid > 1 && !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        for pid in &pids {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if !probe_server(&resolve_base_url_for(home)).running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Status, String> {
+    let home = discovery_home();
+    let app_home = crate::config::app_home();
+    let mut prefs = load_prefs();
+    let mut needs_reload = false;
+
+    let want_install_loop = args["install_loop"].as_bool() == Some(true);
+    let mut new_depth = prefs.loop_depth.clamp(1, 3);
+    if let Some(d) = args["loop_depth"].as_u64() {
+        let clamped = (d as u8).clamp(1, 3);
+        if clamped != new_depth {
+            new_depth = clamped;
+            needs_reload = true;
+        }
+    }
+    let mut new_omega = prefs.loop_cd_omega;
+    if let Some(o) = args["loop_cd_omega"].as_f64() {
+        new_omega = (o as f32).clamp(0.0, 0.5);
+    }
+
+    let adapter_dir = loop_adapter_dir_for(&app_home);
+    if want_install_loop || (new_depth > 1 && !has_loop_sidecars(&adapter_dir)) {
+        download_loop_adapter(&adapter_dir)?;
+    }
+
+    prefs.loop_depth = new_depth;
+    prefs.loop_cd_omega = new_omega;
+    write_loop_runtime(&app_home, new_depth, new_omega).map_err(|e| format!("{e:#}"))?;
+
+    // Update ~/.omlx/model_settings.json for per-model toggles if provided.
+    let m_mtp = args["mtp_enabled"].as_bool();
+    let m_tq = args["turboquant_kv_enabled"].as_bool();
+    let m_ple = args["ple_ssd_offload"].as_bool();
+    if m_mtp.is_some() || m_tq.is_some() || m_ple.is_some() {
+        let mpath = omlx_model_settings_path(&home);
+        let mut doc: Value = std::fs::read_to_string(&mpath)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"version": 3, "models": {}}));
+        if !doc.is_object() {
+            doc = json!({"version": 3, "models": {}});
+        }
+        if doc.get("models").and_then(Value::as_object).is_none() {
+            doc["models"] = json!({});
+        }
+        let mut entry = doc["models"]
+            .get(DEFAULT_MODEL_ID)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("trust_remote_code".into(), json!(true));
+        if let Some(b) = m_mtp {
+            entry.insert("mtp_enabled".into(), json!(b));
+        }
+        if let Some(b) = m_tq {
+            entry.insert("turboquant_kv_enabled".into(), json!(b));
+        }
+        if let Some(b) = m_ple {
+            entry.insert("qwen4_ple_ssd_offload".into(), json!(b));
+        }
+        doc["models"][DEFAULT_MODEL_ID] = Value::Object(entry);
+        if let Some(parent) = mpath.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(
+            &mpath,
+            serde_json::to_string_pretty(&doc).map_err(|e| format!("{e}"))?,
+        )
+        .map_err(|e| format!("writing {}: {e}", mpath.display()))?;
+        needs_reload = true;
+    }
+
+    // Update ~/.omlx/settings.json memory_guard_tier if provided.
+    if let Some(tier) = args["memory_guard_tier"].as_str() {
+        let low = tier.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "safe" | "balanced" | "aggressive") {
+            let spath = omlx_settings_path(&home);
+            let mut doc: Value = std::fs::read_to_string(&spath)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({"version": "1.0"}));
+            if !doc.is_object() {
+                doc = json!({"version": "1.0"});
+            }
+            if doc.get("memory").and_then(Value::as_object).is_none() {
+                doc["memory"] = json!({});
+            }
+            doc["memory"]["memory_guard_tier"] = json!(low);
+            if let Some(parent) = spath.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(
+                &spath,
+                serde_json::to_string_pretty(&doc).map_err(|e| format!("{e}"))?,
+            )
+            .map_err(|e| format!("writing {}: {e}", spath.display()))?;
+            needs_reload = true;
+        }
+    }
+
+    let restart_now = args["restart_server"].as_bool() == Some(true);
+    if restart_now {
+        prefs.pending_restart = false;
+        save_prefs(&prefs).map_err(|e| format!("{e:#}"))?;
+        stop_local_omlx_server(&home, &app_home);
+        return start_server(cfg);
+    }
+
+    if needs_reload {
+        prefs.pending_restart = true;
+    }
+    save_prefs(&prefs).map_err(|e| format!("{e:#}"))?;
+    Ok(status(cfg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2043,6 +2418,56 @@ mod tests {
         assert!(st["result"]["harnesses"]["claude"].is_object());
         assert!(st["result"]["harnesses"]["opencode"].is_object());
         assert!(st["result"]["harnesses"]["qwen_code"].is_object());
+        assert_eq!(st["result"]["options"]["loop_depth"], 1);
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn qwen4_options_roundtrip_and_loop_runtime() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = tmp("opts-roundtrip");
+        crate::config::testing::set_home(&h);
+        let app_home = crate::config::app_home();
+
+        // Create fake sidecars so set_options doesn't hit network
+        let adir = loop_adapter_dir_for(&app_home);
+        for v in ["default_t2", "default_t3"] {
+            let sub = adir.join("mlx").join(v);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("loop_adapter_mlx.json"), r#"{"num_passes":3}"#).unwrap();
+            std::fs::write(sub.join("loop_adapter_mlx.safetensors"), b"dummy-weights").unwrap();
+        }
+
+        let cfg = crate::config::Config::default();
+        let updated = set_options(
+            &cfg,
+            &json!({
+                "loop_depth": 3,
+                "loop_cd_omega": 0.15,
+                "mtp_enabled": false,
+                "turboquant_kv_enabled": true,
+                "ple_ssd_offload": true,
+                "memory_guard_tier": "aggressive",
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated.options.loop_depth, 3);
+        assert!((updated.options.loop_cd_omega - 0.15).abs() < 1e-5);
+        assert!(updated.options.loop_adapter_installed);
+        assert!(!updated.options.mtp_enabled);
+        assert!(updated.options.turboquant_kv_enabled);
+        assert!(updated.options.ple_ssd_offload);
+        assert_eq!(updated.options.memory_guard_tier, "aggressive");
+
+        let rt_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(loop_runtime_path_for(&app_home)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rt_json["loop_depth"], 3);
+        assert!((rt_json["loop_cd_omega"].as_f64().unwrap() - 0.15).abs() < 1e-5);
 
         let _ = std::fs::remove_dir_all(&h);
     }

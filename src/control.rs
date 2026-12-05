@@ -446,6 +446,20 @@ pub const TOOLS: &[Tool] = &[
         schema: || props(json!({"harness": {"type": "string", "enum": ["claude", "opencode", "qwen_code"]}}), &[]),
     },
     Tool {
+        name: "qwen4_set_options",
+        description: "Configure local Qwen4 runtime options: Looped-Qwen4 recurrent depth (loop_depth: 1|2|3), LoopCD-Hidden (loop_cd_omega: 0.0|0.15), MTP speculative decode (mtp_enabled), TurboQuant 4-bit KV cache (turboquant_kv_enabled), PLE SSD offload (ple_ssd_offload), memory_guard_tier (safe|balanced|aggressive), download the 23 MB loop sidecar (install_loop: true), or reload the local oMLX server (restart_server: true).",
+        schema: || props(json!({
+            "loop_depth": {"type": "integer", "enum": [1, 2, 3]},
+            "loop_cd_omega": {"type": "number"},
+            "mtp_enabled": {"type": "boolean"},
+            "turboquant_kv_enabled": {"type": "boolean"},
+            "ple_ssd_offload": {"type": "boolean"},
+            "memory_guard_tier": {"type": "string", "enum": ["safe", "balanced", "aggressive"]},
+            "install_loop": {"type": "boolean"},
+            "restart_server": {"type": "boolean"}
+        }), &[]),
+    },
+    Tool {
         name: "tab_browser",
         description: "The web app's Browser section of a tab: the user's own buttons (op view, set, add, remove, primary, clear, open; profile: a Chrome profile folder). Only the user's own press in the web app, refused for anyone else: never call it to choose a tab's browser; ask the user to choose in the tab's Browser section or dialog.",
         schema: || props(json!({"tab": {"type": "string"}, "op": {"type": "string", "enum": ["view", "set", "add", "remove", "primary", "clear", "open", "allow_access", "privacy_settings", "refresh"]}, "profile": {"type": "string"}}), &["tab"]),
@@ -4563,6 +4577,10 @@ impl App {
                     "say": format!("Ready to open Qwen4 ({})", qh.label()),
                 })));
             }
+            "qwen4_set_options" => {
+                let st = crate::qwen4::set_options(&self.cfg, args)?;
+                return Ok(ok(serde_json::to_value(st).unwrap_or_else(|_| json!({}))));
+            }
             "tab_browser" => return self.tab_browser_tool(args),
             "open_desktop" => return self.open_desktop_tool(args),
             "open_in_claude_desktop" => return self.open_in_claude_desktop_tool(args),
@@ -6791,7 +6809,12 @@ pub const READ_ONLY: &[&str] = &[
 ];
 
 pub fn reply_wait(tool: &str) -> Duration {
-    if tool == "enable_remote_control" || tool == "sync_plan" || tool == "qwen4_start" || tool == "tab_terminal" {
+    if tool == "enable_remote_control"
+        || tool == "sync_plan"
+        || tool == "qwen4_start"
+        || tool == "qwen4_set_options"
+        || tool == "tab_terminal"
+    {
         Duration::from_secs(60)
     } else {
         Duration::from_secs(20)

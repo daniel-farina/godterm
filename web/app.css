@@ -1923,3 +1923,44 @@ body:not(.touch) .row:hover .act-b,body:not(.touch) .row:focus-within .act-b,bod
 .diff-foot{display:flex;gap:8px;margin-top:10px;align-items:center}
 .diff-note-in{flex:1;min-width:0;height:34px;padding:0 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--text);font:13px inherit}
 .diff-note-in:focus{border-color:var(--accent)}
+
+/* Qwen4 Options toggle bar (under Qwen row, right above bottom dock/volume bar) */
+.qwen-bar{flex:none;border-top:1px solid var(--line-soft);background:color-mix(in srgb,#7c6bf0 6%,var(--panel));display:flex;flex-direction:column}
+.qwen-bar[hidden]{display:none}
+.qb-head{display:flex;align-items:center;gap:6px;width:100%;height:30px;padding:0 10px;border:0;background:transparent;color:var(--text);font-size:11.5px;font-weight:600;cursor:pointer;text-align:left;transition:background .12s}
+.qb-head:hover{background:color-mix(in srgb,#7c6bf0 12%,transparent)}
+.qb-ic{width:15px;height:15px;display:inline-grid;place-items:center;color:#7c6bf0;flex:none}
+.qb-ic svg{width:14px;height:14px;fill:currentColor;stroke:none}
+.qb-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qb-pill{flex:none;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:650;border:1px solid var(--line);background:var(--panel2);color:var(--dim);white-space:nowrap}
+.qb-pill.on{border-color:color-mix(in srgb,#7c6bf0 60%,var(--line));background:color-mix(in srgb,#7c6bf0 20%,var(--panel2));color:#c8beff}
+.qb-pill.warn{border-color:color-mix(in srgb,var(--warn) 65%,var(--line));background:color-mix(in srgb,var(--warn) 20%,var(--panel2));color:var(--warn)}
+.qb-pill.info{border-color:color-mix(in srgb,var(--accent) 55%,var(--line));color:var(--accent)}
+.qb-chev{flex:none;font-size:10px;color:var(--dim);margin-left:1px}
+.qb-body{padding:6px 9px 8px;border-top:1px solid var(--line-soft);background:color-mix(in srgb,var(--bg) 52%,var(--panel));max-height:260px;overflow-y:auto}
+.qb-loading{font-size:11.5px;color:var(--dim);padding:6px 2px}
+.qw-opts{display:flex;flex-direction:column;gap:8px;padding:10px 11px;border-radius:11px;border:1px solid color-mix(in srgb,#7c6bf0 28%,var(--line));background:color-mix(in srgb,#7c6bf0 5%,var(--panel))}
+.qw-opts.compact{padding:0;border:0;background:transparent;gap:6px}
+.qw-olist{display:flex;flex-direction:column;gap:6px}
+.qw-opts.compact .qw-olist{gap:5px}
+.qw-orow{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:26px}
+.qw-otxt{display:flex;flex-direction:column;min-width:0;gap:1px}
+.qw-otxt b{font-size:12px;font-weight:600;color:var(--text);display:inline-flex;align-items:center;gap:5px}
+.qw-opts.compact .qw-otxt b{font-size:11.5px}
+.qw-otxt small{font-size:10.5px;color:var(--dim);line-height:1.25}
+.qw-opts.compact .qw-otxt small{font-size:10px}
+.qw-obadge{display:inline-flex;align-items:center;padding:0 5px;border-radius:999px;font-size:9.5px;font-weight:700;letter-spacing:.02em}
+.qw-obadge.on{background:color-mix(in srgb,#7c6bf0 24%,transparent);color:#c8beff}
+.qw-obadge.warn{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}
+.qw-seg{flex:none;display:inline-flex;border-radius:7px;border:1px solid var(--line);background:var(--bg);padding:1px;gap:1px}
+.qw-sb{border:0;background:transparent;color:var(--dim);font-size:10.5px;font-weight:600;padding:3px 7px;border-radius:5px;cursor:pointer;line-height:1.1;white-space:nowrap}
+.qw-sb:hover:not(:disabled){color:var(--text);background:var(--panel2)}
+.qw-sb.on{background:color-mix(in srgb,#7c6bf0 28%,var(--panel2));color:#e6e1ff}
+.qw-sb:disabled{opacity:.5;cursor:default}
+.qw-sw{flex:none;position:relative;width:32px;height:18px;border-radius:999px;border:1px solid var(--line);background:var(--bg);padding:0;cursor:pointer;transition:background .15s,border-color .15s}
+.qw-sw i{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--dim);transition:transform .15s,background .15s}
+.qw-sw.on{background:color-mix(in srgb,#7c6bf0 40%,var(--panel2));border-color:#7c6bf0}
+.qw-sw.on i{transform:translateX(14px);background:#fff}
+.qw-sw:disabled{opacity:.4;cursor:default}
+.qw-ofoot{display:flex;align-items:center;gap:6px;padding-top:4px;border-top:1px solid var(--line-soft)}
+.qw-ofoot .btn{font-size:11px;height:25px;padding:0 9px}

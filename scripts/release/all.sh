@@ -40,6 +40,11 @@ from_ci() {
     [[ "$id" -gt "$before" ]] || { echo "$wf did not start" >&2; exit 1; }
   fi
   echo "==> waiting for $wf run $id"
+  # Newly dispatched runs can briefly 404 on GitHub Actions API for 1-3 seconds.
+  for _ in $(seq 12); do
+    gh run view "$id" --repo daniel-farina/godterm --json status >/dev/null 2>&1 && break
+    sleep 3
+  done
   gh run watch "$id" --repo daniel-farina/godterm --exit-status >/dev/null
   gh run download "$id" --repo daniel-farina/godterm --dir "$DIST/ci-$tag"
   find "$DIST/ci-$tag" -type f \( "$@" \) -exec mv {} "$DIST/" \;
