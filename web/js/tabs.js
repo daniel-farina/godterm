@@ -78,6 +78,7 @@ function keep(t) {
     if (secs <= 0) {
       if (!isNowBusy) return false;
     } else if (!isNowBusy) {
+      if (t.state === 'not started') return false;
       const at = activeAt(t);
       if (!at || (Date.now() / 1000 - at) > secs) return false;
     }
@@ -89,12 +90,8 @@ function keep(t) {
   return true;
 }
 
-const seenAt = new Map();
 function activeAt(t) {
-  const k = t.uid ?? t.id;
-  const at = Math.max(t.active_at || 0, seenAt.get(k) || 0);
-  if (at) seenAt.set(k, at);
-  return at;
+  return Number(t.active_at || 0);
 }
 const ORDER = { approval: 0, waiting: 1, working: 2, background: 3, ready: 4 };
 function cmp(a, b) {

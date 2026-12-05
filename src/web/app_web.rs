@@ -266,20 +266,38 @@ impl App {
                     v["placeholder"] = json!(true);
                 }
 
-                let idle = tab.last_activity().elapsed().as_secs();
-                let mut at = crate::app_assistant::now_ms() / 1000 - idle as i64;
-
-                if !matches!(tab.activity, Activity::Working | Activity::Permission) {
-                    let m = self
-                        .transcript_path(s, t)
-                        .and_then(|p| std::fs::metadata(p).ok())
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
-                    if let Some(m) = m {
-                        at = m.as_secs() as i64;
+                let harness = self.panes[s]
+                    .account
+                    .map(|a| self.cfg.accounts[a].harness())
+                    .unwrap_or(crate::harness::Harness::Claude);
+                let tpath = self.transcript_path(s, t).or_else(|| {
+                    let a = self.panes[s].account?;
+                    let sid = tab.session_id.as_deref()?;
+                    let cdir = self.cfg.accounts[a].config_dir();
+                    crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
+                });
+                let now_s = crate::app_assistant::now_ms() / 1000;
+                let working_now = tab.is_running()
+                    && (matches!(tab.activity, Activity::Working | Activity::Permission)
+                        || self.tab_background_work(s, t).is_some());
+                let at = if working_now {
+                    record_live_work(tab.uid, now_s);
+                    Some(now_s)
+                } else {
+                    let tx_at = tpath
+                        .as_deref()
+                        .and_then(|p| real_transcript_last_turn_secs(harness, p));
+                    let mem_at = live_work_at(tab.uid);
+                    match (tx_at, mem_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
                     }
+                };
+                if let Some(at) = at {
+                    v["active_at"] = json!(at - at.rem_euclid(30));
                 }
-                v["active_at"] = json!(at - at.rem_euclid(30));
 
                 if let Some(id) = &tab.session_id {
                     v["session_id"] = json!(id);
@@ -291,16 +309,6 @@ impl App {
                         v["qwen_harness"] = json!(self.cfg.accounts[a].qwen_harness().id());
                     }
                 }
-                let harness = self.panes[s]
-                    .account
-                    .map(|a| self.cfg.accounts[a].harness())
-                    .unwrap_or(crate::harness::Harness::Claude);
-                let tpath = self.transcript_path(s, t).or_else(|| {
-                    let a = self.panes[s].account?;
-                    let sid = tab.session_id.as_deref()?;
-                    let cdir = self.cfg.accounts[a].config_dir();
-                    crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
-                });
                 if let Some(prev) = tpath
                     .as_deref()
                     .and_then(|p| crate::handoff::cached_preview(harness, p))
@@ -924,5 +932,165 @@ impl App {
             }
             w.live = live;
         }
+    }
+}
+
+fn live_work_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, i64>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, i64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_live_work(uid: u64, now_s: i64) {
+    if let Ok(mut m) = live_work_map().lock() {
+        m.insert(uid, now_s);
+    }
+}
+
+fn live_work_at(uid: u64) -> Option<i64> {
+    live_work_map().lock().ok()?.get(&uid).copied()
+}
+
+fn parse_ts_value(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp());
+        }
+    } else if let Some(n) = v.as_i64() {
+        if n > 1_000_000_000_000 {
+            return Some(n / 1000);
+        }
+        if n > 1_000_000_000 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn scan_tail_turn_secs(
+    harness: crate::harness::Harness,
+    path: &std::path::Path,
+    tail_bytes: u64,
+) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(tail_bytes);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match harness {
+            crate::harness::Harness::Claude | crate::harness::Harness::Qwen => {
+                // Skip housekeeping lines (`bridge-session`, `file-history-snapshot`,
+                // `summary`, `system`, `progress`) appended on CLI `--resume`.
+                if matches!(v["type"].as_str(), Some("user" | "assistant")) {
+                    if let Some(ts) = parse_ts_value(&v["timestamp"]) {
+                        return Some(ts);
+                    }
+                }
+            }
+            _ => {
+                if let Some(ts) = parse_ts_value(&v["timestamp"])
+                    .or_else(|| parse_ts_value(&v["created_at"]))
+                    .or_else(|| parse_ts_value(&v["createdAt"]))
+                    .or_else(|| parse_ts_value(&v["updatedAt"]))
+                {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn real_transcript_last_turn_secs(
+    harness: crate::harness::Harness,
+    path: &std::path::Path,
+) -> Option<i64> {
+    type Entry = (std::time::SystemTime, u64, Option<i64>);
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Entry>>,
+    > = std::sync::OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let len = meta.len();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(c) = cache.lock() {
+        if let Some(&(mt, fl, cached)) = c.get(path) {
+            if mt == mtime && fl == len {
+                return cached;
+            }
+        }
+    }
+
+    let computed = scan_tail_turn_secs(harness, path, 65_536)
+        .or_else(|| {
+            if len > 65_536 {
+                scan_tail_turn_secs(harness, path, 512 * 1024)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            // For Antigravity/Grok/Cursor/Codex JSON or non-timestamped files,
+            // fall back to file mtime. For Claude/Qwen, only fall back if there
+            // wasn't a resume housekeeping trailer hiding an older conversation.
+            if matches!(
+                harness,
+                crate::harness::Harness::Claude | crate::harness::Harness::Qwen
+            ) {
+                None
+            } else {
+                mtime
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs() as i64)
+            }
+        });
+
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 512 {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (mtime, len, computed));
+    }
+    computed
+}
+
+#[cfg(test)]
+mod active_at_tests {
+    use super::*;
+
+    #[test]
+    fn claude_resume_bridge_session_does_not_fake_recent_activity() {
+        let dir = std::env::temp_dir().join(format!(
+            "godterm-active-at-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sess.jsonl");
+        let body = concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:00:15Z\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}\n",
+            "{\"type\":\"bridge-session\"}\n",
+            "{\"type\":\"file-history-snapshot\",\"snapshot\":{}}\n"
+        );
+        std::fs::write(&p, body).unwrap();
+        let got = real_transcript_last_turn_secs(crate::harness::Harness::Claude, &p);
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:15Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(got, Some(expected));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
