@@ -231,13 +231,27 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
     ], opts.memory_guard_tier || 'balanced', (tier) =>
       onApply({ memory_guard_tier: tier }, `Setting Memory Guard to ${tier}…`))));
 
+  let armConfirm = false;
+  let armTimer = null;
   const reloadBtn = h('button.btn.sm' + (opts.restart_needed ? '.pri' : ''), {
     type: 'button',
     disabled: busy,
     onclick: () => {
-      if (anyQwenTabBusy()) {
-        if (!window.confirm('A Qwen4 tab is currently working. Reload oMLX server now? (Active generation will be interrupted; your conversation stays saved.)')) return;
+      // WKWebView silently returns false from window.confirm(); use an inline 2-click confirm when a Qwen tab is busy.
+      if (srvUp && anyQwenTabBusy() && !armConfirm) {
+        armConfirm = true;
+        reloadBtn.textContent = 'Confirm Reload (tab busy)?';
+        reloadBtn.classList.add('err');
+        clearTimeout(armTimer);
+        armTimer = setTimeout(() => {
+          armConfirm = false;
+          reloadBtn.textContent = opts.restart_needed ? 'Apply & Reload oMLX' : 'Reload oMLX';
+          reloadBtn.classList.remove('err');
+        }, 6000);
+        return;
       }
+      armConfirm = false;
+      clearTimeout(armTimer);
       onApply({ restart_server: true }, srvUp ? 'Reloading oMLX server…' : 'Starting oMLX server…');
     },
   }, srvUp ? (opts.restart_needed ? 'Apply & Reload oMLX' : 'Reload oMLX') : 'Start oMLX');

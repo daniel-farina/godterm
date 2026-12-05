@@ -1893,7 +1893,7 @@ pub fn read_options(
         }
     }
 
-    let mut active_loop_depth = 1u8;
+    let mut active_loop_depth = if prefs.pending_restart { 1u8 } else { loop_depth };
     if server.running {
         if let Ok(txt) = std::fs::read_to_string(loop_active_path_for(app_home)) {
             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -1902,6 +1902,8 @@ pub fn read_options(
                 }
             }
         }
+    } else {
+        active_loop_depth = 1;
     }
 
     let mut mtp_enabled = true;
@@ -1989,6 +1991,7 @@ pub fn download_loop_adapter(dest: &Path) -> Result<(), String> {
 }
 
 fn stop_local_omlx_server(home: &Path, app_home: &Path) {
+    let _ = std::fs::remove_file(loop_active_path_for(app_home));
     let mut pids: Vec<u32> = vec![];
     for p in [
         app_home.join("qwen4/omlx_server.pid"),
