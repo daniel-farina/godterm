@@ -1964,3 +1964,11 @@ body:not(.touch) .row:hover .act-b,body:not(.touch) .row:focus-within .act-b,bod
 .qw-sw:disabled{opacity:.4;cursor:default}
 .qw-ofoot{display:flex;align-items:center;gap:6px;padding-top:4px;border-top:1px solid var(--line-soft)}
 .qw-ofoot .btn{font-size:11px;height:25px;padding:0 9px}
+.sb-i.sb-qwen{border-color:color-mix(in srgb,#7c6bf0 42%,var(--line));background:color-mix(in srgb,#7c6bf0 12%,var(--panel2))}
+.sb-i.sb-qwen:hover{border-color:#7c6bf0;background:color-mix(in srgb,#7c6bf0 20%,var(--panel2))}
+.sb-i.sb-qwen.on{border-color:#7c6bf0;background:color-mix(in srgb,#7c6bf0 24%,var(--panel2));color:#e6e1ff}
+.sb-i.sb-qwen .sb-qic{color:#7c6bf0}
+.sb-i.sb-qwen .sb-qic svg{fill:currentColor;stroke:none}
+.qw-pop{width:316px;max-width:92vw;padding:8px 10px 9px;display:flex;flex-direction:column;gap:7px}
+.qw-pop-h{display:flex;align-items:center;gap:6px;padding-bottom:5px;border-bottom:1px solid var(--line-soft)}
+.qw-pop-h b{font-size:12.5px;font-weight:650;color:var(--text);flex:1}

@@ -4,6 +4,8 @@ import { panes } from './term.js';
 import { emailOf } from './emails.js';
 import { openMenu, closeSheet } from './sheet.js';
 import { waitWords } from './asks.js';
+import { hlogo } from './avatar.js';
+import { lastQwen4Status } from './qwen4.js';
 
 const BROWSER = {
   ready: ['browser ready', 'ok', 'BrowserSkill is ready: this tab\'s agent can drive its Chrome profile'],
@@ -82,6 +84,25 @@ function color(t) {
   return b;
 }
 
+function qwenOpts(t, a) {
+  const isQwen = (t.harness || a?.harness) === 'qwen';
+  if (!isQwen) return null;
+  const opts = lastQwen4Status()?.options;
+  const depth = Number(opts?.loop_depth || 1);
+  const activeDepth = Number(opts?.active_loop_depth || 1);
+  const cdOn = Number(opts?.loop_cd_omega || 0) > 0.001;
+  const reload = !!opts?.restart_needed;
+  const lbl = reload ? 'Qwen4 · Reload oMLX'
+    : depth > 1 ? `Qwen4 · Loop T=${activeDepth || depth}${cdOn ? '+CD' : ''}`
+      : 'Qwen4 Options';
+  const cls = 'sb-qwen' + (reload ? ' warn' : depth > 1 ? ' on' : '');
+  const tip = 'Qwen4 model options: Looped Depth (Off / T=2 / T=3), LoopCD-Hidden, MTP, TurboQuant KV, PLE SSD Offload, Memory Guard';
+  return item('qwenopts', cls, tip,
+    h('span.sb-ic.sb-qic', { html: hlogo('qwen') }),
+    h('span.sb-v', {}, lbl),
+    h('span.sb-d', {}, '▾'));
+}
+
 const DROP = ['color', 'loops', 'browser', 'git', 'model', 'usage'];
 function fit(bar, items, st) {
   const W = bar.clientWidth;
@@ -123,10 +144,11 @@ function paint() {
   bar.setAttribute('style', tcStyle(t));
   const a = acctOf(t.account);
   const jobs = (S.jobs?.jobs || []).filter((j) => j.tab === t.name).length;
-  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, jobs, bar.clientWidth, emailOf(a)]);
+  const qOpts = lastQwen4Status()?.options;
+  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.restart_needed]);
   if (s === sig) return;
   sig = s;
-  const items = [color(t), usage(t), model(t), browser(t), loops(t), git(t)].filter(Boolean);
+  const items = [color(t), usage(t), model(t), qwenOpts(t, a), browser(t), loops(t), git(t)].filter(Boolean);
   const st = state(t);
 
   const had = bar.contains(document.activeElement) ? document.activeElement.closest('.sb-i')?.dataset.k : null;
@@ -140,11 +162,17 @@ export function initStatusBar() {
   bar.addEventListener('click', (e) => {
     const b = e.target.closest('.sb-i');
     if (!b) return;
+    if (b.dataset.k === 'qwenopts') {
+      e.stopPropagation();
+      import('./qwen4.js').then((m) => m.openQwenOptionsPopover(b.getBoundingClientRect()));
+      return;
+    }
     emit('tabsection', b.dataset.k, b.getBoundingClientRect());
   });
   on('state', paint);
   on('asks', paint);
   on('focus', paint);
+  on('qwen4-status', () => { sig = ''; paint(); });
   on('layout', () => { sig = ''; paint(); });
   addEventListener('resize', () => { sig = ''; paint(); });
 

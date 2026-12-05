@@ -1,9 +1,12 @@
 import { $, h, esc, store, toast, icon, idOf, on, emit } from './util.js';
 import { tool } from './conn.js';
 import { S } from './state.js';
-import { openSheet, closeSheet } from './sheet.js';
+import { openSheet, openMenu, closeSheet } from './sheet.js';
 import { panes } from './term.js';
 import { HCOLOR, hlogo, qwenPillMeta } from './avatar.js';
+
+let cachedStatus = null;
+export const lastQwen4Status = () => cachedStatus;
 
 export const QWEN_HARNESSES = [
   {
@@ -52,6 +55,7 @@ export async function fetchQwen4Status(harness = null) {
     return { ok: false, error: r.error || r.result?.error || 'Could not check Qwen4 status' };
   }
   const data = r.result || r;
+  cachedStatus = data;
   emit('qwen4-status', data);
   return { ok: true, data };
 }
@@ -62,8 +66,61 @@ export async function setQwen4Options(opts = {}) {
     return { ok: false, error: r.error || r.result?.error || 'Could not update Qwen4 options' };
   }
   const data = r.result || r;
+  cachedStatus = data;
   emit('qwen4-status', data);
   return { ok: true, data };
+}
+
+export function openQwenOptionsPopover(rect) {
+  const wrap = h('div.qw-pop');
+  let st = cachedStatus;
+  let busy = false;
+  let busyMsg = '';
+
+  const apply = async (payload, label) => {
+    busy = true;
+    busyMsg = label || 'Updating…';
+    paint();
+    const r = await setQwen4Options(payload);
+    busy = false;
+    busyMsg = '';
+    if (!r.ok) {
+      toast(r.error || 'Qwen4 option update failed', 'error');
+    } else {
+      st = r.data;
+      if (payload.restart_server) toast('oMLX server reloaded', 'ok');
+      else if (payload.loop_cd_omega != null && Number(st?.options?.active_loop_depth || 1) > 1) {
+        toast(`LoopCD-Hidden ${payload.loop_cd_omega > 0 ? 'On (live)' : 'Off (live)'}`, 'ok');
+      } else if (st?.options?.restart_needed) {
+        toast('Saved — click Apply & Reload oMLX when ready', 'info');
+      } else {
+        toast('Qwen4 options saved', 'ok');
+      }
+    }
+    paint();
+  };
+
+  const paint = () => {
+    if (!wrap.isConnected && wrap.childNodes.length) return;
+    wrap.replaceChildren(
+      h('div.qw-pop-h', {},
+        h('span.qb-ic', { html: hlogo('qwen') }),
+        h('b', {}, 'Qwen4 Options'),
+        busy ? h('span.qb-pill.info', {}, busyMsg) : null,
+        h('button.ib.sm', { type: 'button', 'aria-label': 'Close', onclick: closeSheet, html: icon('x') })),
+      st
+        ? buildQwenOptionsSection(st, { busy, compact: true, onApply: apply })
+        : h('div.qb-loading', {}, 'Loading Qwen4 options…'));
+  };
+
+  paint();
+  openMenu({ x: rect.left, y: rect.top - 6, up: true }, wrap);
+  fetchQwen4Status(null).then((r) => {
+    if (r.ok && wrap.isConnected) {
+      st = r.data;
+      paint();
+    }
+  });
 }
 
 function anyQwenTabBusy() {
