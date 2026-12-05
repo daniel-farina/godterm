@@ -5,7 +5,9 @@ import { emailOf } from './emails.js';
 import { openMenu, closeSheet } from './sheet.js';
 import { waitWords } from './asks.js';
 import { hlogo } from './avatar.js';
-import { lastQwen4Status } from './qwen4.js';
+import { lastQwen4Status, fetchQwen4Status } from './qwen4.js';
+
+let qwenWarmed = false;
 
 const BROWSER = {
   ready: ['browser ready', 'ok', 'BrowserSkill is ready: this tab\'s agent can drive its Chrome profile'],
@@ -87,6 +89,10 @@ function color(t) {
 function qwenOpts(t, a) {
   const isQwen = (t.harness || a?.harness) === 'qwen';
   if (!isQwen) return null;
+  if (!qwenWarmed) {
+    qwenWarmed = true;
+    fetchQwen4Status(null);
+  }
   const opts = lastQwen4Status()?.options;
   const depth = Number(opts?.loop_depth || 1);
   const activeDepth = Number(opts?.active_loop_depth || 1);

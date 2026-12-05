@@ -23,6 +23,7 @@ const GROUPS = [
   ]],
   ['Agents & Voice', [
     ['accounts', 'Accounts & Usage', 'users', 'Provider sign-ins, live usage headroom & long-lived tokens.'],
+    ['local_mlx', 'Local MLX / oMLX', 'model', 'Qwen4 local inference, Looped Depth (T=2/T=3), LoopCD, MTP, TurboQuant KV & Memory Guard.'],
     ['assistant', 'Assistant', 'chat', 'Orchestrator provider, voice alerts & behavior instructions.'],
     ['voice', 'Voice & Audio', 'mic', 'Push-to-talk, wake word, speech engine & microphone test.'],
     ['jobs', 'Jobs & Loops', 'loops', 'Recurring scheduled cron jobs & autonomous agent loops.'],
@@ -254,6 +255,14 @@ export async function settingsSheet(query = '') {
     h('div.list.st-god'),
   );
 
+  const mlxHost = h('div.qw-host', { 'data-q': 'qwen4 local mlx omlx looped depth loopcd mtp turboquant kv ple ssd offload memory guard' });
+  let mlxCtl = null;
+  body('local_mlx').append(mlxHost);
+  import('./qwen4.js').then((m) => {
+    if (!mlxHost.isConnected) return;
+    mlxCtl = m.renderQwen4Panel({ container: mlxHost, compact: false });
+  });
+
   body('github').append(gitcfgSection());
 
   const webMainGod = h('div.list.st-god-webmain');
@@ -336,7 +345,7 @@ export async function settingsSheet(query = '') {
     h('button.ib', { 'aria-label': 'Close', title: 'Close', onclick: closeSheet, html: icon('x') }));
   sheet = h('div.stg', {}, h('div.st-top', {}, q, nav), h('div.st-main', {}, none, Object.values(secs)));
   hscroll(nav);
-  openSheet({ kind: 'settings', tall: true, wide: true }, head, sheet);
+  openSheet({ kind: 'settings', tall: true, wide: true, onClose: () => mlxCtl?.destroy?.() }, head, sheet);
   filter();
 
   const r = await tool('list_settings', {});
