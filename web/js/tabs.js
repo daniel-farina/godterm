@@ -9,9 +9,23 @@ import { waitWords, needsOk } from './asks.js';
 const CHIPS = [
   ['all', 'All'], ['busy', 'Working'], ['wait', 'Needs you'], ['ready', 'Ready'], ['pinned', 'Pinned'],
 ];
+const WORK_WINS = [
+  ['now', 'Now', 0],
+  ['15m', '15m', 15 * 60],
+  ['3h', '3h', 3 * 3600],
+  ['6h', '6h', 6 * 3600],
+  ['24h', '24h', 24 * 3600],
+  ['3d', '3d', 3 * 86400],
+  ['7d', '7d', 7 * 86400],
+  ['30d', '30d', 30 * 86400],
+];
 const BUSY = new Set(['working', 'background', 'busy']);
 const WAIT = new Set(['approval', 'waiting', 'blocked', 'confirm']);
 let chip = store.get('chip', 'all');
+let workWin = store.get('workWin', 'now');
+let workCustom = store.get('workWinCustom', { n: 2, u: 'h' });
+if (!workCustom || typeof workCustom !== 'object') workCustom = { n: 2, u: 'h' };
+let customOpen = false;
 let sort = store.get('tsort', 'pos');
 let grp = store.get('tgroup', 'account');
 let hfilter = new Set();
@@ -20,6 +34,26 @@ let tabActions = () => {};
 export const setTabActions = (fn) => (tabActions = fn);
 let tabArchive = () => {};
 export const setTabArchive = (fn) => (tabArchive = fn);
+
+const UNIT_SECS = { m: 60, h: 3600, d: 86400 };
+function workWinSecs() {
+  if (workWin === 'custom') {
+    const n = Math.max(1, Number(workCustom?.n) || 1);
+    const u = UNIT_SECS[workCustom?.u] ? workCustom.u : 'h';
+    return n * UNIT_SECS[u];
+  }
+  const found = WORK_WINS.find(([k]) => k === workWin);
+  return found ? found[2] : 0;
+}
+function workWinLabel() {
+  if (workWin === 'custom') {
+    const n = Math.max(1, Number(workCustom?.n) || 1);
+    const u = UNIT_SECS[workCustom?.u] ? workCustom.u : 'h';
+    return `${n}${u}`;
+  }
+  const found = WORK_WINS.find(([k]) => k === workWin);
+  return found ? found[1] : 'Now';
+}
 
 const posOf = (t) => parseInt(String(t.position || '').replace(/^tab /, ''), 10) || 0;
 
@@ -38,7 +72,16 @@ const waits = (t) => WAIT.has(t.state) || WAIT.has(t.label) || needsOk(t);
 
 function keep(t) {
   if (hfilter.size && !hfilter.has(harnessOf(t))) return false;
-  if (chip === 'busy' && !(BUSY.has(t.state) || t.busy)) return false;
+  if (chip === 'busy') {
+    const isNowBusy = BUSY.has(t.state) || !!t.busy;
+    const secs = workWinSecs();
+    if (secs <= 0) {
+      if (!isNowBusy) return false;
+    } else if (!isNowBusy) {
+      const at = activeAt(t);
+      if (!at || (Date.now() / 1000 - at) > secs) return false;
+    }
+  }
   if (chip === 'wait' && !waits(t)) return false;
   if (chip === 'ready' && t.state !== 'ready') return false;
   if (chip === 'pinned' && !t.pinned) return false;
@@ -119,7 +162,7 @@ function sub(t) {
   if (t.waiting_for) bits.push(t.waiting_for);
   if (t.move_pending) bits.push('→ ' + t.move_pending.to + ' when ' + t.move_pending.waiting_for + ' end');
   if (t.folder && grp !== 'folder' && grp !== 'project') bits.push(t.folder);
-  if (t.active_at && (sort === 'recent' || sort === 'oldest')) bits.push(agoWords(activeAt(t)));
+  if (t.active_at && (sort === 'recent' || sort === 'oldest' || (chip === 'busy' && workWinSecs() > 0))) bits.push(agoWords(activeAt(t)));
   if ((grp === 'harness' || grp === 'project') && t.account_label) bits.push(t.account_label);
   return bits.join(' · ');
 }
@@ -196,7 +239,12 @@ const isGitHazard = (w) => /conflict|detach|rebase|merge|diverge|behind|error|fa
   if (q && !open.length && foundNone()) html = `<div class="empty">Nothing matches "${esc(q)}": no open tab, archived tab or other session</div>`;
   else {
     if (q && !open.length) html += '<div class="empty fnone">No open tab matches</div>';
-    if (!html) html = `<div class="empty">${S.tabs.length ? (hfilter.size ? `No ${[...hfilter].map((k) => HARNESS[k] || k).join(' / ')} tabs match` : 'No tab matches') : S.version ? 'No tabs yet: New tab opens one' : 'Connecting to GodTerm...'}</div>`;
+    if (!html) {
+      const busyEmpty = chip === 'busy' && workWinSecs() > 0
+        ? `No tabs active in the last ${esc(workWinLabel())}`
+        : chip === 'busy' ? 'No tabs working right now' : '';
+      html = `<div class="empty">${S.tabs.length ? (hfilter.size ? `No ${[...hfilter].map((k) => HARNESS[k] || k).join(' / ')} tabs match` : (busyEmpty || 'No tab matches')) : S.version ? 'No tabs yet: New tab opens one' : 'Connecting to GodTerm...'}</div>`;
+    }
     html += foundHtml();
   }
   renderDock();
@@ -300,14 +348,90 @@ export function setGroupMode(next) {
 
 export const tabOrder = () => groups(S.tabs).flatMap((g) => g.tabs).map((t) => t.id);
 
+function paintWorkWin() {
+  const bar = $('#work-win');
+  if (!bar) return;
+  const show = chip === 'busy';
+  bar.hidden = !show;
+  if (!show) return;
+
+  const pills = h('div.wsub-pills', {});
+  for (const [k, label] of WORK_WINS) {
+    pills.append(h('button.wchip' + (workWin === k ? '.on' : ''), {
+      type: 'button',
+      'data-w': k,
+      'aria-pressed': String(workWin === k),
+      title: k === 'now' ? 'Currently working right now' : `Active in the last ${label}`,
+      onclick: () => {
+        workWin = k;
+        customOpen = false;
+        store.set('workWin', k);
+        paintWorkWin();
+        render();
+      },
+    }, label));
+  }
+  const customLbl = workWin === 'custom' ? workWinLabel() : 'Custom';
+  pills.append(h('button.wchip.wchip-c' + (workWin === 'custom' || customOpen ? '.on' : ''), {
+    type: 'button',
+    'data-w': 'custom',
+    'aria-pressed': String(workWin === 'custom'),
+    title: 'Set a custom timeframe (minutes, hours, or days)',
+    onclick: () => {
+      customOpen = !customOpen;
+      paintWorkWin();
+      if (customOpen) bar.querySelector('.wsub-num')?.focus();
+    },
+  }, customLbl));
+
+  const kids = [pills];
+  if (customOpen) {
+    const num = h('input.wsub-num', {
+      type: 'number',
+      min: 1,
+      max: 365,
+      value: String(Math.max(1, Number(workCustom?.n) || 2)),
+      'aria-label': 'Custom timeframe value',
+    });
+    const unit = h('select.wsub-unit', { 'aria-label': 'Custom timeframe unit' }, [
+      ['m', 'min'],
+      ['h', 'hours'],
+      ['d', 'days'],
+    ].map(([v, l]) => h('option', { value: v, selected: (workCustom?.u || 'h') === v }, l)));
+    const applyCustom = (e) => {
+      e?.preventDefault();
+      const n = Math.max(1, Math.min(365, Math.round(Number(num.value) || 1)));
+      const u = UNIT_SECS[unit.value] ? unit.value : 'h';
+      workCustom = { n, u };
+      workWin = 'custom';
+      customOpen = false;
+      store.set('workWinCustom', workCustom);
+      store.set('workWin', 'custom');
+      paintWorkWin();
+      render();
+    };
+    const form = h('form.wsub-custom', { onsubmit: applyCustom },
+      h('span.wsub-lbl', {}, 'Last'),
+      num,
+      unit,
+      h('button.wsub-go', { type: 'submit' }, 'Apply'));
+    kids.push(form);
+  }
+  bar.replaceChildren(...kids);
+  hscroll(pills);
+}
+
 export function initTabs() {
   const chips = $('#chips');
   for (const [k, l] of CHIPS) chips.append(h('button.chip' + (k === chip ? '.on' : ''), { 'data-k': k, onclick: () => {
     chip = k; store.set('chip', k);
     for (const c of chips.children) c.classList.toggle('on', c.dataset.k === k);
+    paintWorkWin();
     render();
   } }, l));
   hscroll(chips);
+  paintWorkWin();
+  setInterval(() => { if (chip === 'busy' && workWinSecs() > 0 && seen()) render(); }, 30000);
   $('#tsort').value = sort;
   $('#tsort').onchange = (e) => { sort = e.target.value; store.set('tsort', sort); render(); };
   if (![...$('#tgroup').options].some((o) => o.value === grp)) grp = 'account';
