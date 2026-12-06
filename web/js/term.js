@@ -49,21 +49,49 @@ const DEVICE = /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad|Macintosh.*
 
 const IDLE_MS = 5 * 60000;
 let activeAt = Date.now(), idleT = 0, hiddenT = 0, myClient = null;
-const activeNow = () => !document.hidden && Date.now() - activeAt < IDLE_MS;
+// Desktop windows should never randomly surrender their pane size just because the user read output
+// for 5 minutes without pressing a key; keep the 5m idle yield for mobile/touch clients only.
+const activeNow = () => !document.hidden && (isDesk() || Date.now() - activeAt < IDLE_MS);
 function markActive() {
   const was = activeNow();
   activeAt = Date.now();
   clearTimeout(idleT);
-  idleT = setTimeout(() => emit('layout'), IDLE_MS + 500);
+  if (!isDesk()) idleT = setTimeout(() => emit('layout'), IDLE_MS + 500);
   if (!was) emit('layout');
 }
 addEventListener('touchstart', markActive, { capture: true, passive: true });
+addEventListener('pointerdown', markActive, { capture: true, passive: true });
 addEventListener('keydown', markActive, { capture: true, passive: true });
+addEventListener('focus', () => {
+  markActive();
+  if (isDesk() && autoOn()) {
+    for (const p of panes.visible()) {
+      const t = tabById(p.id);
+      if (p.yielded && (!t?.size_taken_by || t.size_taken_by === myClient)) {
+        p.yielded = false;
+        p.layout();
+      }
+    }
+  }
+}, { passive: true });
 
 document.addEventListener('visibilitychange', () => {
   clearTimeout(hiddenT);
-  if (document.hidden) hiddenT = setTimeout(() => panes.list.forEach((p) => p.giveBack()), 60000);
-  else markActive();
+  if (document.hidden) {
+    // Only release size from backgrounded mobile browsers so they don't keep a desktop tab narrow.
+    if (!isDesk()) hiddenT = setTimeout(() => panes.list.forEach((p) => p.giveBack()), 60000);
+  } else {
+    markActive();
+    if (isDesk() && autoOn()) {
+      for (const p of panes.visible()) {
+        const t = tabById(p.id);
+        if (p.yielded && (!t?.size_taken_by || t.size_taken_by === myClient)) {
+          p.yielded = false;
+          p.layout();
+        }
+      }
+    }
+  }
 });
 
 const KB_SETTLE = 900;
@@ -321,7 +349,13 @@ class Pane {
     this.dropZone = h('div.drop-zone', { hidden: true, 'aria-hidden': 'true' }, this.dropBadge);
     this.el.append(this.head, this.lease, this.ask, this.split, this.shell.grip, this.shell.el, this.dropZone);
     paintIcons(this.head);
-    this.el.addEventListener('pointerdown', () => panes.focus(this.i), true);
+    this.el.addEventListener('pointerdown', () => {
+      panes.focus(this.i);
+      if (this.yielded && autoOn() && isDesk() && !this.take) {
+        this.yielded = false;
+        this.layout();
+      }
+    }, true);
 
     on('pane-font', (p) => p === this && this.paintZoom());
     this.wake();
@@ -1133,7 +1167,7 @@ class Pane {
           if (!this.sizing || !this.ready) return;
           if (performance.now() - (this.zoomAt || -1e9) < ZOOM_SETTLE - 20) { this.layout(); return; }
 
-          if ((d.cols !== this.cols || d.rows !== this.rows) && this.scrolledBack()) {
+          if (this.sent && (d.cols !== this.cols || d.rows !== this.rows) && this.scrolledBack()) {
             if (!this.held) dlog('term', `resize of ${this.id} to ${d.cols}x${d.rows} held: scrolled back`);
             this.held = true;
             return;
@@ -1144,7 +1178,7 @@ class Pane {
           this.sent = true;
           this.sentAt = Date.now();
           this.paintHead();
-        }, zoomed ? ZOOM_SETTLE : 250);
+        }, zoomed ? ZOOM_SETTLE : (!this.sent ? 40 : 150));
       }
       this.fitted = this.term.options.fontSize;
     } else if (fitOn()) {
@@ -1680,8 +1714,15 @@ export const panes = {
       for (const p of this.list) p.paintHead();
 
       for (const p of this.visible()) {
-        const t = p.sent && !p.take && tabById(p.id);
-        if (t && Date.now() - (p.sentAt || 0) > 2000 && t.size_taken_by !== myClient) { p.sent = false; p.yielded = true; p.layout(); }
+        const t = tabById(p.id);
+        if (!t) continue;
+        // If another real client took ownership of this tab's size, yield politely.
+        if (p.sent && !p.take && Date.now() - (p.sentAt || 0) > 2000 && t.size_taken_by != null && t.size_taken_by !== myClient) {
+          p.sent = false; p.yielded = true; p.layout();
+        } else if (p.yielded && isDesk() && !document.hidden && autoOn() && !t.size_taken_by) {
+          // Once the other client (e.g. phone) disconnects/releases, desktop immediately reclaims full pane width.
+          p.yielded = false; p.layout();
+        }
       }
       this.sync();
     });
