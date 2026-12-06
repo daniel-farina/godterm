@@ -7,6 +7,20 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-06
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
+
+### Added
+- **Working timeframe sub-filter (`Now · 15m · 3h · 6h · 24h · 3d · 7d · 30d · Custom`)**: selecting the **Working** chip in the sidebar (and native iOS app) now reveals a compact timeframe strip to see recently active tabs alongside tabs working right now.
+- **Universal `Send Now` & `Interrupt & Send Now` across all harnesses**: added `mode: "now"` (with automatic `Alt+M` immediate delivery on busy Antigravity tabs) and `mode: "interrupt"` (`Esc` + immediate submit) to `send_prompt` and `manage_queue`, accessible via long-press / right-click on the Send button (with a subtle busy indicator) in web Terminal, web Reader Chat, and native iOS.
+- **Settings → Local MLX / oMLX & per-tab Qwen4 Options pill**: moved global Qwen4/oMLX controls into **Settings → Local MLX / oMLX** and a clean per-tab `Qwen4 Options ▾` pill in the bottom status bar on Qwen tabs, replacing the permanent sidebar drawer and `WKWebView`-blocked `window.confirm()` reload dialog with an inline confirmation.
+- **Native iOS OLED Liquid-Glass Chat & Assistant UI (Build 5)**: refreshed iOS Chat and Assistant with pure OLED black surfaces, floating Liquid-Glass header/composer capsules, compact inline Tabs header, live Queued Messages tray in Chat mode, bottom-anchored scroll + floating Scroll-to-Bottom button, and native `Qwen4OptionsSheet`.
+
+### Fixed
+- **False-positive `active now` / `15m` activity on idle and resumed tabs**: computed `active_at` from each harness's real last `user`/`assistant` transcript turn (skipping Claude `--resume` housekeeping trailers like `bridge-session`, `cost-state`, and `api-request-route`), ignored transient startup spinners during the first 25s after spawning, and stopped defaulting missing `active_at` to "now" on iOS.
+- **Duplicated `Send` button in mobile Terminal mode**: hid `#b-ksend` when the local quick-message composer (`#mcomp`) is visible.
+
 ## [0.5.8] - 2026-12-05
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.
