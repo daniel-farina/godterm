@@ -286,7 +286,10 @@ body:not(.touch) .row:hover .ar,body:not(.touch) .row.on .ar,body:not(.touch) .r
 
 [data-theme=light] .pane-body{margin:6px;border-radius:8px}
 @media (max-width:759px),(max-height:559px){[data-theme=light] .pane-body{margin:4px;border-radius:6px}}
-.pane-body .xt{position:absolute;left:0;top:0;background:var(--term)}
+.pane-body .xt{position:absolute;left:0;top:0;background:var(--term);opacity:1}
+.pane-body .xt.swapping{opacity:0;transition:none}
+.pane-body .xt.reveal{transition:opacity 95ms ease-out}
+@media (prefers-reduced-motion:reduce){.pane-body .xt.reveal{transition:none}}
 .xt .xterm{padding:2px}
 .touch .xt .xterm{padding:3px 7px}
 .pane.drop{outline:2px dashed var(--accent);outline-offset:-4px}

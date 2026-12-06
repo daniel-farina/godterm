@@ -618,6 +618,32 @@ class Pane {
     return out.join('\n');
   }
 
+  beginSwap() {
+    clearTimeout(this.loadMsgT);
+    clearTimeout(this.revealT);
+    if (this.host) {
+      this.host.classList.remove('reveal');
+      this.host.classList.add('swapping');
+    }
+  }
+
+  finishSwap(fade = true) {
+    clearTimeout(this.loadMsgT);
+    clearTimeout(this.revealT);
+    if (!this.host) return;
+    if (!this.host.classList.contains('swapping')) return;
+    if (!fade) {
+      this.host.classList.remove('swapping', 'reveal');
+      return;
+    }
+    this.host.classList.add('reveal');
+    requestAnimationFrame(() => {
+      if (!this.host) return;
+      this.host.classList.remove('swapping');
+      this.revealT = setTimeout(() => this.host?.classList.remove('reveal'), 140);
+    });
+  }
+
   setTab(id) {
     if (this.id === id) return;
     this.flushInputQueue();
@@ -635,12 +661,34 @@ class Pane {
     this.ready = false;
     this.sid = null;
     this.from = kept ? { sid: kept.sid, pos: kept.pos } : null;
-    if (!kept && this.term) this.clear();
+    clearTimeout(this.loadMsgT);
+    if (!kept) {
+      // Hide terminal BEFORE clear() so scrollTop=0 + term.reset() never flash or jump visibly
+      this.beginSwap();
+      if (this.term) this.clear();
+    } else {
+      this.finishSwap(false);
+    }
     this.body.scrollLeft = this.body.scrollTop = 0;
     this.take = !!store.get('take.' + this.id, false);
     this.takeBtn.setAttribute('aria-pressed', this.take);
-    this.msg.textContent = this.id ? 'Loading...' : 'Pick a tab to watch it';
-    this.msg.hidden = !!kept;
+    if (!this.id) {
+      this.finishSwap(false);
+      this.msg.textContent = 'Pick a tab to watch it';
+      this.msg.hidden = false;
+    } else if (kept) {
+      this.msg.hidden = true;
+    } else {
+      // Only show "Loading…" if snapshot takes >180ms (local switches complete in ~10ms with zero flash)
+      this.msg.hidden = true;
+      const targetId = this.id;
+      this.loadMsgT = setTimeout(() => {
+        if (!this.ready && this.id === targetId) {
+          this.msg.textContent = 'Loading…';
+          this.msg.hidden = false;
+        }
+      }, 180);
+    }
     this.paintHead();
     if (kept) this.layout();
     this.ebv.sync();
@@ -879,6 +927,7 @@ class Pane {
 
   snapshot(m) {
     this.ensureTerm();
+    this.beginSwap();
     this.clear(() => {
 
       this.sid = m.sid || null;
@@ -892,14 +941,24 @@ class Pane {
 
       const gen = (this.gen = (this.gen || 0) + 1);
       this.scanLocalUrl(m.data || '');
+      this.paintHead();
+      this.layout();
       this.term.write(plainSymbols(m.data || ''), () => {
-        if (this.gen === gen) this.scrollToLatest();
-        if (this.gen === gen && this.ready) { this.msg.hidden = true; this.wake(); }
+        if (this.gen !== gen) return;
+        this.scrollToLatest();
+        if (this.ready) {
+          clearTimeout(this.loadMsgT);
+          this.msg.hidden = true;
+          this.wake();
+        }
+        this.finishSwap(true);
         const b = this.term.buffer.active;
         dlog('term', `snapshot ${this.id} ${this.cols}x${this.rows}: ${b.type} buffer, ${b.baseY} history lines`);
       });
-      this.paintHead();
-      this.layout();
+      // Safety fallback in case snapshot payload is empty and write callback doesn't schedule
+      this.revealT = setTimeout(() => {
+        if (this.gen === gen) this.finishSwap(true);
+      }, 450);
     });
   }
 
@@ -963,7 +1022,9 @@ class Pane {
     this.sid = m.sid;
     this.pos = m.pos;
     this.ready = true;
+    clearTimeout(this.loadMsgT);
     this.msg.hidden = true;
+    this.finishSwap(true);
 
     this.layout();
     return true;
