@@ -103,26 +103,51 @@ export function nextFreePane(node, maxPanes = MAX_PANES) {
 }
 
 /**
- * Build classic preset layouts (1, 2 side-by-side / stacked, 4 2x2 grid) using the first `n` pane indices.
+ * Build classic preset layouts (1, 2 side-by-side / stacked, 3, 4 2x2 grid, 6 3x2 grid).
  */
 export function treeForCount(n, dir = 'row', order = null) {
+  if (n <= 1) return treeForPreset('1', order);
+  if (n === 2) return treeForPreset(dir === 'col' ? '2-row' : '2-col', order);
+  if (n === 3) return treeForPreset('3-side', order);
+  if (n === 6) return treeForPreset('6-grid', order);
+  return treeForPreset('4-grid', order);
+}
+
+export function treeForPreset(preset, order = null) {
   const pick = (i) => (order && order[i] != null ? order[i] : i);
-  if (n <= 1) return leaf(pick(0));
-  if (n === 2) return splitNode(dir === 'col' ? 'col' : 'row', leaf(pick(0)), leaf(pick(1)), 0.5);
-  if (n === 3) {
-    return splitNode(
-      'row',
-      leaf(pick(0)),
-      splitNode('col', leaf(pick(1)), leaf(pick(2)), 0.5),
-      0.5,
-    );
+  switch (preset) {
+    case '1':
+      return leaf(pick(0));
+    case '2-col':
+      return splitNode('row', leaf(pick(0)), leaf(pick(1)), 0.5);
+    case '2-row':
+      return splitNode('col', leaf(pick(0)), leaf(pick(1)), 0.5);
+    case '3-side':
+      return splitNode('row', leaf(pick(0)), splitNode('col', leaf(pick(1)), leaf(pick(2)), 0.5), 0.5);
+    case '3-col':
+      return splitNode('row', leaf(pick(0)), splitNode('row', leaf(pick(1)), leaf(pick(2)), 0.5), 0.333);
+    case '4-grid':
+      return splitNode(
+        'col',
+        splitNode('row', leaf(pick(0)), leaf(pick(1)), 0.5),
+        splitNode('row', leaf(pick(2)), leaf(pick(3)), 0.5),
+        0.5,
+      );
+    case '6-grid':
+      return splitNode(
+        'row',
+        splitNode('col', leaf(pick(0)), leaf(pick(3)), 0.5),
+        splitNode(
+          'row',
+          splitNode('col', leaf(pick(1)), leaf(pick(4)), 0.5),
+          splitNode('col', leaf(pick(2)), leaf(pick(5)), 0.5),
+          0.5,
+        ),
+        0.333,
+      );
+    default:
+      return leaf(pick(0));
   }
-  return splitNode(
-    'col',
-    splitNode('row', leaf(pick(0)), leaf(pick(1)), 0.5),
-    splitNode('row', leaf(pick(2)), leaf(pick(3)), 0.5),
-    0.5,
-  );
 }
 
 /**

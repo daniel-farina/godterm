@@ -12,7 +12,7 @@ import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
 import {
   MAX_PANES, leaf, leafIds, containsLeaf, splitLeaf, removeLeaf, moveLeaf,
-  nextFreePane, treeForCount, validateTree, clampRatio, detectDropZone, dropZoneLabel,
+  nextFreePane, treeForCount, treeForPreset, validateTree, clampRatio, detectDropZone, dropZoneLabel,
 } from './split.js';
 
 const THEME = {
@@ -1838,7 +1838,7 @@ export const panes = {
       return p.el;
     }
     const dir = node.dir === 'col' ? 'col' : 'row';
-    const wrap = h('div.split-node.' + dir);
+    const wrap = h('div.split-node.split-dir-' + dir);
     const aSlot = h('div.split-slot', { style: `flex:${node.ratio} 1 0%` }, this.buildTreeDom(node.a));
     const bSlot = h('div.split-slot', { style: `flex:${1 - node.ratio} 1 0%` }, this.buildTreeDom(node.b));
     const gutter = h('div.split-gutter', {
@@ -1926,6 +1926,36 @@ export const panes = {
     requestAnimationFrame(() => this.visible().forEach((p) => p.layout()));
   },
 
+  setPreset(preset) {
+    if (!isDesk()) return toast('Split layouts are available on desktop & wide screens', 'info');
+    const counts = { '1': 1, '2-col': 2, '2-row': 2, '3-side': 3, '3-col': 3, '4-grid': 4, '6-grid': 6 };
+    const need = counts[preset] || 1;
+    const curIds = leafIds(this.tree);
+    const order = [...curIds];
+    for (let i = 0; i < MAX_PANES && order.length < need; i++) {
+      if (!order.includes(i)) order.push(i);
+    }
+    const usedTabs = new Set(curIds.map((idx) => this.list[idx]?.id).filter(Boolean));
+    for (const idx of order.slice(0, need)) {
+      const p = this.ensurePane(idx);
+      if (!p.id) {
+        const nextTab = S.tabs.find((t) => !usedTabs.has(t.id) && !t.placeholder);
+        if (nextTab) {
+          p.setTab(nextTab.id);
+          usedTabs.add(nextTab.id);
+        }
+      }
+    }
+    this.tree = treeForPreset(preset, order);
+    this.want = need;
+    this.n = need;
+    this.dir = this.tree.type === 'split' ? this.tree.dir : 'row';
+    if (!containsLeaf(this.tree, this.cur)) this.cur = leafIds(this.tree)[0] ?? 0;
+    this.save();
+    this.saveTree();
+    this.apply();
+  },
+
   setN(n) {
     this.want = n;
     store.set('npanes', n);
@@ -1937,9 +1967,20 @@ export const panes = {
     for (let i = 0; i < MAX_PANES && order.length < this.n; i++) {
       if (!order.includes(i)) order.push(i);
     }
-    for (const idx of order.slice(0, this.n)) this.ensurePane(idx);
+    const usedTabs = new Set(curIds.map((idx) => this.list[idx]?.id).filter(Boolean));
+    for (const idx of order.slice(0, this.n)) {
+      const p = this.ensurePane(idx);
+      if (!p.id) {
+        const nextTab = S.tabs.find((t) => !usedTabs.has(t.id) && !t.placeholder);
+        if (nextTab) {
+          p.setTab(nextTab.id);
+          usedTabs.add(nextTab.id);
+        }
+      }
+    }
     this.tree = treeForCount(this.n, this.dir, order);
     if (!containsLeaf(this.tree, this.cur)) this.cur = leafIds(this.tree)[0] ?? 0;
+    this.save();
     this.saveTree();
     this.apply();
   },

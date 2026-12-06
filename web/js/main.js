@@ -417,10 +417,79 @@ on('conn', (s) => {
   else if (s === 'down' && !authSaid) downTimer = setTimeout(() => !conn.open && toast('GodTerm is not reachable: retrying', 'warn'), 2500);
 });
 
-$('#b-split').onclick = () => {
-  const n = panes.n <= 1 ? 2 : panes.n < 4 ? 4 : 1;
-  panes.setN(n);
-  if (panes.n < n) toast(`Room for ${panes.n === 1 ? 'one pane' : panes.n + ' panes'} at this size`, 'info');
+let layoutPop = null;
+function closeLayoutMenu() {
+  if (layoutPop) { layoutPop.remove(); layoutPop = null; }
+  $('#b-split')?.setAttribute('aria-expanded', 'false');
+}
+function openLayoutMenu(anchor) {
+  if (layoutPop) { closeLayoutMenu(); return; }
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
+  const presets = [
+    { id: '1', label: 'Single', sub: '1 pane', svg: '<rect x="2" y="2" width="20" height="14" rx="2"/>' },
+    { id: '2-col', label: '2 Columns', sub: 'Side by side', svg: '<rect x="2" y="2" width="9" height="14" rx="1.5"/><rect x="13" y="2" width="9" height="14" rx="1.5"/>' },
+    { id: '2-row', label: '2 Rows', sub: 'Stacked', svg: '<rect x="2" y="2" width="20" height="6" rx="1.5"/><rect x="2" y="10" width="20" height="6" rx="1.5"/>' },
+    { id: '3-side', label: '1 + 2 Split', sub: 'Main + 2 right', svg: '<rect x="2" y="2" width="9" height="14" rx="1.5"/><rect x="13" y="2" width="9" height="6" rx="1.5"/><rect x="13" y="10" width="9" height="6" rx="1.5"/>' },
+    { id: '3-col', label: '3 Columns', sub: 'Triple side by side', svg: '<rect x="2" y="2" width="5.5" height="14" rx="1.2"/><rect x="9.25" y="2" width="5.5" height="14" rx="1.2"/><rect x="16.5" y="2" width="5.5" height="14" rx="1.2"/>' },
+    { id: '4-grid', label: '4 Grid', sub: '2 × 2', svg: '<rect x="2" y="2" width="9" height="6" rx="1.5"/><rect x="13" y="2" width="9" height="6" rx="1.5"/><rect x="2" y="10" width="9" height="6" rx="1.5"/><rect x="13" y="10" width="9" height="6" rx="1.5"/>' },
+    { id: '6-grid', label: '6 Grid', sub: '3 × 2', svg: '<rect x="2" y="2" width="5.5" height="6" rx="1.2"/><rect x="9.25" y="2" width="5.5" height="6" rx="1.2"/><rect x="16.5" y="2" width="5.5" height="6" rx="1.2"/><rect x="2" y="10" width="5.5" height="6" rx="1.2"/><rect x="9.25" y="10" width="5.5" height="6" rx="1.2"/><rect x="16.5" y="10" width="5.5" height="6" rx="1.2"/>' },
+  ];
+  const grid = h('div.lay-grid', {}, ...presets.map((p) => {
+    const active = (p.id === '1' && panes.n === 1)
+      || (p.id === '2-col' && panes.n === 2 && panes.dir === 'row')
+      || (p.id === '2-row' && panes.n === 2 && panes.dir === 'col')
+      || (p.id === '4-grid' && panes.n === 4)
+      || (p.id === '6-grid' && panes.n === 6);
+    return h('button.lay-card' + (active ? '.on' : ''), {
+      type: 'button',
+      onclick: () => { closeLayoutMenu(); panes.setPreset(p.id); },
+    },
+      h('span.lay-ic', { html: `<svg viewBox="0 0 24 18" fill="none" stroke="currentColor" stroke-width="1.6">${p.svg}</svg>` }),
+      h('span.lay-t', {}, p.label),
+      h('span.lay-s', {}, p.sub));
+  }));
+  const acts = h('div.lay-acts', {},
+    h('button.lay-act', { type: 'button', onclick: () => { closeLayoutMenu(); panes.splitFocused('right'); } },
+      h('span', {}, 'Split focused right'),
+      h('kbd', {}, isMac ? '⌘D' : 'Ctrl+⇧\\')),
+    h('button.lay-act', { type: 'button', onclick: () => { closeLayoutMenu(); panes.splitFocused('bottom'); } },
+      h('span', {}, 'Split focused down'),
+      h('kbd', {}, isMac ? '⌘⌥D' : 'Ctrl+Alt+\\')),
+    panes.n > 1 ? h('button.lay-act.warn', { type: 'button', onclick: () => { closeLayoutMenu(); panes.closePane(panes.cur); } },
+      h('span', {}, 'Close focused split'),
+      h('span.lay-s', {}, 'keeps tab')) : null,
+  );
+  const pop = h('div.lay-pop', { role: 'menu', 'aria-label': 'Split layouts' },
+    h('div.lay-hd', {}, 'Split Layout', h('span.lay-cnt', {}, `${panes.n} ${panes.n === 1 ? 'pane' : 'panes'}`)),
+    grid,
+    acts,
+    h('div.lay-tip', {}, 'Tip: drag any tab onto a pane edge to split recursively'));
+  const r = anchor.getBoundingClientRect();
+  pop.style.top = Math.round(r.bottom + 6) + 'px';
+  pop.style.left = Math.max(10, Math.min(window.innerWidth - 316, Math.round(r.left))) + 'px';
+  document.body.append(pop);
+  layoutPop = pop;
+  anchor.setAttribute('aria-expanded', 'true');
+  const onDoc = (e) => {
+    if (!pop.contains(e.target) && !anchor.contains(e.target)) {
+      closeLayoutMenu();
+      document.removeEventListener('pointerdown', onDoc, true);
+      document.removeEventListener('keydown', onKey, true);
+    }
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      closeLayoutMenu();
+      document.removeEventListener('pointerdown', onDoc, true);
+      document.removeEventListener('keydown', onKey, true);
+    }
+  };
+  document.addEventListener('pointerdown', onDoc, true);
+  document.addEventListener('keydown', onKey, true);
+}
+$('#b-split').onclick = (e) => {
+  e.stopPropagation();
+  openLayoutMenu($('#b-split'));
 };
 const syncReaderBtn = () => {
   const b = $('#b-reader');

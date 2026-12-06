@@ -226,21 +226,38 @@ body:not(.touch) .row:hover .ar,body:not(.touch) .row.on .ar,body:not(.touch) .r
 .btn.sm{min-height:36px;padding:0 10px;font-size:13px;flex:none}
 
 #main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--panel)}
-#panes{flex:1;min-height:0;display:flex;background:var(--line-soft);overflow:hidden}
+#panes{flex:1;min-height:0;display:flex;align-items:stretch;background:var(--line-soft);overflow:hidden}
 .panes-park{display:none!important}
-.split-node{flex:1;min-width:0;min-height:0;display:flex}
-.split-node.row{flex-direction:row}
-.split-node.col{flex-direction:column}
-.split-slot{min-width:0;min-height:0;display:flex;overflow:hidden}
+.split-node{flex:1;min-width:0;min-height:0;display:flex;align-items:stretch}
+.split-node.split-dir-row{flex-direction:row}
+.split-node.split-dir-col{flex-direction:column}
+.split-slot{min-width:0;min-height:0;display:flex;align-items:stretch;overflow:hidden}
 .split-gutter{position:relative;flex:none;background:var(--line-soft);z-index:4;transition:background .12s}
-.split-node.row>.split-gutter{width:4px;cursor:col-resize}
-.split-node.col>.split-gutter{height:4px;cursor:row-resize}
+.split-node.split-dir-row>.split-gutter{width:4px;cursor:col-resize}
+.split-node.split-dir-col>.split-gutter{height:4px;cursor:row-resize}
 .split-gutter::after{content:"";position:absolute;inset:0}
-.split-node.row>.split-gutter::after{left:-3px;right:-3px}
-.split-node.col>.split-gutter::after{top:-3px;bottom:-3px}
+.split-node.split-dir-row>.split-gutter::after{left:-3px;right:-3px}
+.split-node.split-dir-col>.split-gutter::after{top:-3px;bottom:-3px}
 .split-gutter:hover,.split-gutter.active{background:var(--accent)}
 .split-drag,.split-drag *{user-select:none!important;-webkit-user-select:none!important}
 .split-drag .pane-body{pointer-events:none}
+.lay-pop{position:fixed;z-index:120;width:306px;padding:10px;border-radius:14px;background:color-mix(in srgb,var(--panel2) 96%,transparent);border:1px solid var(--line);box-shadow:0 16px 40px rgba(0,0,0,.48);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);display:flex;flex-direction:column;gap:8px}
+.lay-hd{display:flex;align-items:center;justify-content:space-between;padding:2px 4px;font-size:12px;font-weight:700;color:var(--text)}
+.lay-cnt{font-size:11px;font-weight:600;color:var(--dim)}
+.lay-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.lay-card{display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 4px;border-radius:10px;border:1px solid var(--line-soft);background:var(--panel);color:var(--dim);cursor:pointer;transition:background .12s,border-color .12s,color .12s}
+.lay-card:hover{background:var(--frame);color:var(--text);border-color:var(--line)}
+.lay-card.on{background:color-mix(in srgb,var(--accent) 16%,var(--panel));border-color:var(--accent);color:var(--text)}
+.lay-ic{width:26px;height:20px;display:grid;place-items:center}
+.lay-ic svg{width:24px;height:18px}
+.lay-t{font-size:11.5px;font-weight:600;line-height:1.15}
+.lay-s{font-size:10px;color:var(--dim);line-height:1.1}
+.lay-acts{display:flex;flex-direction:column;gap:2px;padding-top:6px;border-top:1px solid var(--line-soft)}
+.lay-act{display:flex;align-items:center;justify-content:space-between;padding:6px 8px;border-radius:8px;border:0;background:transparent;color:var(--text);font-size:12px;cursor:pointer;text-align:left}
+.lay-act:hover{background:var(--frame)}
+.lay-act.warn{color:var(--warn)}
+.lay-act kbd{font-size:10.5px;padding:1px 5px;border-radius:4px;background:var(--panel);border:1px solid var(--line-soft);color:var(--dim)}
+.lay-tip{font-size:10.5px;color:var(--dim);text-align:center;padding:2px 4px}
 .pane{position:relative;flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--frame)}
 .pane-head{display:flex;align-items:center;gap:6px;height:34px;padding:0 4px 0 10px;font-size:12px;color:var(--dim);border-bottom:0;background:var(--panel)}
 .pane.focus .pane-head{color:var(--text);box-shadow:inset 0 -1px 0 color-mix(in srgb,var(--accent) 45%,transparent)}
