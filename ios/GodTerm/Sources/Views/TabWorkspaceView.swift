@@ -278,12 +278,11 @@ struct TabWorkspaceView: View {
                         Label(mode == .chat ? "Open Live Terminal" : "Back to Clean Chat", systemImage: mode == .chat ? "terminal" : "bubble.left")
                     }
 
-                    if mode == .terminal {
-                        Button {
-                            scrollBottomNonce &+= 1
-                        } label: {
-                            Label("Scroll to Bottom", systemImage: "arrow.down.to.line.compact")
-                        }
+                    Button {
+                        Haptics.light()
+                        scrollBottomNonce &+= 1
+                    } label: {
+                        Label("Scroll to Bottom", systemImage: "arrow.down.to.line.compact")
                     }
 
                     if tab.isQwen {
@@ -370,104 +369,139 @@ struct TabWorkspaceView: View {
 
     private func chatStreamView(tab: GodTermTab) -> some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if !tabApprovals.isEmpty {
-                        ForEach(tabApprovals) { approval in
-                            InlineApprovalBanner(approval: approval)
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if !tabApprovals.isEmpty {
+                            ForEach(tabApprovals) { approval in
+                                InlineApprovalBanner(approval: approval)
+                            }
                         }
-                    }
 
-                    if turns.isEmpty {
-                        if let tail = client.screenTails[tab.id], !tail.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Live Terminal Output")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(GodTermTheme.dim)
-                                Text(tail)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(GodTermTheme.fg)
-                                    .padding(12)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 12))
-                            }
-                        } else if isLoadingTranscript {
-                            HStack(spacing: 10) {
-                                ProgressView().tint(GodTermTheme.sage)
-                                Text("Loading transcript…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(GodTermTheme.dim)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 40)
-                        } else {
-                            VStack(spacing: 10) {
-                                HarnessBadgeView(harness: tab.harness, boxSize: 48, cornerRadius: 14)
-                                Text("Ready for your prompt")
-                                    .font(.headline)
-                                    .foregroundStyle(GodTermTheme.fg)
-                                Text("Compose below with instant zero-lag native typing, voice dictation, or screenshot attach.")
-                                    .font(.caption)
-                                    .foregroundStyle(GodTermTheme.dim)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 24)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 48)
-                        }
-                    } else {
-                        ForEach(turns) { turn in
-                            TurnView(
-                                turn: turn,
-                                harness: tab.harness,
-                                onSpeak: { text in voice.speak(text) },
-                                onOpenTerminal: {
-                                    Haptics.light()
-                                    mode = .terminal
+                        if turns.isEmpty {
+                            if let tail = client.screenTails[tab.id], !tail.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Live Terminal Output")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(GodTermTheme.dim)
+                                    Text(tail)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(GodTermTheme.fg)
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 12))
                                 }
-                            )
-                        }
-                    }
-
-                    if tab.isWorking {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                                .tint(GodTermTheme.sage)
-                            Text("\(GodTermTheme.harnessDisplayName(tab.harness)) is working…")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(GodTermTheme.sage)
-                            Spacer(minLength: 0)
-                            Button("Stop") {
-                                Task { await client.interruptTab(tab) }
+                            } else if isLoadingTranscript {
+                                HStack(spacing: 10) {
+                                    ProgressView().tint(GodTermTheme.sage)
+                                    Text("Loading transcript…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(GodTermTheme.dim)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 40)
+                            } else {
+                                VStack(spacing: 10) {
+                                    HarnessBadgeView(harness: tab.harness, boxSize: 48, cornerRadius: 14)
+                                    Text("Ready for your prompt")
+                                        .font(.headline)
+                                        .foregroundStyle(GodTermTheme.fg)
+                                    Text("Compose below with instant zero-lag native typing, voice dictation, or screenshot attach.")
+                                        .font(.caption)
+                                        .foregroundStyle(GodTermTheme.dim)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
                             }
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(GodTermTheme.coral)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+                        } else {
+                            ForEach(turns) { turn in
+                                TurnView(
+                                    turn: turn,
+                                    harness: tab.harness,
+                                    onSpeak: { text in voice.speak(text) },
+                                    onOpenTerminal: {
+                                        Haptics.light()
+                                        mode = .terminal
+                                    }
+                                )
+                            }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(GodTermTheme.sage.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                    }
 
-                    Color.clear
-                        .frame(height: 12)
-                        .id("bottom")
+                        if tab.isWorking {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                                    .tint(GodTermTheme.sage)
+                                Text("\(GodTermTheme.harnessDisplayName(tab.harness)) is working…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(GodTermTheme.sage)
+                                Spacer(minLength: 0)
+                                Button("Stop") {
+                                    Task { await client.interruptTab(tab) }
+                                }
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(GodTermTheme.coral)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(GodTermTheme.sage.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                        }
+
+                        Color.clear
+                            .frame(height: 16)
+                            .id("bottom")
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 6)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
-            }
-            .onChange(of: turns.count) { _, _ in
-                withAnimation {
+                .defaultScrollAnchor(.bottom)
+                .onAppear {
                     proxy.scrollTo("bottom", anchor: .bottom)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
                 }
-            }
-            .onChange(of: turns.last?.assistant.count) { _, _ in
-                withAnimation {
-                    proxy.scrollTo("bottom", anchor: .bottom)
+                .onChange(of: turns.count) { _, _ in
+                    withAnimation {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: turns.last?.assistant.count) { _, _ in
+                    withAnimation {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: scrollBottomNonce) { _, _ in
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+
+                if !turns.isEmpty {
+                    Button {
+                        Haptics.light()
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .frame(width: 36, height: 36)
+                            .background(GodTermTheme.glassFill, in: Circle())
+                            .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
+                            .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                    .accessibilityLabel("Scroll to Bottom")
                 }
             }
         }

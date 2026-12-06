@@ -28,55 +28,82 @@ struct AssistantView: View {
                 floatingHeader
 
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            if client.assistantMessages.isEmpty && client.assistantLiveText.isEmpty {
-                                VStack(spacing: 12) {
-                                    Image(systemName: "sparkles")
-                                        .font(.system(size: 36, weight: .light))
-                                        .foregroundStyle(GodTermTheme.orbGlow)
-                                    Text("GodTerm Assistant")
-                                        .font(.title3.weight(.semibold))
-                                        .foregroundStyle(GodTermTheme.fg)
-                                    Text("Ask for status across all your agents, speak hands-free, or attach a screenshot.")
-                                        .font(.subheadline)
-                                        .foregroundStyle(GodTermTheme.dim)
-                                        .multilineTextAlignment(.center)
-                                        .padding(.horizontal, 28)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 84)
-                            } else {
-                                ForEach(client.assistantMessages) { msg in
-                                    AssistantMessageRow(
-                                        message: msg,
-                                        onSpeak: { text in voice.speak(text) }
-                                    )
-                                }
+                    ZStack(alignment: .bottomTrailing) {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                if client.assistantMessages.isEmpty && client.assistantLiveText.isEmpty {
+                                    VStack(spacing: 12) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 36, weight: .light))
+                                            .foregroundStyle(GodTermTheme.orbGlow)
+                                        Text("GodTerm Assistant")
+                                            .font(.title3.weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.fg)
+                                        Text("Ask for status across all your agents, speak hands-free, or attach a screenshot.")
+                                            .font(.subheadline)
+                                            .foregroundStyle(GodTermTheme.dim)
+                                            .multilineTextAlignment(.center)
+                                            .padding(.horizontal, 28)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 84)
+                                } else {
+                                    ForEach(client.assistantMessages) { msg in
+                                        AssistantMessageRow(
+                                            message: msg,
+                                            onSpeak: { text in voice.speak(text) }
+                                        )
+                                    }
 
-                                if !client.assistantLiveText.isEmpty {
-                                    AssistantMessageRow(
-                                        message: AssistantMessage(
-                                            id: "live",
-                                            role: "assistant",
-                                            text: client.assistantLiveText,
-                                            tabName: nil,
-                                            done: false
-                                        ),
-                                        onSpeak: { text in voice.speak(text) }
-                                    )
+                                    if !client.assistantLiveText.isEmpty {
+                                        AssistantMessageRow(
+                                            message: AssistantMessage(
+                                                id: "live",
+                                                role: "assistant",
+                                                text: client.assistantLiveText,
+                                                tabName: nil,
+                                                done: false
+                                            ),
+                                            onSpeak: { text in voice.speak(text) }
+                                        )
+                                    }
                                 }
+                                Color.clear.frame(height: 16).id("assistant-bottom")
                             }
-                            Color.clear.frame(height: 12).id("assistant-bottom")
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                    }
-                    .onChange(of: client.assistantMessages.count) { _, _ in
-                        withAnimation { proxy.scrollTo("assistant-bottom", anchor: .bottom) }
-                    }
-                    .onChange(of: client.assistantLiveText) { _, _ in
-                        withAnimation { proxy.scrollTo("assistant-bottom", anchor: .bottom) }
+                        .defaultScrollAnchor(.bottom)
+                        .onAppear {
+                            proxy.scrollTo("assistant-bottom", anchor: .bottom)
+                        }
+                        .onChange(of: client.assistantMessages.count) { _, _ in
+                            withAnimation { proxy.scrollTo("assistant-bottom", anchor: .bottom) }
+                        }
+                        .onChange(of: client.assistantLiveText) { _, _ in
+                            withAnimation { proxy.scrollTo("assistant-bottom", anchor: .bottom) }
+                        }
+
+                        if !client.assistantMessages.isEmpty {
+                            Button {
+                                Haptics.light()
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    proxy.scrollTo("assistant-bottom", anchor: .bottom)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(GodTermTheme.fg)
+                                    .frame(width: 36, height: 36)
+                                    .background(GodTermTheme.glassFill, in: Circle())
+                                    .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
+                                    .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 10)
+                            .accessibilityLabel("Scroll to Bottom")
+                        }
                     }
                 }
 

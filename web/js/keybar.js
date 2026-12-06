@@ -1,8 +1,9 @@
 import { $, h, on, emit, toast, paintIcons, isTouch, store } from './util.js';
 import { panes, setInputHook } from './term.js';
 import { openSheet, closeSheet } from './sheet.js';
-import { tabById, harnessOf } from './state.js';
-import { tool } from './ws.js';
+import { tabById } from './state.js';
+import { harnessOf } from './avatar.js';
+import { tool } from './conn.js';
 
 const sendImages = (files, p) => import('./images.js').then((m) => m.sendImages(files, p));
 

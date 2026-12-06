@@ -646,7 +646,7 @@ final class GodTermClient: ObservableObject {
                 let busy = t["busy"] as? Bool ?? false
                 let pinned = t["pinned"] as? Bool ?? false
                 let running = t["running"] as? Bool ?? true
-                let activeAt = (t["active_at"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970
+                let activeAt = (t["active_at"] as? NSNumber)?.doubleValue ?? 0
                 let preview = t["preview"] as? String ?? ""
                 let model = t["model"] as? String ?? ""
                 let gitWarn = t["git_warn"] as? String ?? ""

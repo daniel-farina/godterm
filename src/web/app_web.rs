@@ -280,20 +280,24 @@ impl App {
                 let working_now = tab.is_running()
                     && (matches!(tab.activity, Activity::Working | Activity::Permission)
                         || self.tab_background_work(s, t).is_some());
+                // Ignore transient startup/resume spinners in the first 25s after a tab spawns,
+                // and always trust the real transcript's last user/assistant turn timestamp over
+                // in-memory live_work_at once the tab is no longer actively working.
+                let past_boot = tab
+                    .started
+                    .elapsed()
+                    .map(|d| d >= std::time::Duration::from_secs(25))
+                    .unwrap_or(false);
                 let at = if working_now {
-                    record_live_work(tab.uid, now_s);
+                    if past_boot {
+                        record_live_work(tab.uid, now_s);
+                    }
                     Some(now_s)
                 } else {
                     let tx_at = tpath
                         .as_deref()
                         .and_then(|p| real_transcript_last_turn_secs(harness, p));
-                    let mem_at = live_work_at(tab.uid);
-                    match (tx_at, mem_at) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    }
+                    tx_at.or_else(|| live_work_at(tab.uid))
                 };
                 if let Some(at) = at {
                     v["active_at"] = json!(at - at.rem_euclid(30));
@@ -1035,7 +1039,7 @@ fn real_transcript_last_turn_secs(
     let computed = scan_tail_turn_secs(harness, path, 65_536)
         .or_else(|| {
             if len > 65_536 {
-                scan_tail_turn_secs(harness, path, 512 * 1024)
+                scan_tail_turn_secs(harness, path, 2 * 1024 * 1024)
             } else {
                 None
             }
