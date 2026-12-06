@@ -57,36 +57,64 @@ struct Qwen4OptionsSheet: View {
     }
 
     private func headerBanner(_ opts: Qwen4OptionsStatus) -> some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(opts.serverRunning ? GodTermTheme.sage : GodTermTheme.sand)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(opts.activeModel)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(GodTermTheme.fg)
-                    .lineLimit(1)
-                Text(opts.serverRunning
-                     ? "oMLX Live · Active Depth T=\(opts.activeLoopDepth)\(opts.loopCdOmega > 0.001 ? " + LoopCD" : "")"
-                     : "oMLX Server Stopped")
-                    .font(.caption)
-                    .foregroundStyle(GodTermTheme.dim)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(opts.serverRunning ? GodTermTheme.sage : GodTermTheme.sand)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(opts.activeModel)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .lineLimit(1)
+                    Text(opts.serverRunning
+                         ? "oMLX Live · Active Depth T=\(opts.activeLoopDepth)\(opts.loopCdOmega > 0.001 ? " + LoopCD" : "")"
+                         : "oMLX Server Stopped")
+                        .font(.caption)
+                        .foregroundStyle(GodTermTheme.dim)
+                }
+                Spacer()
+                if client.qwen4Busy {
+                    ProgressView().scaleEffect(0.8).tint(GodTermTheme.mauve)
+                } else if opts.restartNeeded {
+                    Text("Reload")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(GodTermTheme.sand)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(GodTermTheme.sand.opacity(0.16), in: Capsule())
+                }
             }
-            Spacer()
-            if client.qwen4Busy {
-                ProgressView().scaleEffect(0.8).tint(GodTermTheme.mauve)
-            } else if opts.restartNeeded {
-                Text("Reload")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(GodTermTheme.sand)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(GodTermTheme.sand.opacity(0.16), in: Capsule())
+
+            if let act = opts.liveActivity, !act.summary.isEmpty {
+                Divider().overlay(GodTermTheme.borderSubtle)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: act.isPrefilling ? "gauge.with.dots.needle.67percent" : "bolt.horizontal.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(act.throttled ? GodTermTheme.sand : GodTermTheme.mauve)
+                        Text(act.summary)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(act.throttled ? GodTermTheme.sand : GodTermTheme.fg.opacity(0.9))
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                        if let gb = act.memoryGb {
+                            Text(String(format: "%.1f GB", gb))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(GodTermTheme.faint)
+                        }
+                    }
+                    if let progress = act.prefillProgress {
+                        ProgressView(value: progress)
+                            .tint(act.throttled ? GodTermTheme.sand : GodTermTheme.mauve)
+                    }
+                }
             }
         }
         .padding(14)
         .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+        .accessibilityIdentifier("qwen4HeaderBanner")
     }
 
     private func loopDepthCard(_ opts: Qwen4OptionsStatus) -> some View {

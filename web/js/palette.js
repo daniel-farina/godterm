@@ -50,7 +50,10 @@ function buildItems(q) {
     { title: 'This tab options & Browser', sub: 'Open Browser, Git, Model, Loops & Avatar', ic: 'more', kbd: '', run: () => $('#b-tabmenu')?.click() },
     { title: 'Sessions & archived tabs', sub: 'Browse history and restore closed tabs', ic: 'history', kbd: '', run: () => $('#b-sessions')?.click() },
     { title: 'Apps', sub: 'Everything built on this machine', ic: 'apps', kbd: '', run: () => $('#b-apps')?.click() },
-    { title: 'Split panes / Layout', sub: 'Arrange multiple tabs side by side', ic: 'split', kbd: '', run: () => $('#b-split')?.click() },
+    { title: 'Split pane right (half view)', sub: 'Split focused pane side by side — or drag any tab onto a pane edge', ic: 'split', kbd: isMac ? '⌘D' : 'Ctrl+⇧\\', run: () => panes.splitFocused('right') },
+    { title: 'Split pane down (horizontal)', sub: 'Split focused pane top and bottom', ic: 'split', kbd: isMac ? '⌘⌥D' : 'Ctrl+Alt+\\', run: () => panes.splitFocused('bottom') },
+    ...(panes.n > 1 ? [{ title: 'Close focused split pane', sub: 'Collapse this split and keep the tab running in the sidebar', ic: 'x', kbd: '', run: () => panes.closePane(panes.cur) }] : []),
+    { title: 'Split panes / Layout preset', sub: 'Cycle 1 / 2 / 4 pane layout presets', ic: 'split', kbd: '', run: () => $('#b-split')?.click() },
     { title: 'Settings', sub: 'Accounts, Assistant, Themes, Voice & Remote', ic: 'gear', kbd: mod + ',', run: () => $('#b-gear')?.click() },
     {
       title: allPriv ? 'Privacy: Show everything' : 'Privacy: Demo mode (hide all)',
@@ -212,6 +215,18 @@ export function initPalette() {
       const next = !(st.hideEmail && st.blurList && st.blurConsole);
       setDemoPrivacy(next);
       toast(next ? 'Demo privacy mode ON' : 'Privacy filters OFF', 'info');
+    } else if (isMac && e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      panes.splitFocused('right');
+    } else if (isMac && e.metaKey && !e.ctrlKey && !e.shiftKey && e.altKey && e.code === 'KeyD') {
+      e.preventDefault();
+      panes.splitFocused('bottom');
+    } else if (!isMac && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === 'Backslash') {
+      e.preventDefault();
+      panes.splitFocused('right');
+    } else if (!isMac && e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && e.code === 'Backslash') {
+      e.preventDefault();
+      panes.splitFocused('bottom');
     } else if (m && !e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') {
       if (!/INPUT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
         const rows = [...document.querySelectorAll('#list .row[data-id]')];

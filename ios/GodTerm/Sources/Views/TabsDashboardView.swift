@@ -312,12 +312,48 @@ struct TabsDashboardView: View {
             .onChange(of: client.tabs.count) { _, _ in
                 handleLaunchArgsIfReady()
             }
+            .onChange(of: client.pendingOpenTabQuery) { _, query in
+                if let query, !query.isEmpty {
+                    openTabMatching(query)
+                    client.pendingOpenTabQuery = nil
+                }
+            }
+        }
+    }
+
+    private func openTabMatching(_ query: String) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return }
+        let matched: GodTermTab?
+        if q == "first" {
+            matched = client.tabs.first
+        } else if q == "qwen" {
+            matched = client.tabs.first(where: { $0.isQwen })
+        } else {
+            matched = client.tabs.first(where: { $0.id.lowercased() == q })
+                ?? client.tabs.first(where: { $0.name.lowercased() == q })
+                ?? client.tabs.first(where: { $0.name.lowercased().contains(q) })
+        }
+        if let matched {
+            navPath.append(matched.id)
         }
     }
 
     private func handleLaunchArgsIfReady() {
-        guard !didHandleLaunchTab else { return }
         let args = ProcessInfo.processInfo.arguments
+        if let fIdx = args.firstIndex(of: "-filter"), fIdx + 1 < args.count {
+            let fVal = args[fIdx + 1].lowercased()
+            if let f = TabFilter.allCases.first(where: { $0.rawValue.lowercased() == fVal }) {
+                selectedFilter = f
+            }
+        }
+        if let tfIdx = args.firstIndex(of: "-timeframe"), tfIdx + 1 < args.count {
+            let tfVal = args[tfIdx + 1].lowercased()
+            if let tf = WorkingTimeframe.allCases.first(where: { $0.rawValue.lowercased() == tfVal }) {
+                workingTimeframe = tf
+            }
+        }
+        guard !didHandleLaunchTab else { return }
         if args.contains("-open-new-tab") {
             didHandleLaunchTab = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -325,15 +361,20 @@ struct TabsDashboardView: View {
             }
             return
         }
+        if let pending = client.pendingOpenTabQuery, !pending.isEmpty, !client.tabs.isEmpty {
+            didHandleLaunchTab = true
+            openTabMatching(pending)
+            client.pendingOpenTabQuery = nil
+            return
+        }
         if let idx = args.firstIndex(of: "-open-tab"),
-           idx + 1 < args.count {
-            let targetId = args[idx + 1]
-            if targetId == "first", let first = client.tabs.first {
+           idx + 1 < args.count,
+           !client.tabs.isEmpty {
+            let target = args[idx + 1]
+            let prevCount = navPath.count
+            openTabMatching(target)
+            if navPath.count > prevCount {
                 didHandleLaunchTab = true
-                navPath.append(first.id)
-            } else if client.tabs.contains(where: { $0.id == targetId }) {
-                didHandleLaunchTab = true
-                navPath.append(targetId)
             }
         }
     }

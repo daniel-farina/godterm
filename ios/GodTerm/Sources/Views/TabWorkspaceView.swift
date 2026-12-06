@@ -15,6 +15,7 @@ struct TabWorkspaceView: View {
     @Environment(\.dismiss) private var dismiss
     let tabId: String
 
+    @State private var activeTabId: String
     @State private var mode: WorkspaceMode = .chat
     @State private var draft: String = ""
     @State private var isLoadingTranscript = false
@@ -28,6 +29,10 @@ struct TabWorkspaceView: View {
     @State private var showGitSheet = false
     @State private var showQwenOptionsSheet = false
     @State private var showQuickKeys = false
+    @State private var showSlashCommands = false
+    @State private var showLiveTerminalPeek = false
+    @State private var isNearBottom = true
+    @State private var hasUnreadOutput = false
     @State private var showPhotoPicker = false
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
@@ -39,17 +44,22 @@ struct TabWorkspaceView: View {
 
     @FocusState private var composerFocused: Bool
 
+    init(tabId: String) {
+        self.tabId = tabId
+        _activeTabId = State(initialValue: tabId)
+    }
+
     enum WorkspaceMode: String, CaseIterable {
         case chat = "Chat"
         case terminal = "Terminal"
     }
 
     private var tab: GodTermTab? {
-        client.tabs.first(where: { $0.id == tabId })
+        client.tabs.first(where: { $0.id == activeTabId })
     }
 
     private var turns: [TranscriptTurn] {
-        client.transcripts[tabId] ?? []
+        client.transcripts[activeTabId] ?? []
     }
 
     private var tabApprovals: [GodTermApproval] {
@@ -110,15 +120,22 @@ struct TabWorkspaceView: View {
         } message: {
             Text(forceArchiveReason)
         }
-        .task(id: "\(tabId)-\(mode.rawValue)") {
+        .task(id: "\(activeTabId)-\(mode.rawValue)") {
             if !didApplyLaunchMode {
                 didApplyLaunchMode = true
-                if ProcessInfo.processInfo.arguments.contains("-terminal") {
+                if ProcessInfo.processInfo.arguments.contains("-terminal") || client.pendingOpenMode == "terminal" {
                     mode = .terminal
+                    client.pendingOpenMode = nil
                 }
                 if ProcessInfo.processInfo.arguments.contains("-open-git") {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         showGitSheet = true
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-openQwenOptions") || client.pendingOpenQwenOptions {
+                    client.pendingOpenQwenOptions = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        showQwenOptionsSheet = true
                     }
                 }
             }
@@ -144,9 +161,10 @@ struct TabWorkspaceView: View {
                 voice.stopListening(commit: true)
                 isDictatingHere = false
             }
+            client.trimTranscriptMemory(keepingActive: nil)
         }
         .onChange(of: draft) { _, newValue in
-            UserDefaults.standard.set(newValue, forKey: "godterm.draft.\(tabId)")
+            UserDefaults.standard.set(newValue, forKey: "godterm.draft.\(activeTabId)")
         }
         .onChange(of: selectedPhotos) { _, items in
             guard !items.isEmpty, let tab else { return }
@@ -222,6 +240,32 @@ struct TabWorkspaceView: View {
                         )
                     }
                 }
+
+                let siblingTabs = client.tabs
+                    .filter { $0.id != tab.id && !$0.isEmptyTab }
+                    .sorted { lhs, rhs in
+                        if lhs.stateSortRank != rhs.stateSortRank { return lhs.stateSortRank < rhs.stateSortRank }
+                        return lhs.activeAt > rhs.activeAt
+                    }
+                    .prefix(6)
+                if !siblingTabs.isEmpty {
+                    Section("Switch Tab") {
+                        ForEach(Array(siblingTabs)) { other in
+                            Button {
+                                Haptics.light()
+                                activeTabId = other.id
+                                showLiveTerminalPeek = false
+                                isNearBottom = true
+                                hasUnreadOutput = false
+                            } label: {
+                                Label(
+                                    "\(other.name) (\(other.statusText))",
+                                    systemImage: other.isWorking ? "bolt.fill" : (other.needsAttention ? "exclamationmark.circle.fill" : "terminal")
+                                )
+                            }
+                        }
+                    }
+                }
             } label: {
                 HStack(spacing: 6) {
                     Text(tab.name)
@@ -229,9 +273,10 @@ struct TabWorkspaceView: View {
                         .foregroundStyle(GodTermTheme.fg)
                         .lineLimit(1)
                     Text(shortModelSubtitle(for: tab))
-                        .font(.system(size: 15, weight: .regular))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(tab.isQwen && (client.qwen4Options?.loopDepth ?? 1) > 1 ? GodTermTheme.mauve : GodTermTheme.dim)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(GodTermTheme.dim)
@@ -239,6 +284,7 @@ struct TabWorkspaceView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("workspaceHeaderMenu")
 
             Spacer(minLength: 4)
 
@@ -268,6 +314,7 @@ struct TabWorkspaceView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Switch to Live Terminal")
+                    .accessibilityIdentifier("switchToTerminalButton")
                 }
 
                 Menu {
@@ -416,6 +463,41 @@ struct TabWorkspaceView: View {
                                 .padding(.vertical, 48)
                             }
                         } else {
+                            if client.transcriptHasMore[tab.id] == true {
+                                let hiddenCount = max(0, (client.transcriptTotals[tab.id] ?? turns.count) - turns.count)
+                                let isFetchingOlder = client.loadingOlderTranscript[tab.id] == true
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        Haptics.light()
+                                        Task { await client.loadOlderTranscript(for: tab) }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if isFetchingOlder {
+                                                ProgressView().scaleEffect(0.75).tint(GodTermTheme.fg)
+                                            } else {
+                                                Image(systemName: "clock.arrow.circlepath")
+                                                    .font(.caption2.weight(.semibold))
+                                            }
+                                            Text(isFetchingOlder
+                                                 ? "Loading earlier…"
+                                                 : (hiddenCount > 0 ? "Load earlier messages (\(hiddenCount) more)" : "Load earlier messages"))
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .foregroundStyle(GodTermTheme.fg.opacity(0.9))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(GodTermTheme.glassFill, in: Capsule())
+                                        .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isFetchingOlder)
+                                    .accessibilityIdentifier("loadEarlierMessagesButton")
+                                    Spacer()
+                                }
+                                .padding(.bottom, 4)
+                            }
+
                             ForEach(turns) { turn in
                                 TurnView(
                                     turn: turn,
@@ -426,35 +508,37 @@ struct TabWorkspaceView: View {
                                         mode = .terminal
                                     }
                                 )
+                                .equatable()
                             }
                         }
 
                         if tab.isWorking {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .scaleEffect(0.8)
-                                    .tint(GodTermTheme.sage)
-                                Text("\(GodTermTheme.harnessDisplayName(tab.harness)) is working…")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(GodTermTheme.sage)
+                            liveWorkingCard(tab: tab)
+                        } else if tab.isQwen, let qAct = client.qwenActivities[tab.id], !qAct.summary.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "cpu")
+                                    .font(.caption2)
+                                    .foregroundStyle(GodTermTheme.mauve)
+                                Text(qAct.summary)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(GodTermTheme.dim)
                                 Spacer(minLength: 0)
-                                Button("Stop") {
-                                    Task { await client.interruptTab(tab) }
-                                }
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(GodTermTheme.coral)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(GodTermTheme.sage.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.vertical, 6)
+                            .background(GodTermTheme.mauve.opacity(0.08), in: Capsule())
                         }
 
                         Color.clear
                             .frame(height: 16)
                             .id("bottom")
+                            .onAppear {
+                                isNearBottom = true
+                                hasUnreadOutput = false
+                            }
+                            .onDisappear {
+                                isNearBottom = false
+                            }
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 10)
@@ -468,43 +552,150 @@ struct TabWorkspaceView: View {
                     }
                 }
                 .onChange(of: turns.count) { _, _ in
-                    withAnimation {
-                        proxy.scrollTo("bottom", anchor: .bottom)
+                    if isNearBottom {
+                        withAnimation {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } else {
+                        hasUnreadOutput = true
                     }
                 }
                 .onChange(of: turns.last?.assistant.count) { _, _ in
-                    withAnimation {
-                        proxy.scrollTo("bottom", anchor: .bottom)
+                    if isNearBottom {
+                        withAnimation {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } else {
+                        hasUnreadOutput = true
                     }
                 }
                 .onChange(of: scrollBottomNonce) { _, _ in
+                    hasUnreadOutput = false
                     withAnimation(.easeOut(duration: 0.22)) {
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
 
-                if !turns.isEmpty {
+                if !turns.isEmpty && (!isNearBottom || hasUnreadOutput) {
                     Button {
                         Haptics.light()
+                        hasUnreadOutput = false
                         withAnimation(.easeOut(duration: 0.22)) {
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
                     } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(GodTermTheme.fg)
-                            .frame(width: 36, height: 36)
-                            .background(GodTermTheme.glassFill, in: Circle())
-                            .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
-                            .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
+                        HStack(spacing: 5) {
+                            if hasUnreadOutput {
+                                Text("New output")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(GodTermTheme.fg)
+                            }
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(GodTermTheme.fg)
+                        }
+                        .padding(.horizontal, hasUnreadOutput ? 12 : 0)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .background(hasUnreadOutput ? GodTermTheme.mauve.opacity(0.35) : GodTermTheme.glassFill, in: Capsule())
+                        .overlay(Capsule().stroke(hasUnreadOutput ? GodTermTheme.mauve : GodTermTheme.border, lineWidth: 1))
+                        .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 14)
                     .padding(.bottom, 10)
                     .accessibilityLabel("Scroll to Bottom")
+                    .accessibilityIdentifier("scrollToBottomButton")
+                    .transition(.scale.combined(with: .opacity))
                 }
             }
         }
+    }
+
+    private func liveWorkingCard(tab: GodTermTab) -> some View {
+        let liveLine = client.liveStatuses[tab.id]
+        let qAct = tab.isQwen ? (client.qwenActivities[tab.id] ?? client.qwen4Options?.liveActivity) : nil
+        let tail = client.screenTails[tab.id] ?? ""
+        let accent = tab.isQwen ? GodTermTheme.mauve : GodTermTheme.sage
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .scaleEffect(0.8)
+                    .tint(accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(liveLine ?? "\(GodTermTheme.harnessDisplayName(tab.harness)) is working…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .lineLimit(2)
+                    if let qAct, !qAct.summary.isEmpty {
+                        Text(qAct.summary)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(qAct.throttled ? GodTermTheme.sand : GodTermTheme.dim)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 4)
+                if !tail.isEmpty {
+                    Button {
+                        Haptics.light()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showLiveTerminalPeek.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showLiveTerminalPeek ? "chevron.up" : "terminal")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(GodTermTheme.dim)
+                            .frame(width: 26, height: 24)
+                            .background(GodTermTheme.surfaceElevated, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Peek Live Terminal Output")
+                    .accessibilityIdentifier("peekLiveTerminalButton")
+                }
+                Button("Stop") {
+                    Task { await client.interruptTab(tab) }
+                }
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(GodTermTheme.coral)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+            }
+
+            if let qAct, let progress = qAct.prefillProgress {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: progress)
+                        .tint(qAct.throttled ? GodTermTheme.sand : GodTermTheme.mauve)
+                    HStack {
+                        Text("\(Int((progress * 100).rounded()))% prefilled")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(GodTermTheme.dim)
+                        Spacer()
+                        if let gb = qAct.memoryGb {
+                            Text(String(format: "%.1f GB RAM", gb))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(qAct.throttled ? GodTermTheme.sand : GodTermTheme.faint)
+                        }
+                    }
+                }
+            }
+
+            if showLiveTerminalPeek && !tail.isEmpty {
+                Divider().overlay(GodTermTheme.borderSubtle)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(tail)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(GodTermTheme.fg.opacity(0.88))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 150)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(accent.opacity(0.24), lineWidth: 1))
+        .accessibilityIdentifier("liveWorkingCard")
     }
 
     @ViewBuilder
@@ -559,6 +750,12 @@ $ git status -sb
             // Visible Queued Messages Tray in Chat Mode (with Send now, Move up, Interrupt & Send, Remove)
             if !tab.queue.isEmpty {
                 queuedMessagesTray(tab: tab)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            // Slash command quick bar (auto-appears when typing "/" or toggled from + menu)
+            if showSlashCommands || draft.trimmingCharacters(in: .whitespaces).hasPrefix("/") {
+                slashCommandsBar(tab: tab)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
@@ -686,6 +883,13 @@ $ git status -sb
                     }
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
+                            showSlashCommands.toggle()
+                        }
+                    } label: {
+                        Label(showSlashCommands ? "Hide Slash Commands" : "Slash Commands (/compact, /clear…)", systemImage: "command")
+                    }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
                             showQuickKeys.toggle()
                         }
                     } label: {
@@ -735,6 +939,7 @@ $ git status -sb
                 .font(.system(size: 16))
                 .foregroundStyle(GodTermTheme.fg)
                 .tint(GodTermTheme.orbGlow)
+                .accessibilityIdentifier("composerTextField")
 
                 Button {
                     toggleDictation()
@@ -982,7 +1187,8 @@ $ git status -sb
         let savedAttachments = attachments
         draft = ""
         attachments = []
-        UserDefaults.standard.removeObject(forKey: "godterm.draft.\(tabId)")
+        showSlashCommands = false
+        UserDefaults.standard.removeObject(forKey: "godterm.draft.\(activeTabId)")
         isSending = true
 
         Task {
@@ -1021,6 +1227,56 @@ $ git status -sb
         }
     }
 
+    private func slashCommandsBar(tab: GodTermTab) -> some View {
+        let commands: [(String, String)] = [
+            ("/compact", "Shrink context"),
+            ("/clear", "Fresh session"),
+            ("/status", "Check status"),
+            ("/model", "Switch model"),
+            ("/cost", "Usage"),
+            ("/btw ", "Quick side note"),
+        ]
+        let typed = draft.trimmingCharacters(in: .whitespaces).lowercased()
+        let filtered = typed.hasPrefix("/") && typed.count > 1
+            ? commands.filter { $0.0.lowercased().hasPrefix(typed) }
+            : commands
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(filtered.isEmpty ? commands : filtered, id: \.0) { cmd, hint in
+                    Button {
+                        Haptics.light()
+                        if cmd.hasSuffix(" ") {
+                            draft = cmd
+                            composerFocused = true
+                        } else {
+                            draft = cmd
+                            showSlashCommands = false
+                            submitComposer(for: tab)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(cmd.trimmingCharacters(in: .whitespaces))
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(GodTermTheme.fg)
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(GodTermTheme.glassFill, in: Capsule())
+                        .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("slashCmd_\(cmd.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .accessibilityIdentifier("slashCommandsBar")
+    }
+
     private func quickKeyButton(_ title: String, sequence: String, tab: GodTermTab, tint: Color = GodTermTheme.fg) -> some View {
         Button {
             client.sendRawKey(to: tab, sequence: sequence)
@@ -1036,7 +1292,7 @@ $ git status -sb
     }
 
     private func loadDraft() {
-        draft = UserDefaults.standard.string(forKey: "godterm.draft.\(tabId)") ?? ""
+        draft = UserDefaults.standard.string(forKey: "godterm.draft.\(activeTabId)") ?? ""
     }
 
     private func reloadTranscript(showSpinner: Bool = true) async {
@@ -1067,17 +1323,30 @@ struct AudioLevelBars: View {
     }
 }
 
-private struct TurnView: View {
+private struct TurnView: View, Equatable {
     let turn: TranscriptTurn
     let harness: String
     let onSpeak: (String) -> Void
     let onOpenTerminal: () -> Void
+    @State private var showThinking = false
     @State private var showTools = false
     @State private var expandedUser = false
     @State private var copied = false
 
+    static func == (lhs: TurnView, rhs: TurnView) -> Bool {
+        lhs.turn == rhs.turn && lhs.harness == rhs.harness
+    }
+
     private var isLongUserPrompt: Bool {
         turn.user.count > 160 || turn.user.components(separatedBy: "\n").count > 4
+    }
+
+    private var hasThinking: Bool {
+        !turn.thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var toolCount: Int {
+        max(turn.toolCalls.count, turn.tools.count)
     }
 
     var body: some View {
@@ -1116,47 +1385,118 @@ private struct TurnView: View {
                 }
             }
 
-            if !turn.tools.isEmpty {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showTools.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.fill")
-                            .font(.caption2)
-                            .foregroundStyle(GodTermTheme.sand)
-                        Text("\(turn.tools.count) tool \(turn.tools.count == 1 ? "call" : "calls")")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(GodTermTheme.dim)
-                        Image(systemName: showTools ? "chevron.up" : "chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(GodTermTheme.faint)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
-                    .background(GodTermTheme.surface, in: Capsule())
-                    .overlay(Capsule().stroke(GodTermTheme.borderSubtle, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+            if hasThinking || toolCount > 0 {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if hasThinking {
+                            Button {
+                                Haptics.light()
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showThinking.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption2)
+                                        .foregroundStyle(GodTermTheme.mauve)
+                                    Text(showThinking ? "Hide thinking" : "Thinking")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(GodTermTheme.fg.opacity(0.88))
+                                    Image(systemName: showThinking ? "chevron.up" : "chevron.down")
+                                        .font(.caption2)
+                                        .foregroundStyle(GodTermTheme.faint)
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(GodTermTheme.mauve.opacity(0.12), in: Capsule())
+                                .overlay(Capsule().stroke(GodTermTheme.mauve.opacity(0.28), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("thinkingToggleButton")
+                        }
 
-                if showTools {
-                    let uniqueTools = Array(Set(turn.tools)).sorted()
-                    Text(uniqueTools.joined(separator: " · "))
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(GodTermTheme.faint)
-                        .padding(.horizontal, 4)
+                        if toolCount > 0 {
+                            Button {
+                                Haptics.light()
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showTools.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(GodTermTheme.sand)
+                                    Text("\(toolCount) tool \(toolCount == 1 ? "call" : "calls")")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(GodTermTheme.dim)
+                                    Image(systemName: showTools ? "chevron.up" : "chevron.down")
+                                        .font(.caption2)
+                                        .foregroundStyle(GodTermTheme.faint)
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(GodTermTheme.surface, in: Capsule())
+                                .overlay(Capsule().stroke(GodTermTheme.borderSubtle, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("toolsToggleButton")
+                        }
+                    }
+
+                    if showThinking && hasThinking {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(turn.thinking)
+                                .font(.system(size: 13.5, weight: .regular))
+                                .lineSpacing(4)
+                                .foregroundStyle(GodTermTheme.dim)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(12)
+                        .background(GodTermTheme.mauve.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(GodTermTheme.mauve.opacity(0.22), lineWidth: 1))
+                        .accessibilityIdentifier("thinkingContentCard")
+                    }
+
+                    if showTools && toolCount > 0 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !turn.toolCalls.isEmpty {
+                                ForEach(turn.toolCalls) { tc in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Text(tc.name)
+                                            .font(.caption2.weight(.semibold).monospaced())
+                                            .foregroundStyle(GodTermTheme.sand)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(GodTermTheme.sand.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                                        if let detail = tc.detail, !detail.isEmpty {
+                                            Text(detail)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(GodTermTheme.dim)
+                                                .lineLimit(2)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                            } else {
+                                let uniqueTools = Array(Set(turn.tools)).sorted()
+                                Text(uniqueTools.joined(separator: " · "))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(GodTermTheme.faint)
+                            }
+                        }
+                        .padding(10)
+                        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(GodTermTheme.borderSubtle, lineWidth: 1))
+                        .accessibilityIdentifier("toolsDetailCard")
+                    }
                 }
             }
 
             if !turn.assistant.isEmpty {
-                // Bubble-less, airy Gemini-style reading flow directly on pure OLED black
+                // Bubble-less, airy Gemini-style reading flow with full native Markdown + Code blocks
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(LocalizedStringKey(turn.assistant))
-                        .font(.system(size: 16, weight: .regular))
-                        .lineSpacing(5)
-                        .foregroundStyle(GodTermTheme.fg)
-                        .textSelection(.enabled)
+                    MarkdownMessageView(text: turn.assistant, fontSize: 16)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     // Subtle Gemini-style action bar right underneath each reply

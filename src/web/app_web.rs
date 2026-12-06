@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const PUSH_EVERY: Duration = Duration::from_millis(100);
+pub const PUSH_EVERY: Duration = Duration::from_millis(250);
 
 pub const WEB_RETRY: Duration = Duration::from_secs(5);
 

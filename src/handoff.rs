@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -17,10 +17,30 @@ pub struct Exchange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallSummary {
+    pub name: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RichTurn {
     pub user: String,
     pub assistant: Option<String>,
+    pub thinking: Option<String>,
     pub tools: Vec<String>,
+    pub tool_calls: Vec<ToolCallSummary>,
+}
+
+impl RichTurn {
+    fn new(user: String, assistant: Option<String>) -> Self {
+        Self {
+            user,
+            assistant,
+            thinking: None,
+            tools: vec![],
+            tool_calls: vec![],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +67,50 @@ const MAX_INLINE_TURNS: usize = 6;
 const MAX_INLINE_CHARS: usize = 4_800;
 
 pub fn source_transcript(
+    harness: Harness,
+    config_dir: &Path,
+    cwd: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
+    type Key = (&'static str, PathBuf, PathBuf, String);
+    static PATH_CACHE: OnceLock<Mutex<HashMap<Key, (Instant, Option<PathBuf>)>>> = OnceLock::new();
+    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key: Key = (
+        harness.name(),
+        config_dir.to_path_buf(),
+        cwd.to_path_buf(),
+        session_id.to_string(),
+    );
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, hit)) = guard.get(&key) {
+            let ttl = if hit.is_some() {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(4)
+            };
+            if at.elapsed() < ttl {
+                if let Some(p) = hit {
+                    if p.is_file() {
+                        return Some(p.clone());
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let found = source_transcript_uncached(harness, config_dir, cwd, session_id);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, (Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn source_transcript_uncached(
     harness: Harness,
     config_dir: &Path,
     cwd: &Path,
@@ -352,11 +416,7 @@ fn read_cursor_chat_rich(meta_or_db: &Path) -> Vec<RichTurn> {
                     Some("user") => {
                         if let Some(raw) = value_text(&v["content"]) {
                             if let Some(clean) = crate::session_other::clean_cursor_prompt(&raw) {
-                                turns.push(RichTurn {
-                                    user: clean,
-                                    assistant: None,
-                                    tools: vec![],
-                                });
+                                turns.push(RichTurn::new(clean, None));
                             }
                         }
                     }
@@ -368,8 +428,11 @@ fn read_cursor_chat_rich(meta_or_db: &Path) -> Vec<RichTurn> {
                                         item["toolName"].as_str().or_else(|| item["name"].as_str())
                                     {
                                         if let Some(last) = turns.last_mut() {
-                                            last.tools
-                                                .push(tn.rsplit(':').next().unwrap_or(tn).into());
+                                            push_tool_call(
+                                                last,
+                                                tn,
+                                                item.get("args").or_else(|| item.get("input")),
+                                            );
                                         }
                                     }
                                 }
@@ -414,11 +477,7 @@ fn read_cursor_chat_rich(meta_or_db: &Path) -> Vec<RichTurn> {
                 for p in prompts {
                     let p = p.trim();
                     if !p.is_empty() {
-                        turns.push(RichTurn {
-                            user: p.to_string(),
-                            assistant: None,
-                            tools: vec![],
-                        });
+                        turns.push(RichTurn::new(p.to_string(), None));
                     }
                 }
             }
@@ -436,11 +495,7 @@ fn read_cursor_rich(path: &Path) -> Vec<RichTurn> {
     }
     read_cursor_turns_jsonl(path)
         .into_iter()
-        .map(|e| RichTurn {
-            user: e.user,
-            assistant: e.assistant,
-            tools: vec![],
-        })
+        .map(|e| RichTurn::new(e.user, e.assistant))
         .collect()
 }
 
@@ -698,19 +753,150 @@ pub fn read_tail_lines(path: &Path, max_bytes: usize) -> Vec<String> {
         .collect()
 }
 
-fn push_tool(tools: &mut Vec<String>, name: &str) {
+fn short_tool_name(name: &str) -> &str {
     let n = name.trim();
-    if n.is_empty() {
+    n.strip_prefix("default_api:")
+        .or_else(|| n.rsplit_once("__").map(|(_, tail)| tail))
+        .unwrap_or(n)
+}
+
+fn compact_path_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn truncate_inline(s: &str, max_chars: usize) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
+fn summarize_tool_input(input: Option<&Value>) -> Option<String> {
+    let val = input?;
+    // Handle JSON-encoded string arguments (e.g. OpenAI/Grok tool calls)
+    let parsed_owned;
+    let obj = if let Some(o) = val.as_object() {
+        o
+    } else if let Some(s) = val.as_str() {
+        if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(s) {
+            parsed_owned = o;
+            &parsed_owned
+        } else {
+            let t = truncate_inline(s, 72);
+            return (!t.is_empty()).then_some(t);
+        }
+    } else {
+        return None;
+    };
+
+    for key in [
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "DirectoryPath",
+    ] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(compact_path_detail(s));
+        }
+    }
+    for key in ["command", "CommandLine", "cmd", "toolSummary", "description"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(truncate_inline(s, 72));
+        }
+    }
+    for key in ["pattern", "query", "Query", "glob", "url", "Url", "target", "tab"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(truncate_inline(s, 64));
+        }
+    }
+    for (_, v) in obj {
+        if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(truncate_inline(s, 64));
+        }
+    }
+    None
+}
+
+fn push_tool_call(turn: &mut RichTurn, name: &str, input: Option<&Value>) {
+    let short = short_tool_name(name);
+    if short.is_empty() || turn.tools.len() >= 40 {
         return;
     }
-    // Strip common mcp/default_api prefixes for compact pills
-    let short = n
-        .strip_prefix("default_api:")
-        .or_else(|| n.rsplit_once("__").map(|(_, tail)| tail))
-        .unwrap_or(n);
-    if !short.is_empty() && tools.len() < 40 {
-        tools.push(short.to_string());
+    turn.tools.push(short.to_string());
+    turn.tool_calls.push(ToolCallSummary {
+        name: short.to_string(),
+        detail: summarize_tool_input(input),
+    });
+}
+
+fn append_thinking(slot: &mut Option<String>, piece: &str) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return;
     }
+    const MAX_THINKING_CHARS: usize = 6000;
+    match slot {
+        Some(prev) => {
+            if prev.ends_with(trimmed) {
+                return;
+            }
+            if !prev.is_empty() {
+                prev.push_str("\n\n");
+            }
+            prev.push_str(trimmed);
+            if prev.chars().count() > MAX_THINKING_CHARS {
+                let keep: String = prev
+                    .chars()
+                    .rev()
+                    .take(MAX_THINKING_CHARS)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                *prev = format!("…{}", keep.trim_start());
+            }
+        }
+        None => {
+            let mut s = trimmed.to_string();
+            if s.chars().count() > MAX_THINKING_CHARS {
+                let keep: String = s
+                    .chars()
+                    .rev()
+                    .take(MAX_THINKING_CHARS)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                s = format!("…{}", keep.trim_start());
+            }
+            *slot = Some(s);
+        }
+    }
+}
+
+fn ensure_turn_mut(turns: &mut Vec<RichTurn>) -> &mut RichTurn {
+    if turns.is_empty() {
+        turns.push(RichTurn::new(String::new(), None));
+    }
+    turns.last_mut().unwrap()
 }
 
 fn parse_claude_rich(lines: &[String]) -> Vec<RichTurn> {
@@ -732,11 +918,7 @@ fn parse_claude_rich(lines: &[String]) -> Vec<RichTurn> {
                 if let Some(t) = value_text(&msg["content"])
                     .filter(|s| !s.starts_with('<') && !s.starts_with("[Request interrupted"))
                 {
-                    turns.push(RichTurn {
-                        user: t,
-                        assistant: None,
-                        tools: vec![],
-                    });
+                    turns.push(RichTurn::new(t, None));
                 }
             }
             "assistant" => {
@@ -744,6 +926,16 @@ fn parse_claude_rich(lines: &[String]) -> Vec<RichTurn> {
                     let mut texts: Vec<&str> = vec![];
                     for b in arr {
                         match b.get("type").and_then(Value::as_str) {
+                            Some("thinking") => {
+                                if let Some(th) = b
+                                    .get("thinking")
+                                    .or_else(|| b.get("text"))
+                                    .and_then(Value::as_str)
+                                {
+                                    let last = ensure_turn_mut(&mut turns);
+                                    append_thinking(&mut last.thinking, th);
+                                }
+                            }
                             Some("text") => {
                                 if let Some(t) =
                                     b.get("text").and_then(Value::as_str).map(str::trim)
@@ -755,9 +947,8 @@ fn parse_claude_rich(lines: &[String]) -> Vec<RichTurn> {
                             }
                             Some("tool_use") => {
                                 if let Some(name) = b.get("name").and_then(Value::as_str) {
-                                    if let Some(last) = turns.last_mut() {
-                                        push_tool(&mut last.tools, name);
-                                    }
+                                    let last = ensure_turn_mut(&mut turns);
+                                    push_tool_call(last, name, b.get("input"));
                                 }
                             }
                             _ => {}
@@ -765,27 +956,19 @@ fn parse_claude_rich(lines: &[String]) -> Vec<RichTurn> {
                     }
                     if !texts.is_empty() {
                         let joined = texts.join("\n\n");
-                        if let Some(last) = turns.last_mut() {
-                            match &mut last.assistant {
-                                Some(prev) if !prev.ends_with(&joined) => {
-                                    prev.push_str("\n\n");
-                                    prev.push_str(&joined);
-                                }
-                                None => last.assistant = Some(joined),
-                                _ => {}
+                        let last = ensure_turn_mut(&mut turns);
+                        match &mut last.assistant {
+                            Some(prev) if !prev.ends_with(&joined) => {
+                                prev.push_str("\n\n");
+                                prev.push_str(&joined);
                             }
-                        } else {
-                            turns.push(RichTurn {
-                                user: String::new(),
-                                assistant: Some(joined),
-                                tools: vec![],
-                            });
+                            None => last.assistant = Some(joined),
+                            _ => {}
                         }
                     }
                 } else if let Some(t) = value_text(&msg["content"]) {
-                    if let Some(last) = turns.last_mut() {
-                        last.assistant = Some(t);
-                    }
+                    let last = ensure_turn_mut(&mut turns);
+                    last.assistant = Some(t);
                 }
             }
             _ => {}
@@ -809,33 +992,29 @@ fn parse_antigravity_rich(lines: &[String]) -> Vec<RichTurn> {
                     .as_str()
                     .and_then(crate::antigravity::user_text)
                 {
-                    turns.push(RichTurn {
-                        user: t,
-                        assistant: None,
-                        tools: vec![],
-                    });
+                    turns.push(RichTurn::new(t, None));
                 }
             }
             Some("PLANNER_RESPONSE") => {
+                if let Some(th) = v.get("thinking").and_then(Value::as_str) {
+                    let last = ensure_turn_mut(&mut turns);
+                    append_thinking(&mut last.thinking, th);
+                }
                 if let Some(tcs) = v.get("tool_calls").and_then(Value::as_array) {
-                    if let Some(last) = turns.last_mut() {
-                        for tc in tcs {
-                            if let Some(name) = tc.get("name").and_then(Value::as_str) {
-                                push_tool(&mut last.tools, name);
-                            }
+                    let last = ensure_turn_mut(&mut turns);
+                    for tc in tcs {
+                        if let Some(name) = tc.get("name").and_then(Value::as_str) {
+                            push_tool_call(
+                                last,
+                                name,
+                                tc.get("args").or_else(|| tc.get("arguments")),
+                            );
                         }
                     }
                 }
                 if let Some(reply) = value_text(&v["content"]) {
-                    if let Some(last) = turns.last_mut() {
-                        last.assistant = Some(reply);
-                    } else {
-                        turns.push(RichTurn {
-                            user: String::new(),
-                            assistant: Some(reply),
-                            tools: vec![],
-                        });
-                    }
+                    let last = ensure_turn_mut(&mut turns);
+                    last.assistant = Some(reply);
                 }
             }
             _ => {}
@@ -862,31 +1041,37 @@ fn parse_grok_rich(lines: &[String]) -> Vec<RichTurn> {
                     continue;
                 }
                 if let Some(t) = value_text(&v["content"]).filter(|s| !s.starts_with('<')) {
-                    turns.push(RichTurn {
-                        user: t,
-                        assistant: None,
-                        tools: vec![],
-                    });
+                    turns.push(RichTurn::new(t, None));
                 }
             }
             Some("assistant") => {
+                if let Some(th) = v
+                    .get("reasoning_content")
+                    .or_else(|| v.get("thinking"))
+                    .and_then(Value::as_str)
+                {
+                    let last = ensure_turn_mut(&mut turns);
+                    append_thinking(&mut last.thinking, th);
+                }
                 if let Some(tcs) = v.get("tool_calls").and_then(Value::as_array) {
-                    if let Some(last) = turns.last_mut() {
-                        for tc in tcs {
-                            let name = tc
-                                .get("name")
-                                .or_else(|| tc.get("function").and_then(|f| f.get("name")))
-                                .and_then(Value::as_str);
-                            if let Some(n) = name {
-                                push_tool(&mut last.tools, n);
-                            }
+                    let last = ensure_turn_mut(&mut turns);
+                    for tc in tcs {
+                        let name = tc
+                            .get("name")
+                            .or_else(|| tc.get("function").and_then(|f| f.get("name")))
+                            .and_then(Value::as_str);
+                        let args = tc
+                            .get("arguments")
+                            .or_else(|| tc.get("args"))
+                            .or_else(|| tc.get("function").and_then(|f| f.get("arguments")));
+                        if let Some(n) = name {
+                            push_tool_call(last, n, args);
                         }
                     }
                 }
                 if let Some(reply) = value_text(&v["content"]) {
-                    if let Some(last) = turns.last_mut() {
-                        last.assistant = Some(reply);
-                    }
+                    let last = ensure_turn_mut(&mut turns);
+                    last.assistant = Some(reply);
                 }
             }
             _ => {}
@@ -895,42 +1080,124 @@ fn parse_grok_rich(lines: &[String]) -> Vec<RichTurn> {
     turns
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichTurnPage {
+    pub turns: Vec<RichTurn>,
+    pub total: usize,
+    pub has_more: bool,
+    pub next_offset: usize,
+}
+
 pub fn read_rich_turns(harness: Harness, path: &Path, max_turns: usize) -> Vec<RichTurn> {
-    // Progressive backward tail window: read last 512KB first (fast even for 500MB logs),
-    // expand to 2MB only if we found fewer than max_turns.
-    let mut out = match harness {
-        Harness::Claude | Harness::Qwen | Harness::Antigravity | Harness::Grok => {
-            let mut parsed = Vec::new();
-            for window in [512 * 1024usize, 2 * 1024 * 1024] {
-                let lines = read_tail_lines(path, window);
-                parsed = match harness {
-                    Harness::Claude | Harness::Qwen => parse_claude_rich(&lines),
-                    Harness::Antigravity => parse_antigravity_rich(&lines),
-                    Harness::Grok => parse_grok_rich(&lines),
-                    _ => unreachable!(),
-                };
-                if parsed.len() >= max_turns
-                    || fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= window as u64
-                {
-                    break;
-                }
-            }
-            parsed
+    read_rich_turns_page(harness, path, 0, max_turns).turns
+}
+
+/// Read a paginated slice of turns from the end of `path`, with a bounded `(len, mtime)` cache
+/// so frequent 2-3s chat polls cost ~0ms and 0 allocations when the transcript hasn't grown.
+/// - `offset = 0, limit = 8` returns the newest 8 turns.
+/// - `offset = 8, limit = 12` returns the 12 turns immediately preceding those 8.
+pub fn read_rich_turns_page(
+    harness: Harness,
+    path: &Path,
+    offset: usize,
+    limit: usize,
+) -> RichTurnPage {
+    let limit = limit.clamp(1, 80);
+    let need = offset.saturating_add(limit);
+
+    let stat_target = if path.file_name().is_some_and(|f| f == "meta.json") {
+        let db = path.with_file_name("store.db");
+        if db.is_file() {
+            db
+        } else {
+            path.to_path_buf()
         }
-        Harness::Cursor => read_cursor_rich(path),
-        Harness::Codex | Harness::OpenCode => read_exchanges(harness, path, max_turns)
-            .into_iter()
-            .map(|e| RichTurn {
-                user: e.user,
-                assistant: e.assistant,
-                tools: vec![],
-            })
-            .collect(),
+    } else {
+        path.to_path_buf()
     };
-    if out.len() > max_turns {
-        out = out.split_off(out.len() - max_turns);
+    let meta = fs::metadata(&stat_target).ok();
+    let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+
+    type RichCacheEntry = (u64, Option<SystemTime>, usize, bool, Vec<RichTurn>);
+    static RICH_CACHE: OnceLock<Mutex<HashMap<PathBuf, RichCacheEntry>>> = OnceLock::new();
+    let cache = RICH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let cached_all = cache.lock().ok().and_then(|guard| {
+        let (clen, cmtime, cwindow, cfull, turns) = guard.get(path)?;
+        if *clen == file_len && *cmtime == mtime && (*cfull || turns.len() >= need || *cwindow >= 6 * 1024 * 1024) {
+            Some((turns.clone(), *cfull))
+        } else {
+            None
+        }
+    });
+
+    let (all_turns, reached_start) = if let Some(hit) = cached_all {
+        hit
+    } else {
+        // Start with a compact 256 KB tail window for initial mobile/desktop loads; expand progressively
+        // up to 6 MB only when the user dynamically pages backward in history.
+        let mut used_window = 0usize;
+        let mut full = false;
+        let parsed = match harness {
+            Harness::Claude | Harness::Qwen | Harness::Antigravity | Harness::Grok => {
+                let mut acc = Vec::new();
+                for window in [256 * 1024usize, 1024 * 1024, 3 * 1024 * 1024, 6 * 1024 * 1024] {
+                    used_window = window;
+                    let lines = read_tail_lines(path, window);
+                    acc = match harness {
+                        Harness::Claude | Harness::Qwen => parse_claude_rich(&lines),
+                        Harness::Antigravity => parse_antigravity_rich(&lines),
+                        Harness::Grok => parse_grok_rich(&lines),
+                        _ => unreachable!(),
+                    };
+                    full = file_len <= window as u64;
+                    if acc.len() >= need.saturating_add(1) || full {
+                        break;
+                    }
+                }
+                acc
+            }
+            Harness::Cursor => {
+                full = true;
+                read_cursor_rich(path)
+            }
+            Harness::Codex | Harness::OpenCode => {
+                full = true;
+                read_exchanges(harness, path, need.saturating_add(20))
+                    .into_iter()
+                    .map(|e| RichTurn::new(e.user, e.assistant))
+                    .collect()
+            }
+        };
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                (file_len, mtime, used_window, full, parsed.clone()),
+            );
+        }
+        (parsed, full)
+    };
+
+    let total = all_turns.len();
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(limit);
+    let slice = if start < end {
+        all_turns[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let has_more = start > 0 || (!reached_start && end > 0);
+    let next_offset = offset.saturating_add(slice.len());
+    RichTurnPage {
+        turns: slice,
+        total,
+        has_more,
+        next_offset,
     }
-    out
 }
 
 fn one_line_summary(text: &str, max_chars: usize) -> Option<String> {
@@ -986,17 +1253,13 @@ pub fn cached_preview(harness: Harness, path: &Path) -> Option<String> {
     }
 
     let turns = match harness {
-        Harness::Claude => parse_claude_rich(&read_tail_lines(path, 96 * 1024)),
+        Harness::Claude | Harness::Qwen => parse_claude_rich(&read_tail_lines(path, 96 * 1024)),
         Harness::Antigravity => parse_antigravity_rich(&read_tail_lines(path, 96 * 1024)),
         Harness::Grok => parse_grok_rich(&read_tail_lines(path, 96 * 1024)),
         Harness::Cursor => read_cursor_rich(path),
         _ => read_exchanges(harness, path, 4)
             .into_iter()
-            .map(|e| RichTurn {
-                user: e.user,
-                assistant: e.assistant,
-                tools: vec![],
-            })
+            .map(|e| RichTurn::new(e.user, e.assistant))
             .collect(),
     };
     let preview = turns.last().and_then(|t| {
@@ -1145,6 +1408,70 @@ mod tests {
 
         let prev = cached_preview(Harness::Claude, &p);
         assert_eq!(prev.as_deref(), Some("Completed task 39 cleanly."));
+
+        // Dynamic backward pagination: page 0 gets newest 8, page 1 gets previous 10
+        let page0 = read_rich_turns_page(Harness::Claude, &p, 0, 8);
+        assert_eq!(page0.turns.len(), 8);
+        assert!(page0.has_more);
+        assert_eq!(page0.next_offset, 8);
+        assert_eq!(page0.turns.last().unwrap().user, "Task 39 — café 🚀");
+        assert_eq!(page0.turns.first().unwrap().user, "Task 32 — café 🚀");
+
+        let page1 = read_rich_turns_page(Harness::Claude, &p, page0.next_offset, 10);
+        assert_eq!(page1.turns.len(), 10);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_offset, 18);
+        assert_eq!(page1.turns.last().unwrap().user, "Task 31 — café 🚀");
+        assert_eq!(page1.turns.first().unwrap().user, "Task 22 — café 🚀");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_thinking_and_tool_call_details_for_claude_qwen_and_antigravity() {
+        let dir = std::env::temp_dir().join(format!("gt-handoff-think-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("qwen.jsonl");
+        fs::write(
+            &p,
+            concat!(
+                r#"{"type":"user","message":{"content":"Inspect the island renderer"}}"#, "\n",
+                r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"Checking island geometry and shader uniforms first."},{"type":"tool_use","name":"Read","input":{"file_path":"/Users/dan/island/src/scene.ts"}},{"type":"tool_use","name":"Bash","input":{"command":"npm run build && npm test"}},{"type":"text","text":"Updated the island lighting and deployed."}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let rich = read_rich_turns(Harness::Qwen, &p, 5);
+        assert_eq!(rich.len(), 1);
+        assert_eq!(
+            rich[0].thinking.as_deref(),
+            Some("Checking island geometry and shader uniforms first.")
+        );
+        assert_eq!(rich[0].tool_calls.len(), 2);
+        assert_eq!(rich[0].tool_calls[0].name, "Read");
+        assert_eq!(rich[0].tool_calls[0].detail.as_deref(), Some("src/scene.ts"));
+        assert_eq!(rich[0].tool_calls[1].name, "Bash");
+        assert_eq!(
+            rich[0].tool_calls[1].detail.as_deref(),
+            Some("npm run build && npm test")
+        );
+
+        let agy = dir.join("agy.jsonl");
+        fs::write(
+            &agy,
+            concat!(
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nCheck tests\n</USER_REQUEST>"}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","thinking":"Inspecting test suite","tool_calls":[{"name":"default_api:read_file","args":{"Path":"/Users/dan/app/tests/main.rs"}}]}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","content":"All green."}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let arich = read_rich_turns(Harness::Antigravity, &agy, 5);
+        assert_eq!(arich.len(), 1);
+        assert_eq!(arich[0].thinking.as_deref(), Some("Inspecting test suite"));
+        assert_eq!(arich[0].tool_calls[0].name, "read_file");
+        assert_eq!(arich[0].tool_calls[0].detail.as_deref(), Some("tests/main.rs"));
 
         let _ = fs::remove_dir_all(&dir);
     }

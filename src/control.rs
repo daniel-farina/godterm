@@ -4130,8 +4130,13 @@ impl App {
                     let max_turns = args
                         .get("limit")
                         .and_then(Value::as_u64)
-                        .unwrap_or(30)
+                        .unwrap_or(12)
                         .clamp(1, 80) as usize;
+                    let offset = args
+                        .get("offset")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(500) as usize;
                     let tab = &self.panes[sl].tabs[t];
                     let harness = self.panes[sl]
                         .account
@@ -4143,16 +4148,35 @@ impl App {
                         let cdir = self.cfg.accounts[a].config_dir();
                         crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
                     });
-                    let turns: Vec<Value> = path
+                    let page = path
                         .as_deref()
-                        .map(|p| crate::handoff::read_rich_turns(harness, p, max_turns))
-                        .unwrap_or_default()
+                        .map(|p| crate::handoff::read_rich_turns_page(harness, p, offset, max_turns))
+                        .unwrap_or(crate::handoff::RichTurnPage {
+                            turns: vec![],
+                            total: 0,
+                            has_more: false,
+                            next_offset: offset,
+                        });
+                    let turns: Vec<Value> = page
+                        .turns
                         .into_iter()
                         .map(|rt| {
+                            let tool_calls: Vec<Value> = rt
+                                .tool_calls
+                                .into_iter()
+                                .map(|tc| {
+                                    json!({
+                                        "name": tc.name,
+                                        "detail": tc.detail,
+                                    })
+                                })
+                                .collect();
                             json!({
                                 "user": rt.user,
                                 "assistant": rt.assistant,
+                                "thinking": rt.thinking,
                                 "tools": rt.tools,
+                                "tool_calls": tool_calls,
                             })
                         })
                         .collect();
@@ -4168,6 +4192,13 @@ impl App {
                         .filter(|l| !l.is_empty())
                         .collect();
                     let screen_tail = slines[slines.len().saturating_sub(35)..].join("\n");
+                    let live_status = extract_live_status_line(&slines);
+                    let qwen_activity = if harness == crate::harness::Harness::Qwen {
+                        crate::qwen4::live_activity()
+                            .and_then(|a| serde_json::to_value(a).ok())
+                    } else {
+                        None
+                    };
                     let queue: Vec<Value> = self
                         .deliveries
                         .iter()
@@ -4185,8 +4216,14 @@ impl App {
                         "state": self.state_word(sl, t),
                         "harness": harness.name(),
                         "turns": turns,
+                        "total_turns": page.total,
+                        "has_more": page.has_more,
+                        "next_offset": page.next_offset,
+                        "offset": offset,
                         "queue": queue,
                         "screen_tail": screen_tail,
+                        "live_status": live_status,
+                        "qwen_activity": qwen_activity,
                     })))
                 } else {
                     let path = self.transcript_path(sl, t).ok_or(
@@ -7124,6 +7161,58 @@ mod tests {
         let names: std::collections::HashSet<_> = TOOLS.iter().map(|t| t.name).collect();
         assert_eq!(names.len(), TOOLS.len());
     }
+}
+
+fn extract_live_status_line(lines: &[&str]) -> Option<String> {
+    // Scan the last ~20 non-empty terminal lines bottom-up for an active spinner / status line
+    // (e.g. "✶ Thinking… (42s)", "● Read(src/app.rs)", "Retrying in 3s…", "Working…")
+    let window = &lines[lines.len().saturating_sub(20)..];
+    let is_chrome = |s: &str| -> bool {
+        let low = s.to_ascii_lowercase();
+        s.is_empty()
+            || s.chars().all(|c| "─━═│┃╭╮╰╯┌┐└┘├┤┬┴┼─·• ".contains(c))
+            || s.starts_with('❯')
+            || s.starts_with('>')
+            || low.contains("esc to interrupt") && s.len() < 26
+            || low.contains("shift+tab")
+            || low.contains("for shortcuts")
+            || low.contains("bypass permissions")
+            || low.contains("accept edits")
+            || low.starts_with("? for ")
+            || low.starts_with("ctrl+")
+    };
+    let is_spinner_or_tool = |s: &str| -> bool {
+        let first = s.chars().next().unwrap_or(' ');
+        matches!(
+            first,
+            '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+                | '✶' | '✳' | '✻' | '✽' | '✢' | '·' | '●' | '⏺' | '◐' | '◓' | '◑' | '◒' | '◌'
+        ) || s.contains("…")
+            || s.contains("...")
+    };
+    for &raw in window.iter().rev() {
+        let trimmed = raw.trim();
+        if is_chrome(trimmed) {
+            continue;
+        }
+        if is_spinner_or_tool(trimmed) {
+            let clean = trimmed
+                .trim_start_matches(|c: char| {
+                    "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✳✻✽✢·●⏺◐◓◑◒◌ ".contains(c)
+                })
+                .split("· esc to interrupt")
+                .next()
+                .unwrap_or(trimmed)
+                .split("(esc to interrupt")
+                .next()
+                .unwrap_or(trimmed)
+                .trim();
+            if !clean.is_empty() && clean.len() <= 140 {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn new_folder_root() -> PathBuf {

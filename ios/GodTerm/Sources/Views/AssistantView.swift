@@ -434,11 +434,7 @@ private struct AssistantMessageRow: View {
                         .foregroundStyle(GodTermTheme.dim)
                 }
 
-                Text(LocalizedStringKey(message.text))
-                    .font(.system(size: 16, weight: .regular))
-                    .lineSpacing(5)
-                    .foregroundStyle(GodTermTheme.fg)
-                    .textSelection(.enabled)
+                MarkdownMessageView(text: message.text, fontSize: 16)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if message.done {

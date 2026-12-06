@@ -10,6 +10,10 @@ import { Ebv, ebvAvailable, ebvShown, toggleEbv, openEbvUrl } from './ebv.js';
 import { TabShell, shellShown, shellRunning, toggleShell, SHELL_ICON_SVG, pillLabelFor, decoratePromptWithShellContext } from './shell.js';
 import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
+import {
+  MAX_PANES, leaf, leafIds, containsLeaf, splitLeaf, removeLeaf, moveLeaf,
+  nextFreePane, treeForCount, validateTree, clampRatio, detectDropZone, dropZoneLabel,
+} from './split.js';
 
 const THEME = {
   background: '#1b1d21', foreground: '#d9d6cf', cursor: '#c9a46a', cursorAccent: '#1b1d21',
@@ -272,12 +276,21 @@ class Pane {
     this.prevBtn = h('button.prev-pill', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const p = this.prevUrls.get(this.id); if (p) openEbvUrl(this.id, p.url); } });
     this.shBtn = h('button.ib.sh', { type: 'button', hidden: true, 'data-i': 'shieldalert', onclick: (e) => { e.stopPropagation(); sharingSheet(this.id); } });
     this.rt = h('button.rt-b', { type: 'button', hidden: true, onclick: (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('routemenu', this.id, { x: r.left, y: r.bottom + 4 }); } });
+    this.closeBtn = h('button.ib.pane-close', {
+      type: 'button',
+      hidden: true,
+      title: 'Close split pane (keeps tab running)',
+      'aria-label': 'Close split pane',
+      'data-i': 'x',
+      onclick: (e) => { e.stopPropagation(); panes.closePane(this.i); },
+    });
     this.head = h('div.pane-head', {}, this.av, this.dot, this.name, this.rt, this.meta, this.sz, this.shBtn,
       h('button.ib.zb', { title: 'Smaller font', onclick: () => this.zoom(-1) }, 'A-'),
       h('button.ib.zb', { title: 'Larger font', onclick: () => this.zoom(1) }, 'A+'),
       h('button.ib.zb', { title: 'Back to this device\'s font size (smaller when the tab does not fit)', onclick: () => this.zoom(0) }, 'Fit'),
       this.readerBtn, this.takeBtn, this.prevBtn, this.shellBtn, this.ebvBtn,
-      h('button.ib', { title: 'Tab options', 'data-i': 'dots', onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('tabmenu', this.id, { x: r.right - 320, y: r.bottom + 4 }); } }));
+      h('button.ib', { title: 'Tab options', 'data-i': 'dots', onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); if (this.id) emit('tabmenu', this.id, { x: r.right - 320, y: r.bottom + 4 }); } }),
+      this.closeBtn);
     this.host = h('div.xt');
 
     this.stash = new Map();
@@ -304,7 +317,9 @@ class Pane {
     this.split = h('div.pane-split', {}, this.body, this.ebv.grip, this.ebv.el);
     this.shell = new TabShell(this);
     this.ask = h('div.ask-bar', { hidden: true, role: 'region', 'aria-label': 'GodTerm needs your OK' });
-    this.el.append(this.head, this.lease, this.ask, this.split, this.shell.grip, this.shell.el);
+    this.dropBadge = h('span.dz-badge', {}, 'Split Right');
+    this.dropZone = h('div.drop-zone', { hidden: true, 'aria-hidden': 'true' }, this.dropBadge);
+    this.el.append(this.head, this.lease, this.ask, this.split, this.shell.grip, this.shell.el, this.dropZone);
     paintIcons(this.head);
     this.el.addEventListener('pointerdown', () => panes.focus(this.i), true);
 
@@ -315,15 +330,23 @@ class Pane {
     this.touch();
     this.dnd();
 
-    new ResizeObserver(() => { if (!document.documentElement.classList.contains('side-drag')) this.layout(); }).observe(this.body);
+    new ResizeObserver(() => {
+      if (!document.documentElement.classList.contains('side-drag')
+        && !document.documentElement.classList.contains('split-drag')) {
+        this.layout();
+      }
+    }).observe(this.body);
   }
 
   ensureTerm() { if (!this.term) this.makeTerm(); }
 
   makeTerm() {
     if (!this.host.isConnected) this.body.prepend(this.host);
+    const defaultScrollback = isDesk() ? 2000 : 600;
+    const savedScrollback = store.get('scrollback', null);
+    const scrollback = savedScrollback ? (isDesk() ? +savedScrollback : Math.min(+savedScrollback, 1000)) : defaultScrollback;
     const t = new Terminal({
-      fontFamily: FONT, fontSize: 13, lineHeight: 1.0, scrollback: store.get('scrollback', 5000) || 5000, theme: THEME,
+      fontFamily: FONT, fontSize: 13, lineHeight: 1.0, scrollback, theme: THEME,
       allowProposedApi: true, macOptionIsMeta: true, cursorBlink: false, drawBoldTextInBrightColors: false,
       minimumContrastRatio: 1, rescaleOverlappingGlyphs: true, customGlyphs: true, cols: 80, rows: 24,
     });
@@ -437,7 +460,8 @@ class Pane {
     const c = id && this.stash.get(id);
     if (c) this.stash.delete(id);
 
-    while (this.stash.size > 3) {
+    // Keep at most 1 stashed terminal on mobile (down from 3) to free WKWebView/browser RAM
+    while (this.stash.size > 1) {
       const [k, o] = this.stash.entries().next().value;
       this.stash.delete(k);
       o.term.dispose(); o.host.remove();
@@ -454,6 +478,24 @@ class Pane {
       this.makeTerm();
     }
     return null;
+  }
+
+  disposeTerm() {
+    try { this.gl?.dispose(); } catch {}
+    this.gl = null;
+    if (this.term) {
+      try { this.term.dispose(); } catch {}
+      this.term = null;
+    }
+    this.fit = null;
+    this.ready = false;
+    this.from = null;
+    for (const [, o] of this.stash) {
+      try { o.term.dispose(); } catch {}
+      o.host?.remove();
+    }
+    this.stash.clear();
+    if (this.host) this.host.textContent = '';
   }
 
   get sizing() { return this.take || (autoOn() && !!this.id && !this.yielded && activeNow()); }
@@ -1418,16 +1460,61 @@ class Pane {
     if (this.jump.hidden === up) this.jump.hidden = !up;
   }
 
+  clearDropZone() {
+    this._dropZone = null;
+    this.el.classList.remove('drop');
+    if (this.dropZone) {
+      this.dropZone.hidden = true;
+      delete this.dropZone.dataset.zone;
+    }
+  }
+
   dnd() {
-    this.name.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/gt-pane', String(this.i)));
+    this.name.addEventListener('dragstart', (e) => {
+      dragPaneIdx = this.i;
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/gt-pane', String(this.i));
+    });
+    this.name.addEventListener('dragend', () => {
+      dragPaneIdx = -1;
+      for (const p of panes.list) p.clearDropZone();
+    });
     this.el.addEventListener('dragover', (e) => {
       const ty = e.dataTransfer.types;
-      if (ty.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; this.el.classList.add('drop'); }
-      else if (ty.includes('text/gt-tab') || ty.includes('text/gt-pane')) { e.preventDefault(); this.el.classList.add('drop'); }
-    });
-    this.el.addEventListener('dragleave', (e) => { if (!this.el.contains(e.relatedTarget)) this.el.classList.remove('drop'); });
-    this.el.addEventListener('drop', (e) => {
+      if (ty.includes('Files')) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        this.el.classList.add('drop');
+        if (this.dropZone) this.dropZone.hidden = true;
+        return;
+      }
+      const isTab = ty.includes('text/gt-tab');
+      const isPane = ty.includes('text/gt-pane');
+      if (!isTab && !isPane) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      const rect = this.el.getBoundingClientRect();
+      const canSplit = isDesk() && (isPane
+        ? (dragPaneIdx !== this.i)
+        : (!!this.id && panes.canSplitMore()));
+      const allowH = rect.width >= 2 * MIN_SPLIT_W;
+      const allowV = rect.height >= 2 * MIN_SPLIT_H;
+      const zone = detectDropZone(e.clientX, e.clientY, rect, { allowH, allowV, canSplit });
+      this._dropZone = zone;
       this.el.classList.remove('drop');
+      if (this.dropZone) {
+        this.dropZone.dataset.zone = zone;
+        this.dropBadge.textContent = dropZoneLabel(zone, isPane);
+        this.dropZone.hidden = false;
+      }
+    });
+    this.el.addEventListener('dragleave', (e) => {
+      if (!this.el.contains(e.relatedTarget)) this.clearDropZone();
+    });
+    this.el.addEventListener('drop', (e) => {
+      const zone = this._dropZone || 'center';
+      this.clearDropZone();
+      dragPaneIdx = -1;
       if (e.dataTransfer.types.includes('Files')) {
         e.preventDefault();
         const files = [...e.dataTransfer.files];
@@ -1437,21 +1524,56 @@ class Pane {
       const tab = e.dataTransfer.getData('text/gt-tab');
       const from = e.dataTransfer.getData('text/gt-pane');
       e.preventDefault();
-      if (tab) panes.show(tab, this.i);
-      else if (from !== '') panes.swap(+from, this.i);
+      if (tab) {
+        if (zone !== 'center' && isDesk() && this.id && panes.canSplitMore()) {
+          panes.splitWithTab(this.i, tab, zone);
+        } else {
+          panes.show(tab, this.i);
+        }
+      } else if (from !== '') {
+        const fromIdx = +from;
+        if (fromIdx === this.i) return;
+        if (zone !== 'center' && isDesk()) {
+          panes.movePaneToSplit(fromIdx, this.i, zone);
+        } else {
+          panes.swap(fromIdx, this.i);
+        }
+      }
     });
   }
 }
 
+addEventListener('dragend', () => {
+  dragPaneIdx = -1;
+  for (const p of panes.list) p.clearDropZone();
+});
+
 const MINW = 360, MINH = 220;
+const MIN_SPLIT_W = 240, MIN_SPLIT_H = 160;
+let dragPaneIdx = -1;
+
 export const panes = {
   list: [],
-  n: 1,       
-  want: 1,    
+  tree: leaf(0),
+  n: 1,
+  want: 1,
   dir: 'row',
   cur: 0,
   subs: new Set(),
   waiting: new Set(),
+
+  ensurePane(i) {
+    while (this.list.length <= i && this.list.length < MAX_PANES) {
+      const p = new Pane(this.list.length);
+      this.list.push(p);
+      if (this.park) this.park.append(p.el);
+    }
+    return this.list[i];
+  },
+
+  canSplitMore() {
+    return isDesk() && leafIds(this.tree).length < MAX_PANES;
+  },
 
   roomFor(want) {
     const W = this.box.clientWidth, H = this.box.clientHeight;
@@ -1462,28 +1584,74 @@ export const panes = {
     if (rows2) return { n: 2, dir: 'col' };
     return { n: 1, dir: 'row' };
   },
+
   refit() {
+    if (!isDesk()) {
+      if (this.n !== 1) {
+        this.n = 1;
+        this.apply();
+      }
+      return;
+    }
+    // If the user has a custom split tree (>1 pane), keep it intact unless viewport shrunk below 1 pane
+    const ids = leafIds(this.tree);
+    if (ids.length > 1) {
+      if (this.n !== ids.length) {
+        this.n = ids.length;
+        this.apply();
+      }
+      return;
+    }
     const r = this.roomFor(this.want);
     if (r.n === this.n && r.dir === this.dir) return;
     this.n = r.n; this.dir = r.dir;
-    if (this.cur >= this.n) this.cur = 0;
+    this.tree = treeForCount(this.n, this.dir);
+    if (!containsLeaf(this.tree, this.cur)) this.cur = leafIds(this.tree)[0] ?? 0;
     this.apply();
   },
+
   init() {
     this.box = $('#panes');
+    this.park = h('div.panes-park', { hidden: true });
+    this.box.append(this.park);
     const ids = store.get('panes', []);
     this.want = isDesk() ? store.get('npanes', 1) : 1;
-    ({ n: this.n, dir: this.dir } = this.roomFor(this.want));
-    for (let i = 0; i < 4; i++) {
-      const p = new Pane(i);
-      this.list.push(p);
-      this.box.append(p.el);
-      if (i < this.n) p.ensureTerm();
+    const savedTree = isDesk() ? validateTree(store.get('splitTree', null), MAX_PANES) : null;
+    if (savedTree) {
+      this.tree = savedTree;
+      this.n = leafIds(savedTree).length;
+      this.want = this.n;
+      this.dir = savedTree.type === 'split' ? savedTree.dir : 'row';
+    } else {
+      ({ n: this.n, dir: this.dir } = this.roomFor(this.want));
+      this.tree = treeForCount(this.n, this.dir);
+    }
+    const maxNeeded = Math.max(4, ids.length, ...leafIds(this.tree).map((i) => i + 1));
+    for (let i = 0; i < Math.min(maxNeeded, MAX_PANES); i++) {
+      const p = this.ensurePane(i);
       if (ids[i]) p.setTab(ids[i]);
     }
-    this.cur = Math.min(store.get('pfocus', 0), this.n - 1);
+    const savedCur = store.get('pfocus', 0);
+    const visIds = leafIds(this.tree);
+    this.cur = visIds.includes(savedCur) ? savedCur : (visIds[0] ?? 0);
     this.apply();
-    matchMedia(DESK).addEventListener('change', () => { this.want = isDesk() ? store.get('npanes', 1) : 1; this.n = 0; this.refit(); });
+    matchMedia(DESK).addEventListener('change', () => {
+      if (isDesk()) {
+        const st = validateTree(store.get('splitTree', null), MAX_PANES);
+        if (st) {
+          this.tree = st;
+          this.n = leafIds(st).length;
+          this.want = this.n;
+        } else {
+          this.want = store.get('npanes', 1);
+          ({ n: this.n, dir: this.dir } = this.roomFor(this.want));
+          this.tree = treeForCount(this.n, this.dir);
+        }
+      } else {
+        this.n = 1;
+      }
+      this.apply();
+    });
 
     new ResizeObserver(() => { cancelAnimationFrame(this.refitT); this.refitT = requestAnimationFrame(() => this.refit()); }).observe(this.box);
     on('msg:resume', (m) => {
@@ -1502,7 +1670,7 @@ export const panes = {
     setInterval(() => { for (const p of this.list) p.paintAsk(); }, 20000);
     on('state', () => {
 
-      if (!this.list.some((p) => p.id) && S.focused != null && !this.picked) { this.picked = true; this.show('t' + S.focused, 0); }
+      if (!this.list.some((p) => p.id) && S.focused != null && !this.picked) { this.picked = true; this.show('t' + S.focused, this.cur); }
 
       if (S.moved) for (let i = 0; i < this.list.length; i++) {
         const id = this.list[i].id, u = uidOf(id);
@@ -1549,16 +1717,204 @@ export const panes = {
       }
     });
   },
-  visible() { return this.list.slice(0, this.n); },
-  focused() { return this.list[this.cur]; },
+
+  visible() {
+    if (!isDesk()) {
+      const p = this.list[this.cur] || this.list[0];
+      return p ? [p] : [];
+    }
+    return leafIds(this.tree).map((i) => this.list[i]).filter(Boolean);
+  },
+
+  focused() { return this.list[this.cur] || this.visible()[0] || this.list[0]; },
+
+  buildTreeDom(node) {
+    if (node.type === 'leaf') {
+      const p = this.ensurePane(node.pane);
+      p.el.hidden = false;
+      p.el.style.flex = '1 1 0%';
+      return p.el;
+    }
+    const dir = node.dir === 'col' ? 'col' : 'row';
+    const wrap = h('div.split-node.' + dir);
+    const aSlot = h('div.split-slot', { style: `flex:${node.ratio} 1 0%` }, this.buildTreeDom(node.a));
+    const bSlot = h('div.split-slot', { style: `flex:${1 - node.ratio} 1 0%` }, this.buildTreeDom(node.b));
+    const gutter = h('div.split-gutter', {
+      role: 'separator',
+      'aria-orientation': dir === 'row' ? 'vertical' : 'horizontal',
+      title: 'Drag to resize · Double-click to reset 50/50',
+    });
+    gutter.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      node.ratio = 0.5;
+      aSlot.style.flex = '0.5 1 0%';
+      bSlot.style.flex = '0.5 1 0%';
+      this.saveTree();
+      requestAnimationFrame(() => this.visible().forEach((p) => p.layout()));
+    });
+    gutter.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      gutter.setPointerCapture(e.pointerId);
+      gutter.classList.add('active');
+      document.documentElement.classList.add('split-drag');
+      const rect = wrap.getBoundingClientRect();
+      const total = dir === 'row' ? rect.width : rect.height;
+      const start = dir === 'row' ? rect.left : rect.top;
+      const onMove = (ev) => {
+        const pos = dir === 'row' ? ev.clientX : ev.clientY;
+        if (total <= 0) return;
+        const r = clampRatio((pos - start) / total);
+        node.ratio = r;
+        aSlot.style.flex = `${r} 1 0%`;
+        bSlot.style.flex = `${1 - r} 1 0%`;
+      };
+      const onUp = () => {
+        gutter.classList.remove('active');
+        document.documentElement.classList.remove('split-drag');
+        gutter.removeEventListener('pointermove', onMove);
+        gutter.removeEventListener('pointerup', onUp);
+        gutter.removeEventListener('pointercancel', onUp);
+        this.saveTree();
+        requestAnimationFrame(() => this.visible().forEach((p) => p.layout()));
+      };
+      gutter.addEventListener('pointermove', onMove);
+      gutter.addEventListener('pointerup', onUp);
+      gutter.addEventListener('pointercancel', onUp);
+    });
+    wrap.append(aSlot, gutter, bSlot);
+    return wrap;
+  },
+
   apply() {
+    const activeTree = isDesk() ? this.tree : leaf(this.cur);
+    const activeSet = new Set(leafIds(activeTree));
+    this.n = activeSet.size;
+    this.dir = activeTree.type === 'split' ? activeTree.dir : 'row';
+    if (!activeSet.has(this.cur)) {
+      this.cur = [...activeSet][0] ?? 0;
+    }
+
+    // Park all panes first so live xterm DOM nodes are preserved without being destroyed
+    for (const p of this.list) {
+      p.el.hidden = true;
+      p.el.style.flex = '';
+      if (p.el.parentElement !== this.park) this.park.append(p.el);
+    }
+    // Remove old split wrappers while preserving `this.park`
+    for (const child of [...this.box.children]) {
+      if (child !== this.park) child.remove();
+    }
+
+    const rootEl = this.buildTreeDom(activeTree);
+    this.box.append(rootEl);
     this.box.dataset.n = this.n;
-    this.box.dataset.dir = this.dir || 'row';
-    this.list.forEach((p, i) => { p.el.hidden = i >= this.n; if (i < this.n) p.ensureTerm(); p.el.classList.toggle('focus', i === this.cur && this.n > 1); });
+    this.box.dataset.dir = this.dir;
+
+    const multi = this.n > 1;
+    this.list.forEach((p, i) => {
+      const vis = activeSet.has(i);
+      p.el.hidden = !vis;
+      if (vis) p.ensureTerm();
+      p.el.classList.toggle('focus', i === this.cur && multi);
+      if (p.closeBtn) p.closeBtn.hidden = !multi;
+    });
     this.sync();
     emit('focus', this.focused());
+    requestAnimationFrame(() => this.visible().forEach((p) => p.layout()));
   },
-  setN(n) { this.want = n; store.set('npanes', n); ({ n: this.n, dir: this.dir } = this.roomFor(n)); if (this.cur >= this.n) this.cur = 0; this.apply(); },
+
+  setN(n) {
+    this.want = n;
+    store.set('npanes', n);
+    const r = this.roomFor(n);
+    this.n = r.n;
+    this.dir = r.dir;
+    const curIds = leafIds(this.tree);
+    const order = [...curIds];
+    for (let i = 0; i < MAX_PANES && order.length < this.n; i++) {
+      if (!order.includes(i)) order.push(i);
+    }
+    for (const idx of order.slice(0, this.n)) this.ensurePane(idx);
+    this.tree = treeForCount(this.n, this.dir, order);
+    if (!containsLeaf(this.tree, this.cur)) this.cur = leafIds(this.tree)[0] ?? 0;
+    this.saveTree();
+    this.apply();
+  },
+
+  splitWithTab(targetIdx, tabId, side = 'right') {
+    if (!isDesk()) { this.show(tabId, targetIdx); return; }
+    // If tab is already open in a different visible pane, move that pane into the requested split
+    const existing = this.visible().find((p) => p.id === tabId && p.i !== targetIdx);
+    if (existing) {
+      this.movePaneToSplit(existing.i, targetIdx, side);
+      return;
+    }
+    const newIdx = nextFreePane(this.tree, MAX_PANES);
+    if (newIdx < 0) {
+      toast(`Up to ${MAX_PANES} split panes supported — replacing this pane`, 'info');
+      this.show(tabId, targetIdx);
+      return;
+    }
+    const p = this.ensurePane(newIdx);
+    p.setTab(tabId);
+    this.tree = splitLeaf(this.tree, targetIdx, newIdx, side, 0.5);
+    this.want = leafIds(this.tree).length;
+    this.cur = newIdx;
+    store.set('pfocus', newIdx);
+    this.save();
+    this.saveTree();
+    this.apply();
+  },
+
+  splitFocused(side = 'right', tabId = null) {
+    if (!isDesk()) return toast('Split panes are available on desktop & wide screens', 'info');
+    const targetIdx = this.cur;
+    const visIds = new Set(this.visible().map((p) => p.id).filter(Boolean));
+    const pickId = tabId || S.tabs.find((t) => !visIds.has(t.id))?.id || '';
+    const newIdx = nextFreePane(this.tree, MAX_PANES);
+    if (newIdx < 0) return toast(`Maximum ${MAX_PANES} split panes open`, 'info');
+    const p = this.ensurePane(newIdx);
+    p.setTab(pickId);
+    this.tree = splitLeaf(this.tree, targetIdx, newIdx, side, 0.5);
+    this.want = leafIds(this.tree).length;
+    this.cur = newIdx;
+    store.set('pfocus', newIdx);
+    this.save();
+    this.saveTree();
+    this.apply();
+  },
+
+  movePaneToSplit(fromIdx, targetIdx, side = 'right') {
+    if (!isDesk() || fromIdx === targetIdx) return;
+    const next = moveLeaf(this.tree, fromIdx, targetIdx, side);
+    if (next === this.tree) return;
+    this.tree = next;
+    this.cur = fromIdx;
+    store.set('pfocus', fromIdx);
+    this.saveTree();
+    this.apply();
+  },
+
+  closePane(idx) {
+    const next = removeLeaf(this.tree, idx);
+    if (!next) return;
+    const closed = this.list[idx];
+    if (closed) {
+      closed.reader?.setOpen?.(false);
+      closed.disposeTerm();
+    }
+    this.tree = next;
+    const visIds = leafIds(this.tree);
+    this.want = visIds.length;
+    if (!visIds.includes(this.cur)) {
+      this.cur = visIds[0] ?? 0;
+      store.set('pfocus', this.cur);
+    }
+    this.saveTree();
+    this.apply();
+  },
+
   focus(i) {
     if (i === this.cur) return;
     this.cur = i;
@@ -1566,25 +1922,37 @@ export const panes = {
     this.list.forEach((p, j) => p.el.classList.toggle('focus', j === i && this.n > 1));
     emit('focus', this.focused());
   },
+
   show(id, i = this.cur) {
-    const already = this.visible().findIndex((p) => p.id === id);
-    if (already >= 0 && i === this.cur) { this.focus(already); return; }
-    this.list[i].setTab(id);
+    const already = this.visible().find((p) => p.id === id);
+    if (already && i === this.cur) { this.focus(already.i); return; }
+    const target = this.ensurePane(i);
+    if (!target) return;
+    target.setTab(id);
     this.focus(i);
     this.save();
     this.sync();
     emit('focus', this.focused());
   },
+
   swap(a, b) {
-    const x = this.list[a].id, y = this.list[b].id;
-    this.list[a].setTab(y); this.list[b].setTab(x);
+    const pa = this.list[a], pb = this.list[b];
+    if (!pa || !pb) return;
+    const x = pa.id, y = pb.id;
+    pa.setTab(y); pb.setTab(x);
     this.save(); this.sync();
     emit('focus', this.focused());
   },
+
   save() { store.set('panes', this.list.map((p) => p.id)); },
+  saveTree() {
+    store.set('splitTree', this.tree);
+    store.set('npanes', leafIds(this.tree).length);
+  },
 
   sync() {
-    for (const p of this.list.slice(this.n)) p.ready = false;
+    const activeSet = new Set(this.visible().map((p) => p.i));
+    for (const p of this.list) if (!activeSet.has(p.i)) p.ready = false;
     if (!conn.open) return;
     const vis = this.visible().filter((p) => p.id);
     const want = new Set(vis.map((p) => uidOf(p.id)));

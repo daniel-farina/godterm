@@ -31,7 +31,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.godterm.ios
         PRODUCT_NAME: GodTerm
         MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "5"
+        CURRENT_PROJECT_VERSION: "7"
         INFOPLIST_FILE: Sources/Resources/Info.plist
         SWIFT_EMIT_LOC_STRINGS: YES
     dependencies:
@@ -41,13 +41,48 @@ targets:
       - sdk: Speech.framework
       - sdk: PhotosUI.framework
       - sdk: Security.framework
+      - sdk: UserNotifications.framework
+
+  GodTermTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.godterm.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: GodTerm
+
+  GodTermUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.godterm.ios.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: GodTerm
+    dependencies:
+      - target: GodTerm
 
 schemes:
   GodTerm:
     build:
       targets:
         GodTerm: all
+        GodTermTests: [test]
+        GodTermUITests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - GodTermTests
+        - GodTermUITests
     archive:
       config: Release

@@ -969,8 +969,201 @@ pub fn status(cfg: &crate::config::Config) -> Qwen4Status {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct OmlxLiveActivity {
+    pub phase: String, // "prefilling" | "generating" | "idle"
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub suffix_tokens: u64,
+    pub prefill_done: u64,
+    pub prefill_target: u64,
+    pub throttled: bool,
+    pub memory_gb: Option<f64>,
+    pub last_tok_per_sec: Option<f64>,
+    pub last_output_tokens: Option<u64>,
+    pub summary: String,
+}
+
+fn parse_u64_after(line: &str, key: &str) -> Option<u64> {
+    let idx = line.find(key)? + key.len();
+    let digits: String = line[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn parse_f64_after(line: &str, key: &str) -> Option<f64> {
+    let idx = line.find(key)? + key.len();
+    let num: String = line[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse().ok()
+}
+
+fn fmt_k_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
+    if tail.trim().is_empty() {
+        return None;
+    }
+    let mut act = OmlxLiveActivity {
+        phase: "idle".to_string(),
+        ..Default::default()
+    };
+    let mut saw_any = false;
+
+    for line in tail.lines() {
+        if let Some(gb) = parse_f64_after(line, "current=").filter(|_| line.contains("GB")) {
+            act.memory_gb = Some((gb * 10.0).round() / 10.0);
+        }
+        if line.contains("Prefix cache restore for ") {
+            saw_any = true;
+            let cached = parse_u64_after(line, "cached=").unwrap_or(0);
+            let suffix = parse_u64_after(line, "suffix=").unwrap_or(0);
+            act.cached_tokens = cached;
+            act.suffix_tokens = suffix;
+            act.total_tokens = cached.saturating_add(suffix);
+            act.prefill_done = cached;
+            act.prefill_target = act.total_tokens;
+            act.throttled = false;
+            act.phase = if suffix > 2048 {
+                "prefilling".to_string()
+            } else {
+                "generating".to_string()
+            };
+        } else if line.contains("Reserved prefill capacity for ") {
+            saw_any = true;
+            if let Some(total) = parse_u64_after(line, "Reserved prefill capacity for ") {
+                act.total_tokens = total;
+                if act.prefill_target < total {
+                    act.prefill_target = total;
+                }
+                if act.phase == "idle" {
+                    act.phase = "prefilling".to_string();
+                }
+            }
+        } else if line.contains("Prefill interrupted at ") {
+            saw_any = true;
+            if let Some(idx) = line.find("Prefill interrupted at ") {
+                let rest = &line[idx + "Prefill interrupted at ".len()..];
+                let mut parts = rest.split('/');
+                if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                    let done: u64 = a.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                    let target: u64 = b.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                    if target > 0 {
+                        act.prefill_done = done.max(act.cached_tokens);
+                        act.prefill_target = target.max(act.total_tokens);
+                    }
+                }
+            }
+            act.phase = "prefilling".to_string();
+        } else if line.contains("adaptive_prefill_throttle")
+            || line.contains("Prefill above max_bytes")
+            || line.contains("Prefill runs slower until usage drops")
+        {
+            saw_any = true;
+            act.throttled = true;
+        } else if line.contains("Anthropic message:") || line.contains("Chat completion:") {
+            saw_any = true;
+            act.phase = "idle".to_string();
+            act.throttled = false;
+            if let Some(idx) = line.find(" tokens in ") {
+                let before = &line[..idx];
+                if let Some(tok_str) = before.rsplit([',', ' ']).find(|s| !s.is_empty()) {
+                    if let Ok(toks) = tok_str.parse::<u64>() {
+                        act.last_output_tokens = Some(toks);
+                    }
+                }
+            }
+            if let Some(idx) = line.find(" tok/s)") {
+                let before = &line[..idx];
+                if let Some(open) = before.rfind('(') {
+                    if let Ok(tps) = before[open + 1..].trim().parse::<f64>() {
+                        act.last_tok_per_sec = Some((tps * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_any {
+        return None;
+    }
+
+    act.summary = match act.phase.as_str() {
+        "prefilling" => {
+            let total = act.prefill_target.max(act.total_tokens);
+            let done = act.prefill_done.min(total);
+            let throttle_tag = if act.throttled { " · RAM throttled" } else { "" };
+            if total > 0 && done > 0 && done < total {
+                format!(
+                    "Prefilling {} / {} tokens ({} left){}",
+                    fmt_k_tokens(done),
+                    fmt_k_tokens(total),
+                    fmt_k_tokens(total.saturating_sub(done)),
+                    throttle_tag
+                )
+            } else if total > 0 {
+                format!("Prefilling {} tokens{}", fmt_k_tokens(total), throttle_tag)
+            } else {
+                format!("Prefilling prompt…{}", throttle_tag)
+            }
+        }
+        "generating" => {
+            let ctx = if act.total_tokens > 0 {
+                format!(" · {} ctx", fmt_k_tokens(act.total_tokens))
+            } else {
+                String::new()
+            };
+            format!("Generating on local MLX{ctx}")
+        }
+        _ => {
+            let mut parts: Vec<String> = vec![];
+            if let Some(tps) = act.last_tok_per_sec {
+                parts.push(format!("{tps:.1} tok/s"));
+            }
+            if act.total_tokens > 0 {
+                parts.push(format!("{} ctx", fmt_k_tokens(act.total_tokens)));
+            }
+            parts.join(" · ")
+        }
+    };
+
+    Some(act)
+}
+
+pub fn live_activity() -> Option<OmlxLiveActivity> {
+    use std::io::{Read, Seek, SeekFrom};
+    let app_home = crate::config::app_home();
+    let log_path = app_home.join("qwen4/omlx_server.log");
+    let mut f = std::fs::File::open(&log_path).ok()?;
+    let len = f.metadata().ok()?.len();
+    const WINDOW: u64 = 24 * 1024;
+    if len > WINDOW {
+        let _ = f.seek(SeekFrom::Start(len - WINDOW));
+    }
+    let mut buf = Vec::with_capacity(len.min(WINDOW) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    parse_omlx_log_activity(&text)
+}
+
 pub fn status_json(cfg: &crate::config::Config) -> Value {
-    serde_json::to_value(status(cfg)).unwrap_or_else(|_| json!({}))
+    let mut v = serde_json::to_value(status(cfg)).unwrap_or_else(|_| json!({}));
+    if let Some(act) = live_activity() {
+        v["live_activity"] = serde_json::to_value(act).unwrap_or(Value::Null);
+    }
+    v
 }
 
 /// Merge `~/.omlx/settings.json` without losing existing fields.
@@ -2502,5 +2695,34 @@ mod tests {
         assert!(srv.has_qwen4, "oMLX server must report Qwen4 model");
         assert!(ready, "Qwen4 status must report ready == true");
         let _ = std::fs::remove_dir_all(&app_tmp);
+    }
+
+    #[test]
+    fn parses_omlx_prefill_and_decode_live_activity() {
+        let prefill_log = concat!(
+            "2026-12-06 04:13:37,157 - omlx.scheduler - INFO - Prefix cache restore for req1: source=paged cached=425984 suffix=76355 blocks=52\n",
+            "2026-12-06 04:13:37,576 - omlx.scheduler - INFO - Reserved prefill capacity for 502339 tokens across 14 caches (+2.62GB)\n",
+            "2026-12-06 04:14:01,100 - omlx.scheduler - INFO - Request req1 needs prefill headroom before throttling (reason=adaptive_prefill_throttle, current=88.4GB, predicted=20.0GB, target=94.0GB)\n"
+        );
+        let a = parse_omlx_log_activity(prefill_log).expect("activity");
+        assert_eq!(a.phase, "prefilling");
+        assert_eq!(a.cached_tokens, 425984);
+        assert_eq!(a.suffix_tokens, 76355);
+        assert_eq!(a.total_tokens, 502339);
+        assert!(a.throttled);
+        assert_eq!(a.memory_gb, Some(88.4));
+        assert!(a.summary.contains("426k / 502k"));
+        assert!(a.summary.contains("RAM throttled"));
+
+        let done_log = concat!(
+            "2026-12-06 05:57:02,688 - omlx.scheduler - INFO - Prefix cache restore for req2: source=paged cached=524288 suffix=852 blocks=64\n",
+            "2026-12-06 05:57:43,466 - omlx.server - INFO - Anthropic message: model=Qwen4-35B-A3B-oQ6e-mtp, 1432 tokens in 46.93s (30.5 tok/s)\n"
+        );
+        let b = parse_omlx_log_activity(done_log).expect("done activity");
+        assert_eq!(b.phase, "idle");
+        assert!(!b.throttled);
+        assert_eq!(b.last_output_tokens, Some(1432));
+        assert_eq!(b.last_tok_per_sec, Some(30.5));
+        assert!(b.summary.contains("30.5 tok/s"));
     }
 }

@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var client: GodTermClient
     @EnvironmentObject private var voice: VoiceManager
+    @ObservedObject private var notifications = NotificationManager.shared
     @AppStorage("godterm.haptics") private var hapticsEnabled = true
     @AppStorage("godterm.autoReconnect") private var autoReconnect = true
     @State private var showQwenSheet = false
@@ -170,6 +171,7 @@ struct SettingsView: View {
 
                 Section("Preferences") {
                     Toggle("Auto-Reconnect on Launch", isOn: $autoReconnect)
+                    Toggle("Completion & Approval Alerts", isOn: $notifications.enabled)
                     Toggle("Speak Assistant Replies", isOn: $voice.speakReplies)
                     Toggle("Haptic Feedback", isOn: $hapticsEnabled)
                 }

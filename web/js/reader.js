@@ -1,4 +1,4 @@
-import { h, esc, icon, on, toast } from './util.js';
+import { h, esc, icon, on, toast, isDesk } from './util.js';
 import { send, tool } from './conn.js';
 import { S, tabById } from './state.js';
 import { md } from './md.js';
@@ -21,9 +21,15 @@ export class Reader {
     this.loading = false;
     this.lastSig = '';
     this.turns = [];
+    this.hasMore = false;
+    this.totalTurns = 0;
+    this.loadingMore = false;
+    this.liveStatus = '';
+    this.qwenActivity = null;
     this.screenTail = '';
     this.pollT = 0;
-    this.windowSize = 18;
+    this.pageLimit = isDesk() ? 12 : 8;
+    this.loadedLimit = this.pageLimit;
     this.turnCache = new Map();
 
     this.stream = h('div.rdr-stream', { role: 'log', 'aria-label': 'Conversation transcript' });
@@ -92,11 +98,7 @@ export class Reader {
     this.stream.addEventListener('click', (e) => {
       const more = e.target.closest('.rdr-more');
       if (more) {
-        this.windowSize += 20;
-        const prevH = this.stream.scrollHeight;
-        const prevTop = this.stream.scrollTop;
-        this.paintStream();
-        this.stream.scrollTop = prevTop + (this.stream.scrollHeight - prevH);
+        this.loadOlder();
         return;
       }
       const b = e.target.closest('.cb-copy');
@@ -151,6 +153,16 @@ export class Reader {
     } else {
       clearTimeout(this.pollT);
       this.pollT = 0;
+      // Release chat DOM & cached turns when switching back to Terminal to keep RAM lean
+      this.turns = [];
+      this.screenTail = '';
+      this.liveStatus = '';
+      this.qwenActivity = null;
+      this.hasMore = false;
+      this.lastSig = '';
+      this.loadedLimit = this.pageLimit;
+      this.turnCache.clear();
+      this.stream.innerHTML = '';
       this.pane.flushOutput?.();
     }
   }
@@ -159,8 +171,13 @@ export class Reader {
     if (!this.open) return;
     this.lastSig = '';
     this.turns = [];
+    this.hasMore = false;
+    this.totalTurns = 0;
+    this.liveStatus = '';
+    this.qwenActivity = null;
     this.screenTail = '';
-    this.windowSize = 18;
+    this.pageLimit = isDesk() ? 12 : 8;
+    this.loadedLimit = this.pageLimit;
     this.turnCache.clear();
     this.refresh(true);
     this.paintAux();
@@ -176,6 +193,35 @@ export class Reader {
     }, fast ? 2200 : 6000);
   }
 
+  async loadOlder() {
+    const id = this.pane.id;
+    if (!id || this.loadingMore || !this.hasMore) return;
+    this.loadingMore = true;
+    const btn = this.stream.querySelector('.rdr-more');
+    if (btn) { btn.disabled = true; btn.textContent = 'Loading earlier turns…'; }
+    try {
+      const prevH = this.stream.scrollHeight;
+      const prevTop = this.stream.scrollTop;
+      const batch = isDesk() ? 15 : 10;
+      const offset = this.turns.length;
+      const r = await tool('read_tab', { tab: id, what: 'transcript', limit: batch, offset }, 12000);
+      if (!this.open || this.pane.id !== id) return;
+      const res = r?.result || r;
+      const older = Array.isArray(res?.turns) ? res.turns : [];
+      if (older.length) {
+        this.turns = [...older, ...this.turns];
+        this.loadedLimit = Math.min(80, this.turns.length);
+      }
+      this.hasMore = !!res?.has_more;
+      if (typeof res?.total_turns === 'number') this.totalTurns = res.total_turns;
+      this.lastSig = '';
+      this.paintStream();
+      this.stream.scrollTop = prevTop + (this.stream.scrollHeight - prevH);
+    } finally {
+      this.loadingMore = false;
+    }
+  }
+
   async refresh(force = false) {
     const id = this.pane.id;
     this.tabId = id;
@@ -187,7 +233,8 @@ export class Reader {
     this.loading = true;
     const wasBottom = this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 64;
     try {
-      const r = await tool('read_tab', { tab: id, what: 'transcript', limit: 35 }, 12000);
+      const fetchLimit = Math.max(this.pageLimit, Math.min(this.loadedLimit, 80));
+      const r = await tool('read_tab', { tab: id, what: 'transcript', limit: fetchLimit, offset: 0 }, 12000);
       if (!this.open || this.pane.id !== id) return;
       const res = r?.result || r;
       if (r?.ok === false || res?.error) {
@@ -197,8 +244,12 @@ export class Reader {
         return;
       }
       this.turns = Array.isArray(res.turns) ? res.turns : [];
+      this.hasMore = !!res.has_more;
+      this.totalTurns = typeof res.total_turns === 'number' ? res.total_turns : this.turns.length;
+      this.liveStatus = res.live_status || '';
+      this.qwenActivity = res.qwen_activity || null;
       this.screenTail = res.screen_tail || '';
-      const sig = JSON.stringify([id, this.turns.length, this.turns.at(-1), !this.turns.length ? this.screenTail : '']);
+      const sig = JSON.stringify([id, this.turns.length, this.hasMore, this.liveStatus, this.qwenActivity?.summary || '', this.turns.at(-1), !this.turns.length ? this.screenTail : '']);
       if (sig !== this.lastSig || force) {
         this.lastSig = sig;
         this.paintStream();
@@ -214,21 +265,26 @@ export class Reader {
   }
 
   renderTurnHtml(turn, idx) {
-    const key = `${idx}|${turn.user?.length || 0}|${turn.assistant?.length || 0}|${turn.tools?.length || 0}|${(turn.assistant || '').slice(-32)}`;
+    const key = `${idx}|${turn.user?.length || 0}|${turn.thinking?.length || 0}|${turn.assistant?.length || 0}|${turn.tools?.length || 0}|${(turn.assistant || '').slice(-32)}`;
     const cached = this.turnCache.get(key);
     if (cached !== undefined) return cached;
     let out = '';
     if (turn.user) {
       out += `<div class="rdr-u"><div class="rdr-ub">${md(turn.user)}</div></div>`;
     }
-    if (turn.tools?.length) {
+    if (turn.thinking) {
+      out += `<details class="rdr-trace rdr-think"><summary><span class="rdr-tic">✦</span><span>Thinking</span></summary><div class="rdr-tlist">${md(turn.thinking)}</div></details>`;
+    }
+    if (turn.tool_calls?.length) {
+      out += `<details class="rdr-trace"><summary><span class="rdr-tic">⚡</span><span>${esc(summarizeTools(turn.tools || turn.tool_calls.map((c) => c.name)))}</span></summary><div class="rdr-tlist">${turn.tool_calls.map((c) => `<div><code>${esc(c.name)}</code>${c.detail ? ` <span>${esc(c.detail)}</span>` : ''}</div>`).join('')}</div></details>`;
+    } else if (turn.tools?.length) {
       const uniq = [...new Set(turn.tools)];
       out += `<details class="rdr-trace"><summary><span class="rdr-tic">⚡</span><span>${esc(summarizeTools(turn.tools))}</span></summary><div class="rdr-tlist">${uniq.map((x) => `<code>${esc(x)}</code>`).join('')}</div></details>`;
     }
     if (turn.assistant) {
       out += `<div class="rdr-a">${md(turn.assistant)}</div>`;
     }
-    if (this.turnCache.size > 160) this.turnCache.clear();
+    if (this.turnCache.size > 64) this.turnCache.clear();
     this.turnCache.set(key, out);
     return out;
   }
@@ -245,17 +301,19 @@ export class Reader {
         html = `<div class="rdr-empty">${hbadge(hs)} No messages yet — send a prompt below to start ${esc(HARNESS[hs] || hs)}.</div>`;
       }
     } else {
-      const total = this.turns.length;
-      const start = Math.max(0, total - this.windowSize);
-      if (start > 0) {
-        html += `<div class="rdr-more-wrap"><button type="button" class="btn sm rdr-more">Show ${Math.min(20, start)} earlier turns (${start} hidden)</button></div>`;
+      if (this.hasMore) {
+        const hidden = Math.max(0, this.totalTurns - this.turns.length);
+        const label = hidden > 0 ? `Load earlier turns (${hidden} more)` : 'Load earlier turns';
+        html += `<div class="rdr-more-wrap"><button type="button" class="btn sm rdr-more">${esc(label)}</button></div>`;
       }
-      for (let i = start; i < total; i++) {
+      for (let i = 0; i < this.turns.length; i++) {
         html += this.renderTurnHtml(this.turns[i], i);
       }
     }
     if (busy) {
-      html += `<div class="rdr-live"><i></i><span>${esc(HARNESS[hs] || hs)} is working…</span></div>`;
+      const status = this.liveStatus || `${HARNESS[hs] || hs} is working…`;
+      const qsum = this.qwenActivity?.summary ? ` · ${this.qwenActivity.summary}` : '';
+      html += `<div class="rdr-live"><i></i><span>${esc(status + qsum)}</span></div>`;
     }
     this.stream.innerHTML = html;
   }

@@ -418,7 +418,7 @@ on('conn', (s) => {
 });
 
 $('#b-split').onclick = () => {
-  const n = panes.want === 1 ? 2 : panes.want === 2 ? 4 : 1;
+  const n = panes.n <= 1 ? 2 : panes.n < 4 ? 4 : 1;
   panes.setN(n);
   if (panes.n < n) toast(`Room for ${panes.n === 1 ? 'one pane' : panes.n + ' panes'} at this size`, 'info');
 };

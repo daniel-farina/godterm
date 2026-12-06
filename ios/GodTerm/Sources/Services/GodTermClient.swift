@@ -28,12 +28,31 @@ final class GodTermClient: ObservableObject {
     @Published var assistantLiveText: String = ""
     @Published var latestAssistantReply: AssistantMessage?
     @Published var transcripts: [String: [TranscriptTurn]] = [:]
+    @Published var transcriptHasMore: [String: Bool] = [:]
+    @Published var transcriptTotals: [String: Int] = [:]
+    @Published var loadingOlderTranscript: [String: Bool] = [:]
     @Published var screenTails: [String: String] = [:]
+    @Published var liveStatuses: [String: String] = [:]
+    @Published var qwenActivities: [String: OmlxLiveActivity] = [:]
+
+    /// Dynamic chat history buffer sizes (mobile-lean default, dynamically fetches older pages on demand).
+    static let initialTranscriptLimit = 8
+    static let olderTranscriptBatch = 12
+    private var transcriptLoadedLimits: [String: Int] = [:]
+    private var transcriptLRU: [String] = []
+    private var memoryWarningObserver: NSObjectProtocol?
     @Published var toastMessage: String?
     @Published var selectedMainTab: Int = 0
     @Published var activeCookies: [HTTPCookie] = []
     @Published var qwen4Options: Qwen4OptionsStatus?
     @Published var qwen4Busy: Bool = false
+
+    // Deep-link / Simulator test launch navigation hooks
+    @Published var pendingOpenTabQuery: String?
+    @Published var pendingOpenMode: String?
+    @Published var pendingOpenQwenOptions: Bool = false
+    @Published var pendingInitialFilter: TabFilter?
+    @Published var pendingInitialTimeframe: WorkingTimeframe?
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
@@ -49,6 +68,51 @@ final class GodTermClient: ObservableObject {
 
     init() {
         savedHosts = KeychainStore.loadHosts()
+        NotificationManager.shared.client = self
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func handleMemoryWarning() {
+        MarkdownParser.clearCache()
+        trimTranscriptMemory(keepingActive: transcriptLRU.last, maxCachedTabs: 1, maxInactiveTurns: 0)
+        screenTails.removeAll()
+    }
+
+    /// Keeps iOS RAM lean by trimming inactive tab transcripts and capping cached tabs via LRU.
+    func trimTranscriptMemory(keepingActive activeId: String?, maxCachedTabs: Int = 3, maxInactiveTurns: Int = 4) {
+        if let activeId {
+            transcriptLRU.removeAll { $0 == activeId }
+            transcriptLRU.append(activeId)
+        }
+        let keepSet = Set(transcriptLRU.suffix(maxCachedTabs))
+        for tabId in Array(transcripts.keys) {
+            if tabId == activeId { continue }
+            if !keepSet.contains(tabId) || maxInactiveTurns == 0 {
+                transcripts.removeValue(forKey: tabId)
+                transcriptHasMore.removeValue(forKey: tabId)
+                transcriptTotals.removeValue(forKey: tabId)
+                transcriptLoadedLimits.removeValue(forKey: tabId)
+                screenTails.removeValue(forKey: tabId)
+            } else if let list = transcripts[tabId], list.count > maxInactiveTurns {
+                transcripts[tabId] = Array(list.suffix(maxInactiveTurns))
+                transcriptLoadedLimits[tabId] = Self.initialTranscriptLimit
+                transcriptHasMore[tabId] = true
+            }
+        }
     }
 
     var isDemo: Bool {
@@ -185,6 +249,18 @@ final class GodTermClient: ObservableObject {
         accounts = DemoDataset.accounts
         approvals = DemoDataset.initialApprovals
         transcripts = DemoDataset.initialTranscripts
+        screenTails = [
+            "t107": "✶ Thinking… Looped-Qwen4 T=2 (56 layers)\n  Prefilling 426k / 502k tokens from paged SSD cache\n  ● Read(src/scene.ts)\n  ● Edit(src/waterShader.glsl)"
+        ]
+        liveStatuses = [
+            "t102": "Running swift build & UI verification…",
+            "t105": "Running 24 Playwright assertions (18/24 passed)…",
+            "t107": "Thinking… (Looped-Qwen4 T=2)",
+        ]
+        qwenActivities = [
+            "t107": .demoPrefill
+        ]
+        qwen4Options = .demo
         assistantMessages = DemoDataset.initialAssistantMessages
         assistantLiveText = ""
         latestAssistantReply = nil
@@ -233,7 +309,15 @@ final class GodTermClient: ObservableObject {
         assistantLiveText = ""
         latestAssistantReply = nil
         transcripts = [:]
+        transcriptHasMore = [:]
+        transcriptTotals = [:]
+        loadingOlderTranscript = [:]
+        transcriptLoadedLimits = [:]
+        transcriptLRU = []
         screenTails = [:]
+        liveStatuses = [:]
+        qwenActivities = [:]
+        MarkdownParser.clearCache()
         activeCookies = []
         cookieHeader = ""
     }
@@ -570,7 +654,7 @@ final class GodTermClient: ObservableObject {
         // Parse accounts using real GodTerm state_json fields
         var accountHarnessMap: [Int: String] = [:]
         if let rawAccounts = st["accounts"] as? [[String: Any]] {
-            accounts = rawAccounts.enumerated().map { idx, a in
+            let parsedAccounts: [GodTermAccount] = rawAccounts.enumerated().map { idx, a in
                 let accountNum = (a["account"] as? NSNumber)?.intValue ?? (idx + 1)
                 let label = a["label"] as? String ?? a["name"] as? String ?? "Account \(accountNum)"
                 let harness = a["harness"] as? String ?? "claude"
@@ -601,6 +685,9 @@ final class GodTermClient: ObservableObject {
                     pct7dLeft: weekLeft
                 )
             }
+            if parsedAccounts != accounts {
+                accounts = parsedAccounts
+            }
         }
 
         // Parse active loops & scheduled jobs per tab for indicators
@@ -630,7 +717,7 @@ final class GodTermClient: ObservableObject {
         }
 
         if let rawTabs = st["tabs"] as? [[String: Any]] {
-            tabs = rawTabs.enumerated().compactMap { idx, t -> GodTermTab? in
+            let parsedTabs: [GodTermTab] = rawTabs.enumerated().compactMap { idx, t -> GodTermTab? in
                 if t["placeholder"] as? Bool == true { return nil }
                 let uid = (t["uid"] as? NSNumber)?.intValue ?? 0
                 let id = t["id"] as? String ?? "t\(uid)"
@@ -708,10 +795,13 @@ final class GodTermClient: ObservableObject {
                     sessionId: sessionId
                 )
             }
+            if parsedTabs != tabs {
+                tabs = parsedTabs
+            }
         }
 
         if let rawApprovals = st["approvals"] as? [[String: Any]] {
-            approvals = rawApprovals.map { a in
+            let parsedApprovals: [GodTermApproval] = rawApprovals.map { a in
                 let tabUid = (a["tab"] as? NSNumber)?.intValue
                 let tabUids = (a["tabs"] as? [NSNumber])?.map(\.intValue) ?? []
                 return GodTermApproval(
@@ -728,7 +818,12 @@ final class GodTermClient: ObservableObject {
                     riskReason: a["risk_reason"] as? String ?? ""
                 )
             }
+            if parsedApprovals != approvals {
+                approvals = parsedApprovals
+            }
         }
+
+        NotificationManager.shared.observe(tabs: tabs, approvals: approvals)
     }
 
     // MARK: - Generic Request / Tool Helpers
@@ -809,6 +904,7 @@ final class GodTermClient: ObservableObject {
         let payload = (raw["result"] as? [String: Any]) ?? raw
         guard let opts = payload["options"] as? [String: Any] else { return }
         let srv = payload["server"] as? [String: Any] ?? [:]
+        let act = (payload["live_activity"] as? [String: Any]).flatMap { OmlxLiveActivity.parse($0) }
         qwen4Options = Qwen4OptionsStatus(
             serverRunning: (srv["running"] as? Bool) ?? false,
             activeModel: (srv["active_model"] as? String) ?? "Qwen4-35B-A3B-oQ6e-mtp",
@@ -820,33 +916,105 @@ final class GodTermClient: ObservableObject {
             turboquantKvEnabled: (opts["turboquant_kv_enabled"] as? Bool) ?? false,
             pleSsdOffload: (opts["ple_ssd_offload"] as? Bool) ?? false,
             memoryGuardTier: (opts["memory_guard_tier"] as? String) ?? "balanced",
-            restartNeeded: (opts["restart_needed"] as? Bool) ?? false
+            restartNeeded: (opts["restart_needed"] as? Bool) ?? false,
+            liveActivity: act
         )
     }
 
     // MARK: - Transcripts & Prompt Delivery
 
+    private func parseRawTurns(_ rawTurns: [[String: Any]], tabId: String, startIndex: Int) -> [TranscriptTurn] {
+        rawTurns.enumerated().map { idx, item in
+            let rawToolCalls = item["tool_calls"] as? [[String: Any]] ?? []
+            let toolCalls: [ToolCallItem] = rawToolCalls.enumerated().compactMap { tIdx, tc in
+                guard let name = tc["name"] as? String, !name.isEmpty else { return nil }
+                return ToolCallItem(
+                    id: "\(tabId)-\(startIndex + idx)-tc-\(tIdx)",
+                    name: name,
+                    detail: tc["detail"] as? String
+                )
+            }
+            return TranscriptTurn(
+                id: "\(tabId)-\(startIndex + idx)",
+                user: item["user"] as? String ?? "",
+                assistant: item["assistant"] as? String ?? "",
+                thinking: item["thinking"] as? String ?? "",
+                tools: item["tools"] as? [String] ?? [],
+                toolCalls: toolCalls
+            )
+        }
+    }
+
     func fetchTranscript(for tab: GodTermTab) async {
         if isDemo { return }
+        let limit = min(80, max(Self.initialTranscriptLimit, transcriptLoadedLimits[tab.id] ?? Self.initialTranscriptLimit))
         let response = await callTool("read_tab", args: [
             "tab": tab.id,
             "what": "transcript",
-            "limit": 35,
+            "limit": limit,
+            "offset": 0,
         ], timeoutSeconds: 12)
 
         if let rawTurns = response["turns"] as? [[String: Any]] {
-            let parsed = rawTurns.enumerated().map { idx, item in
-                TranscriptTurn(
-                    id: "\(tab.id)-\(idx)",
-                    user: item["user"] as? String ?? "",
-                    assistant: item["assistant"] as? String ?? "",
-                    tools: item["tools"] as? [String] ?? []
-                )
+            let total = (response["total_turns"] as? NSNumber)?.intValue ?? rawTurns.count
+            let startIdx = max(0, total - rawTurns.count)
+            let parsed = parseRawTurns(rawTurns, tabId: tab.id, startIndex: startIdx)
+            if transcripts[tab.id] != parsed {
+                transcripts[tab.id] = parsed
             }
-            transcripts[tab.id] = parsed
+            let hasMore = response["has_more"] as? Bool ?? false
+            if transcriptHasMore[tab.id] != hasMore {
+                transcriptHasMore[tab.id] = hasMore
+            }
+            if transcriptTotals[tab.id] != total {
+                transcriptTotals[tab.id] = total
+            }
+            trimTranscriptMemory(keepingActive: tab.id)
         }
-        if let tail = response["screen_tail"] as? String {
+        if let tail = response["screen_tail"] as? String, screenTails[tab.id] != tail {
             screenTails[tab.id] = tail
+        }
+        let nextLive = (response["live_status"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if liveStatuses[tab.id] != nextLive {
+            liveStatuses[tab.id] = nextLive
+        }
+        if let qActDict = response["qwen_activity"] as? [String: Any],
+           let qAct = OmlxLiveActivity.parse(qActDict) {
+            if qwenActivities[tab.id] != qAct {
+                qwenActivities[tab.id] = qAct
+            }
+        } else if !tab.isQwen && qwenActivities[tab.id] != nil {
+            qwenActivities.removeValue(forKey: tab.id)
+        }
+    }
+
+    /// Dynamically fetches the next page of earlier chat history on demand when user scrolls back.
+    func loadOlderTranscript(for tab: GodTermTab) async {
+        if isDemo || loadingOlderTranscript[tab.id] == true { return }
+        guard transcriptHasMore[tab.id] == true else { return }
+        loadingOlderTranscript[tab.id] = true
+        defer { loadingOlderTranscript[tab.id] = false }
+
+        let current = transcripts[tab.id] ?? []
+        let offset = current.count
+        let response = await callTool("read_tab", args: [
+            "tab": tab.id,
+            "what": "transcript",
+            "limit": Self.olderTranscriptBatch,
+            "offset": offset,
+        ], timeoutSeconds: 12)
+
+        if let rawTurns = response["turns"] as? [[String: Any]], !rawTurns.isEmpty {
+            let total = (response["total_turns"] as? NSNumber)?.intValue ?? (offset + rawTurns.count)
+            let startIdx = max(0, total - offset - rawTurns.count)
+            let older = parseRawTurns(rawTurns, tabId: tab.id, startIndex: startIdx)
+            let merged = older + current
+            transcripts[tab.id] = merged
+            transcriptLoadedLimits[tab.id] = min(80, merged.count)
+            transcriptTotals[tab.id] = total
+            transcriptHasMore[tab.id] = response["has_more"] as? Bool ?? false
+        } else {
+            transcriptHasMore[tab.id] = false
         }
     }
 

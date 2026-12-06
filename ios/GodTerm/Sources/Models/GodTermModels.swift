@@ -343,11 +343,96 @@ struct GodTermApproval: Identifiable, Equatable {
     }
 }
 
+struct ToolCallItem: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let detail: String?
+
+    var displayText: String {
+        if let detail, !detail.isEmpty {
+            return "\(name)  \(detail)"
+        }
+        return name
+    }
+}
+
 struct TranscriptTurn: Identifiable, Equatable {
     let id: String
     let user: String
     let assistant: String
+    let thinking: String
     let tools: [String]
+    let toolCalls: [ToolCallItem]
+
+    init(
+        id: String,
+        user: String,
+        assistant: String,
+        thinking: String = "",
+        tools: [String] = [],
+        toolCalls: [ToolCallItem] = []
+    ) {
+        self.id = id
+        self.user = user
+        self.assistant = assistant
+        self.thinking = thinking
+        self.tools = tools
+        self.toolCalls = toolCalls
+    }
+}
+
+struct OmlxLiveActivity: Equatable {
+    let phase: String // "prefilling" | "generating" | "idle"
+    let totalTokens: Int
+    let cachedTokens: Int
+    let suffixTokens: Int
+    let prefillDone: Int
+    let prefillTarget: Int
+    let throttled: Bool
+    let memoryGb: Double?
+    let lastTokPerSec: Double?
+    let lastOutputTokens: Int?
+    let summary: String
+
+    var isPrefilling: Bool { phase == "prefilling" }
+
+    var prefillProgress: Double? {
+        guard isPrefilling else { return nil }
+        let target = max(prefillTarget, totalTokens)
+        guard target > 0 else { return nil }
+        return min(1.0, max(0.0, Double(prefillDone) / Double(target)))
+    }
+
+    static func parse(_ dict: [String: Any]) -> OmlxLiveActivity? {
+        guard let phase = dict["phase"] as? String else { return nil }
+        return OmlxLiveActivity(
+            phase: phase,
+            totalTokens: dict["total_tokens"] as? Int ?? 0,
+            cachedTokens: dict["cached_tokens"] as? Int ?? 0,
+            suffixTokens: dict["suffix_tokens"] as? Int ?? 0,
+            prefillDone: dict["prefill_done"] as? Int ?? 0,
+            prefillTarget: dict["prefill_target"] as? Int ?? 0,
+            throttled: dict["throttled"] as? Bool ?? false,
+            memoryGb: dict["memory_gb"] as? Double,
+            lastTokPerSec: dict["last_tok_per_sec"] as? Double,
+            lastOutputTokens: dict["last_output_tokens"] as? Int,
+            summary: dict["summary"] as? String ?? ""
+        )
+    }
+
+    static let demoPrefill = OmlxLiveActivity(
+        phase: "prefilling",
+        totalTokens: 502_339,
+        cachedTokens: 425_984,
+        suffixTokens: 76_355,
+        prefillDone: 425_984,
+        prefillTarget: 502_339,
+        throttled: false,
+        memoryGb: 84.2,
+        lastTokPerSec: 37.0,
+        lastOutputTokens: 2610,
+        summary: "Prefilling 426k / 502k tokens (76k left)"
+    )
 }
 
 struct AssistantMessage: Identifiable, Equatable {
@@ -459,6 +544,7 @@ struct Qwen4OptionsStatus: Equatable {
     var pleSsdOffload: Bool
     var memoryGuardTier: String // safe | balanced | aggressive
     var restartNeeded: Bool
+    var liveActivity: OmlxLiveActivity? = nil
 
     var loopBadge: String {
         if restartNeeded { return "Reload oMLX" }
@@ -480,7 +566,8 @@ struct Qwen4OptionsStatus: Equatable {
         turboquantKvEnabled: true,
         pleSsdOffload: false,
         memoryGuardTier: "balanced",
-        restartNeeded: false
+        restartNeeded: false,
+        liveActivity: .demoPrefill
     )
 }
 
@@ -633,7 +720,7 @@ enum DemoDataset {
             busy: false,
             pinned: false,
             running: true,
-            activeAt: Date().timeIntervalSince1970 - 780,
+            activeAt: Date().timeIntervalSince1970 - 7200,
             preview: "Benchmarked Metal terminal glyph atlas throughput at 120fps across 6 split panes.",
             model: "grok-4.7-build-fast",
             gitFacts: GitFacts(branch: "perf/metal-atlas", dirty: 0, unpushed: 0, behind: 0),
@@ -643,21 +730,25 @@ enum DemoDataset {
         GodTermTab(
             uid: 107,
             id: "t107",
-            name: "Offline MLX Summarizer",
+            name: "qwen4_demo",
             folder: "~/code/local-ai",
             accountNumber: 5,
             accountLabel: "Qwen4 Local",
-            harness: "qwen4",
-            state: "ready",
-            label: "ready",
-            busy: false,
-            pinned: false,
+            harness: "qwen",
+            state: "working",
+            label: "working",
+            busy: true,
+            pinned: true,
             running: true,
-            activeAt: Date().timeIntervalSince1970 - 1100,
-            preview: "Serving Qwen4 via Claude-compatible harness locally at 68 tok/s on Apple Silicon.",
-            model: "qwen4-32b-mlx",
-            gitFacts: GitFacts(branch: "main", dirty: 1, unpushed: 1, behind: 0),
+            activeAt: Date().timeIntervalSince1970 - 10,
+            preview: "Enhancing island shaders with Looped-Qwen4 T=2 on local Apple Silicon MLX.",
+            model: "Qwen4-35B-A3B-oQ6e-mtp",
+            gitFacts: GitFacts(branch: "feat/looped-depth", dirty: 2, unpushed: 1, behind: 0),
             positionIndex: 1,
+            queuedPrompts: 1,
+            queue: [
+                QueuedPromptItem(id: 9001, text: "status resume?", ageSeconds: 18)
+            ],
             sessionId: "sess-demo-107"
         ),
     ]
@@ -741,9 +832,37 @@ enum DemoDataset {
         "t107": [
             TranscriptTurn(
                 id: "t107-1",
-                user: "Verify Qwen4 local inference latency through the Claude-compatible endpoint.",
-                assistant: "Time-to-first-token is 110ms and steady generation is 68 tok/s with zero cloud egress.",
-                tools: ["run_command", "read_file"]
+                user: "Can you improve the island lighting and add notes that we are using Looped-Qwen4 depth T=2?",
+                assistant: """
+### Island Lighting & Looped-Qwen4 T=2 Update
+
+I upgraded the coastal water shader and volumetric fog pass, and documented our local **Looped-Qwen4 (`T=2`)** inference setup.
+
+- **Volumetric rim light** added along the cliff ridge for warmer sunset contrast
+- **Paged SSD prefix cache** restored `426k / 502k` tokens in `0.7s`
+- **Sustained decode**: `37.0 tok/s` with TurboQuant 4-bit KV cache enabled
+
+```swift
+struct LoopedDepthConfig {
+    let loopDepth: Int = 2        // 56 effective layers (L12..27 x2)
+    let loopCdOmega: Double = 0.15
+    let turboQuantKV: Bool = true
+}
+```
+
+| Metric | T=1 Baseline | T=2 + LoopCD |
+| --- | --- | --- |
+| Effective Layers | 40 | 56 |
+| Decode Speed | 46 tok/s | 37 tok/s |
+| LiveCodeBench | +0 pp | +18.3 pp |
+""",
+                thinking: "First I should inspect `src/scene.ts` and `src/waterShader.glsl` to check the directional light vector and fog density. With Looped-Qwen4 T=2 active, I can also include a clean telemetry note in the README without breaking the production build.",
+                tools: ["Read", "Edit", "Bash"],
+                toolCalls: [
+                    ToolCallItem(id: "tc-1", name: "Read", detail: "src/scene.ts"),
+                    ToolCallItem(id: "tc-2", name: "Edit", detail: "src/waterShader.glsl"),
+                    ToolCallItem(id: "tc-3", name: "Bash", detail: "npm run build && npm test"),
+                ]
             )
         ],
     ]

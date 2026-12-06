@@ -72,6 +72,8 @@ export function helpSheet() {
       desk ? R(['←', '→'], 'On the list\'s edge handle: narrower or wider (double click resets)') : null,
     ]),
     ...G('The terminal', [
+      desk ? R([mac ? 'Cmd' : 'Ctrl+Shift', mac ? 'D' : '\\'], 'Split focused pane right (or drag any tab onto a pane edge)') : null,
+      desk ? R([mac ? 'Cmd+Opt' : 'Ctrl+Alt', mac ? 'D' : '\\'], 'Split focused pane down (double-click divider to reset 50/50)') : null,
       R([mac ? 'Cmd' : 'Ctrl+Shift', mac ? 'J' : '`'], 'Toggle this tab\'s shared shell drawer'),
       R(['Shift', 'Enter'], 'A new line in the prompt (Enter alone submits)'),
       R([mac ? 'Cmd' : 'Ctrl', 'V'], 'Paste; a copied screenshot goes to the tab as an image'),

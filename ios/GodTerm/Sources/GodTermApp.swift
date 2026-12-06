@@ -64,6 +64,12 @@ struct RootView: View {
                let tabIndex = Int(args[idx + 1]) {
                 client.selectedMainTab = tabIndex
             }
+            if let idx = args.firstIndex(of: "-openMode"), idx + 1 < args.count {
+                client.pendingOpenMode = args[idx + 1].lowercased()
+            }
+            if args.contains("-openQwenOptions") {
+                client.pendingOpenQwenOptions = true
+            }
 
             if args.contains("-demo") {
                 client.startDemoMode()
