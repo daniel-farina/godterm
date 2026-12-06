@@ -15,6 +15,8 @@ struct AssistantView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var imageDrafts: [AssistantImageDraft] = []
     @State private var isVoiceActiveHere = false
+    @State private var showPhotoPicker = false
+    @State private var showQwenSheet = false
 
     private var canSend: Bool {
         !messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !imageDrafts.isEmpty
@@ -23,45 +25,52 @@ struct AssistantView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                floatingHeader
+
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
+                        LazyVStack(alignment: .leading, spacing: 18) {
                             if client.assistantMessages.isEmpty && client.assistantLiveText.isEmpty {
-                                VStack(spacing: 10) {
-                                    Image(systemName: "bubble.left.and.sparkles.fill")
-                                        .font(.system(size: 40))
-                                        .foregroundStyle(GodTermTheme.sage)
+                                VStack(spacing: 12) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 36, weight: .light))
+                                        .foregroundStyle(GodTermTheme.orbGlow)
                                     Text("GodTerm Assistant")
-                                        .font(.headline)
+                                        .font(.title3.weight(.semibold))
                                         .foregroundStyle(GodTermTheme.fg)
-                                    Text("Ask for status across all your coding agents, speak hands-free with Voice Mode, or attach a screenshot.")
-                                        .font(.caption)
+                                    Text("Ask for status across all your agents, speak hands-free, or attach a screenshot.")
+                                        .font(.subheadline)
                                         .foregroundStyle(GodTermTheme.dim)
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal, 28)
                                 }
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 64)
+                                .padding(.vertical, 84)
                             } else {
                                 ForEach(client.assistantMessages) { msg in
-                                    AssistantBubble(message: msg)
+                                    AssistantMessageRow(
+                                        message: msg,
+                                        onSpeak: { text in voice.speak(text) }
+                                    )
                                 }
 
                                 if !client.assistantLiveText.isEmpty {
-                                    AssistantBubble(
+                                    AssistantMessageRow(
                                         message: AssistantMessage(
                                             id: "live",
                                             role: "assistant",
                                             text: client.assistantLiveText,
                                             tabName: nil,
                                             done: false
-                                        )
+                                        ),
+                                        onSpeak: { text in voice.speak(text) }
                                     )
                                 }
                             }
-                            Color.clear.frame(height: 1).id("assistant-bottom")
+                            Color.clear.frame(height: 12).id("assistant-bottom")
                         }
-                        .padding(14)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
                     }
                     .onChange(of: client.assistantMessages.count) { _, _ in
                         withAnimation { proxy.scrollTo("assistant-bottom", anchor: .bottom) }
@@ -71,96 +80,13 @@ struct AssistantView: View {
                     }
                 }
 
-                Divider().overlay(GodTermTheme.border)
-
-                voiceModeBar
-
-                if !imageDrafts.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(imageDrafts) { item in
-                                ZStack(alignment: .topTrailing) {
-                                    Image(uiImage: item.thumbnail)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 50, height: 50)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(GodTermTheme.border, lineWidth: 1))
-                                    Button {
-                                        imageDrafts.removeAll { $0.id == item.id }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(.white, GodTermTheme.bg)
-                                    }
-                                    .offset(x: 4, y: -4)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
-                    }
-                    .background(GodTermTheme.surface)
-                }
-
-                HStack(alignment: .bottom, spacing: 8) {
-                    PhotosPicker(
-                        selection: $selectedPhotos,
-                        maxSelectionCount: 4,
-                        matching: .images
-                    ) {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(GodTermTheme.dim)
-                            .frame(width: 34, height: 36)
-                    }
-                    .accessibilityLabel("Attach Image")
-
-                    TextField("Ask GodTerm across all tabs…", text: $messageText, axis: .vertical)
-                        .lineLimit(1...4)
-                        .font(.subheadline)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(GodTermTheme.bg, in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(GodTermTheme.border, lineWidth: 1))
-
-                    Button {
-                        sendCurrentMessage()
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(canSend ? GodTermTheme.sage : GodTermTheme.faint)
-                    }
-                    .disabled(!canSend)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(GodTermTheme.surface)
+                floatingComposer
             }
             .background(GodTermTheme.bg.ignoresSafeArea())
-            .navigationTitle("Assistant")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Haptics.light()
-                        voice.speakReplies.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: voice.speakReplies ? "speaker.wave.2.fill" : "speaker.slash")
-                                .font(.caption.weight(.semibold))
-                            Text(voice.speakReplies ? "Speak On" : "Muted")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .foregroundStyle(voice.speakReplies ? GodTermTheme.sage : GodTermTheme.dim)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            (voice.speakReplies ? GodTermTheme.sage.opacity(0.14) : GodTermTheme.surfaceElevated),
-                            in: Capsule()
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
+            .toolbar(.hidden, for: .navigationBar)
+            .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
+            .sheet(isPresented: $showQwenSheet) {
+                Qwen4OptionsSheet()
             }
             .onChange(of: client.latestAssistantReply) { _, reply in
                 guard voice.speakReplies, let reply, reply.role == "assistant", !reply.text.isEmpty else { return }
@@ -180,59 +106,85 @@ struct AssistantView: View {
         }
     }
 
-    private var voiceModeBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 10) {
-                Button {
-                    toggleAssistantVoice()
-                } label: {
-                    HStack(spacing: 8) {
-                        if isVoiceActiveHere && voice.isListening {
-                            AudioLevelBars(level: voice.audioLevel, color: GodTermTheme.bg)
-                            Text("Listening… Tap to Send")
-                                .font(.caption.weight(.bold))
-                        } else {
-                            Image(systemName: "mic.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Tap to Speak to Assistant")
-                                .font(.caption.weight(.bold))
-                        }
-                    }
-                    .foregroundStyle(GodTermTheme.bg)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(
-                        (isVoiceActiveHere && voice.isListening) ? GodTermTheme.coral : GodTermTheme.sage,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
+    private var floatingHeader: some View {
+        HStack(spacing: 12) {
+            Button {
+                Haptics.light()
+                client.selectedMainTab = 0
+            } label: {
+                Image(systemName: "line.2.horizontal")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GodTermTheme.fg)
+                    .frame(width: 42, height: 42)
+                    .background(GodTermTheme.glassFill, in: Circle())
+                    .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show Tabs")
 
-                if voice.isSpeaking {
-                    Button {
-                        Haptics.light()
-                        voice.stopSpeaking()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "stop.fill")
-                                .font(.caption2)
-                            Text("Hush")
-                                .font(.caption.weight(.bold))
-                        }
-                        .foregroundStyle(GodTermTheme.coral)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(GodTermTheme.coral.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GodTermTheme.coral.opacity(0.35), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
+            HStack(spacing: 6) {
+                Text("GodTerm")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(GodTermTheme.fg)
+                Text("Assistant")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(GodTermTheme.dim)
             }
 
-            if isVoiceActiveHere && voice.isListening && !voice.liveTranscript.isEmpty {
-                HStack(spacing: 6) {
-                    Text(voice.liveTranscript)
-                        .font(.caption)
+            Spacer()
+
+            HStack(spacing: 0) {
+                Button {
+                    Haptics.light()
+                    if voice.isSpeaking {
+                        voice.stopSpeaking()
+                    } else {
+                        voice.speakReplies.toggle()
+                    }
+                } label: {
+                    Image(systemName: voice.isSpeaking ? "stop.fill" : (voice.speakReplies ? "speaker.wave.2" : "speaker.slash"))
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(voice.isSpeaking ? GodTermTheme.coral : (voice.speakReplies ? GodTermTheme.fg : GodTermTheme.dim))
+                        .frame(width: 44, height: 42)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(voice.speakReplies ? "Mute Replies" : "Speak Replies")
+
+                Menu {
+                    Button {
+                        showQwenSheet = true
+                    } label: {
+                        Label("Local MLX / Qwen4 Options", systemImage: "cpu")
+                    }
+                    Button {
+                        client.selectedMainTab = 3
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .frame(width: 44, height: 42)
+                }
+                .buttonStyle(.plain)
+            }
+            .background(GodTermTheme.glassFill, in: Capsule())
+            .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .background(GodTermTheme.bg)
+    }
+
+    private var floatingComposer: some View {
+        VStack(spacing: 8) {
+            if isVoiceActiveHere && voice.isListening {
+                HStack(spacing: 8) {
+                    AudioLevelBars(level: voice.audioLevel, color: GodTermTheme.orbGlow)
+                    Text(voice.liveTranscript.isEmpty ? "Listening… tap Send when done" : voice.liveTranscript)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(GodTermTheme.fg)
                         .lineLimit(2)
                     Spacer()
@@ -240,13 +192,14 @@ struct AssistantView: View {
                         voice.stopListening(commit: false)
                         isVoiceActiveHere = false
                     }
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(GodTermTheme.dim)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(GodTermTheme.bg, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(GodTermTheme.coral.opacity(0.35), lineWidth: 1))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(GodTermTheme.glassFill, in: Capsule())
+                .overlay(Capsule().stroke(GodTermTheme.orbGlow.opacity(0.5), lineWidth: 1))
+                .padding(.horizontal, 14)
             } else if let err = voice.errorMessage, !err.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "mic.slash.fill")
@@ -257,20 +210,112 @@ struct AssistantView: View {
                         .foregroundStyle(GodTermTheme.dim)
                         .lineLimit(2)
                     Spacer()
-                    Button {
-                        voice.errorMessage = nil
-                    } label: {
+                    Button { voice.errorMessage = nil } label: {
                         Image(systemName: "xmark")
                             .font(.caption2)
                             .foregroundStyle(GodTermTheme.faint)
                     }
                 }
+                .padding(.horizontal, 16)
             }
+
+            if !imageDrafts.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(imageDrafts) { item in
+                            ZStack(alignment: .topTrailing) {
+                                Image(uiImage: item.thumbnail)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 50, height: 50)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+                                Button {
+                                    imageDrafts.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(.white, GodTermTheme.bg)
+                                }
+                                .offset(x: 4, y: -4)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    Haptics.light()
+                    showPhotoPicker = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 19, weight: .regular))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .frame(width: 34, height: 34)
+                        if !imageDrafts.isEmpty {
+                            Circle()
+                                .fill(GodTermTheme.orbGlow)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -2, y: 3)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Attach Image")
+
+                TextField("Ask GodTerm", text: $messageText, axis: .vertical)
+                    .lineLimit(1...4)
+                    .font(.system(size: 16))
+                    .foregroundStyle(GodTermTheme.fg)
+                    .tint(GodTermTheme.orbGlow)
+
+                Button {
+                    toggleAssistantVoice()
+                } label: {
+                    Image(systemName: (isVoiceActiveHere && voice.isListening) ? "mic.fill" : "mic")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle((isVoiceActiveHere && voice.isListening) ? GodTermTheme.coral : GodTermTheme.fg.opacity(0.85))
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Voice Input")
+
+                Button {
+                    if canSend {
+                        sendCurrentMessage()
+                    } else {
+                        toggleAssistantVoice()
+                    }
+                } label: {
+                    Image(systemName: canSend ? "arrow.up" : (isVoiceActiveHere && voice.isListening ? "stop.fill" : "waveform"))
+                        .font(.system(size: canSend ? 16 : 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(
+                            canSend
+                                ? GodTermTheme.orbGlow
+                                : (isVoiceActiveHere && voice.isListening ? GodTermTheme.coral : GodTermTheme.orbFill),
+                            in: Circle()
+                        )
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(canSend ? "Send Message" : "Speak to Assistant")
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
+            .frame(minHeight: 54)
+            .background(GodTermTheme.glassFill, in: Capsule())
+            .overlay(Capsule().stroke(isVoiceActiveHere && voice.isListening ? GodTermTheme.orbGlow.opacity(0.65) : GodTermTheme.border, lineWidth: 1))
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 2)
-        .background(GodTermTheme.surface)
+        .background(GodTermTheme.bg)
     }
 
     private func toggleAssistantVoice() {
@@ -314,38 +359,97 @@ struct AssistantView: View {
     }
 }
 
-private struct AssistantBubble: View {
+private struct AssistantMessageRow: View {
     let message: AssistantMessage
+    let onSpeak: (String) -> Void
+    @State private var expanded = false
+    @State private var copied = false
 
-    private var isUser: Bool {
-        message.role == "user"
-    }
+    private var isUser: Bool { message.role == "user" }
+    private var isLong: Bool { message.text.count > 160 || message.text.components(separatedBy: "\n").count > 4 }
 
     var body: some View {
-        HStack {
-            if isUser { Spacer(minLength: 42) }
-            VStack(alignment: .leading, spacing: 4) {
+        if isUser {
+            HStack {
+                Spacer(minLength: 48)
+                ZStack(alignment: .bottomTrailing) {
+                    Text(message.text)
+                        .font(.system(size: 16, weight: .regular))
+                        .lineSpacing(4)
+                        .foregroundStyle(GodTermTheme.fg)
+                        .lineLimit(isLong && !expanded ? 4 : nil)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        .padding(.bottom, isLong && !expanded ? 10 : 0)
+
+                    if isLong {
+                        Button {
+                            Haptics.light()
+                            withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+                        } label: {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(GodTermTheme.dim)
+                                .frame(width: 26, height: 26)
+                                .background(GodTermTheme.surfaceElevated.opacity(0.9), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                    }
+                }
+                .background(GodTermTheme.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
                 if let tabName = message.tabName, !tabName.isEmpty {
                     Text(tabName)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(GodTermTheme.slate)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.dim)
                 }
+
                 Text(LocalizedStringKey(message.text))
-                    .font(.subheadline)
+                    .font(.system(size: 16, weight: .regular))
+                    .lineSpacing(5)
                     .foregroundStyle(GodTermTheme.fg)
                     .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if message.done {
+                    HStack(spacing: 22) {
+                        Button {
+                            Haptics.light()
+                            UIPasteboard.general.string = message.text
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(copied ? GodTermTheme.sage : GodTermTheme.dim)
+                        }
+                        .buttonStyle(.plain)
+
+                        ShareLink(item: message.text) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+
+                        Button {
+                            Haptics.light()
+                            onSpeak(message.text)
+                        } label: {
+                            Image(systemName: "speaker.wave.2")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+                    }
+                    .padding(.top, 2)
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                isUser ? GodTermTheme.sage.opacity(0.18) : GodTermTheme.surface,
-                in: RoundedRectangle(cornerRadius: 16)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(isUser ? GodTermTheme.sage.opacity(0.35) : GodTermTheme.border, lineWidth: 1)
-            )
-            if !isUser { Spacer(minLength: 32) }
+            .padding(.vertical, 4)
         }
     }
 }

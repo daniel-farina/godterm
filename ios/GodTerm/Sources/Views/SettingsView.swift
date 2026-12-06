@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var voice: VoiceManager
     @AppStorage("godterm.haptics") private var hapticsEnabled = true
     @AppStorage("godterm.autoReconnect") private var autoReconnect = true
+    @State private var showQwenSheet = false
 
     var body: some View {
         NavigationStack {
@@ -131,6 +132,42 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("Local MLX / oMLX") {
+                    Button {
+                        Haptics.light()
+                        showQwenSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            HarnessBadgeView(harness: "qwen4", boxSize: 28, cornerRadius: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Qwen4 & oMLX Options")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(GodTermTheme.fg)
+                                Text("Looped Depth, LoopCD, MTP, TurboQuant KV, Memory Guard")
+                                    .font(.caption2)
+                                    .foregroundStyle(GodTermTheme.dim)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if let opts = client.qwen4Options {
+                                Text(opts.loopBadge)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(opts.restartNeeded ? GodTermTheme.sand : (opts.loopDepth > 1 ? GodTermTheme.mauve : GodTermTheme.dim))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        (opts.restartNeeded ? GodTermTheme.sand : GodTermTheme.mauve).opacity(opts.loopDepth > 1 || opts.restartNeeded ? 0.16 : 0.08),
+                                        in: Capsule()
+                                    )
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(GodTermTheme.faint)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Section("Preferences") {
                     Toggle("Auto-Reconnect on Launch", isOn: $autoReconnect)
                     Toggle("Speak Assistant Replies", isOn: $voice.speakReplies)
@@ -161,6 +198,12 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(GodTermTheme.bg.ignoresSafeArea())
             .navigationTitle("Settings")
+            .sheet(isPresented: $showQwenSheet) {
+                Qwen4OptionsSheet()
+            }
+            .task {
+                await client.fetchQwen4Options()
+            }
         }
     }
 }

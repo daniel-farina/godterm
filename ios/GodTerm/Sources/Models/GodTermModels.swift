@@ -108,6 +108,19 @@ struct GitViewData: Equatable {
     let commits: [GitCommitItem]
 }
 
+struct QueuedPromptItem: Identifiable, Equatable, Hashable {
+    let id: Int
+    let text: String
+    let ageSeconds: Int
+}
+
+enum PromptDeliveryMode: String {
+    case auto
+    case queue
+    case now
+    case interrupt
+}
+
 struct GodTermTab: Identifiable, Equatable, Hashable {
     let uid: Int
     let id: String
@@ -128,6 +141,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
     var gitWarn: String
     var positionIndex: Int
     var queuedPrompts: Int
+    var queue: [QueuedPromptItem]
     var loopsCount: Int
     var scheduledJobsCount: Int
     var pausedJobsCount: Int
@@ -153,6 +167,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         gitWarn: String = "",
         positionIndex: Int = 0,
         queuedPrompts: Int = 0,
+        queue: [QueuedPromptItem] = [],
         loopsCount: Int = 0,
         scheduledJobsCount: Int = 0,
         pausedJobsCount: Int = 0,
@@ -177,6 +192,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         self.gitWarn = gitWarn
         self.positionIndex = positionIndex
         self.queuedPrompts = queuedPrompts
+        self.queue = queue
         self.loopsCount = loopsCount
         self.scheduledJobsCount = scheduledJobsCount
         self.pausedJobsCount = pausedJobsCount
@@ -194,6 +210,23 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
 
     var isReady: Bool {
         !needsAttention && !isWorking
+    }
+
+    var isQwen: Bool {
+        let h = harness.lowercased()
+        return h == "qwen" || h == "qwen4" || h == "qwen-claude"
+    }
+
+    var relativeActivityLabel: String? {
+        if isWorking { return "active now" }
+        guard activeAt > 0 else { return nil }
+        let s = max(0, Date().timeIntervalSince1970 - activeAt)
+        if s < 75 { return "active now" }
+        let m = Int((s / 60).rounded())
+        if m < 60 { return "\(m)m ago" }
+        let h = Int((Double(m) / 60).rounded())
+        if h < 48 { return "\(h)h ago" }
+        return "\(Int((Double(h) / 24).rounded()))d ago"
     }
 
     var isEmptyTab: Bool {
@@ -353,6 +386,102 @@ enum TabSort: String, CaseIterable, Identifiable {
     case project = "Project"
 
     var id: String { rawValue }
+}
+
+enum WorkingTimeframe: String, CaseIterable, Identifiable {
+    case now = "Now"
+    case m15 = "15m"
+    case h3 = "3h"
+    case h6 = "6h"
+    case h24 = "24h"
+    case d3 = "3d"
+    case d7 = "7d"
+    case d30 = "30d"
+    case custom = "Custom"
+
+    var id: String { rawValue }
+
+    func windowSeconds(customValue: Int, customUnit: CustomTimeUnit) -> TimeInterval {
+        switch self {
+        case .now: return 0
+        case .m15: return 15 * 60
+        case .h3: return 3 * 3600
+        case .h6: return 6 * 3600
+        case .h24: return 24 * 3600
+        case .d3: return 3 * 86400
+        case .d7: return 7 * 86400
+        case .d30: return 30 * 86400
+        case .custom: return TimeInterval(max(1, customValue)) * customUnit.seconds
+        }
+    }
+
+    func chipLabel(customValue: Int, customUnit: CustomTimeUnit) -> String {
+        if self == .custom {
+            return "\(max(1, customValue))\(customUnit.short)"
+        }
+        return rawValue
+    }
+}
+
+enum CustomTimeUnit: String, CaseIterable, Identifiable {
+    case minutes = "min"
+    case hours = "hours"
+    case days = "days"
+
+    var id: String { rawValue }
+
+    var short: String {
+        switch self {
+        case .minutes: return "m"
+        case .hours: return "h"
+        case .days: return "d"
+        }
+    }
+
+    var seconds: TimeInterval {
+        switch self {
+        case .minutes: return 60
+        case .hours: return 3600
+        case .days: return 86400
+        }
+    }
+}
+
+struct Qwen4OptionsStatus: Equatable {
+    var serverRunning: Bool
+    var activeModel: String
+    var loopDepth: Int          // 1 (Off), 2 (T=2), 3 (T=3)
+    var activeLoopDepth: Int
+    var loopCdOmega: Double     // 0.0 or 0.15
+    var loopAdapterInstalled: Bool
+    var mtpEnabled: Bool
+    var turboquantKvEnabled: Bool
+    var pleSsdOffload: Bool
+    var memoryGuardTier: String // safe | balanced | aggressive
+    var restartNeeded: Bool
+
+    var loopBadge: String {
+        if restartNeeded { return "Reload oMLX" }
+        if loopDepth > 1 {
+            let d = activeLoopDepth > 1 ? activeLoopDepth : loopDepth
+            return loopCdOmega > 0.001 ? "T=\(d)+CD" : "T=\(d)"
+        }
+        return "T=1"
+    }
+
+    static let demo = Qwen4OptionsStatus(
+        serverRunning: true,
+        activeModel: "Qwen4-35B-A3B-oQ6e-mtp",
+        loopDepth: 2,
+        activeLoopDepth: 2,
+        loopCdOmega: 0.15,
+        loopAdapterInstalled: true,
+        mtpEnabled: true,
+        turboquantKvEnabled: true,
+        pleSsdOffload: false,
+        memoryGuardTier: "balanced",
+        restartNeeded: false
+    )
 }
 
 enum DemoDataset {

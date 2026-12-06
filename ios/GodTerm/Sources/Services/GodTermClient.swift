@@ -32,6 +32,8 @@ final class GodTermClient: ObservableObject {
     @Published var toastMessage: String?
     @Published var selectedMainTab: Int = 0
     @Published var activeCookies: [HTTPCookie] = []
+    @Published var qwen4Options: Qwen4OptionsStatus?
+    @Published var qwen4Busy: Bool = false
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
@@ -649,6 +651,12 @@ final class GodTermClient: ObservableObject {
                 let model = t["model"] as? String ?? ""
                 let gitWarn = t["git_warn"] as? String ?? ""
                 let queuedPrompts = (t["queued_prompts"] as? NSNumber)?.intValue ?? 0
+                let queueItems: [QueuedPromptItem] = (t["queue"] as? [[String: Any]] ?? []).compactMap { q in
+                    guard let qid = (q["id"] as? NSNumber)?.intValue,
+                          let qtext = q["text"] as? String else { return nil }
+                    let age = (q["age_s"] as? NSNumber)?.intValue ?? 0
+                    return QueuedPromptItem(id: qid, text: qtext, ageSeconds: age)
+                }
                 let loopsCount = (t["loops"] as? NSNumber)?.intValue ?? loopsByTabId[id] ?? 0
                 let sessionId = t["session_id"] as? String
 
@@ -692,7 +700,8 @@ final class GodTermClient: ObservableObject {
                     gitFacts: gitFacts,
                     gitWarn: gitWarn,
                     positionIndex: posIndex,
-                    queuedPrompts: queuedPrompts,
+                    queuedPrompts: max(queuedPrompts, queueItems.count),
+                    queue: queueItems,
                     loopsCount: loopsCount,
                     scheduledJobsCount: liveJobsByTabName[name] ?? 0,
                     pausedJobsCount: pausedJobsByTabName[name] ?? 0,
@@ -746,6 +755,75 @@ final class GodTermClient: ObservableObject {
         }
     }
 
+    // MARK: - Qwen4 / Local MLX Options
+
+    func fetchQwen4Options() async {
+        if isDemo {
+            if qwen4Options == nil { qwen4Options = .demo }
+            return
+        }
+        let res = await callTool("qwen4_status", args: [:], timeoutSeconds: 15)
+        parseQwen4Status(res)
+    }
+
+    func updateQwen4Options(_ args: [String: Any], label: String? = nil) async {
+        if isDemo {
+            var cur = qwen4Options ?? .demo
+            if let d = args["loop_depth"] as? Int {
+                cur.loopDepth = d
+                cur.restartNeeded = (d != cur.activeLoopDepth)
+            }
+            if let o = args["loop_cd_omega"] as? Double { cur.loopCdOmega = o }
+            if let b = args["mtp_enabled"] as? Bool { cur.mtpEnabled = b; cur.restartNeeded = true }
+            if let b = args["turboquant_kv_enabled"] as? Bool { cur.turboquantKvEnabled = b; cur.restartNeeded = true }
+            if let b = args["ple_ssd_offload"] as? Bool { cur.pleSsdOffload = b; cur.restartNeeded = true }
+            if let t = args["memory_guard_tier"] as? String { cur.memoryGuardTier = t; cur.restartNeeded = true }
+            if args["restart_server"] as? Bool == true {
+                cur.activeLoopDepth = cur.loopDepth
+                cur.restartNeeded = false
+                showToast("oMLX server reloaded")
+            } else {
+                showToast(label ?? "Qwen4 options saved")
+            }
+            qwen4Options = cur
+            return
+        }
+        qwen4Busy = true
+        defer { qwen4Busy = false }
+        let res = await callTool("qwen4_set_options", args: args, timeoutSeconds: 60)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        parseQwen4Status(res)
+        if args["restart_server"] as? Bool == true {
+            showToast("oMLX server reloaded")
+        } else if qwen4Options?.restartNeeded == true {
+            showToast("Saved — tap Reload oMLX to apply")
+        } else {
+            showToast(label ?? "Qwen4 options updated")
+        }
+    }
+
+    private func parseQwen4Status(_ raw: [String: Any]) {
+        let payload = (raw["result"] as? [String: Any]) ?? raw
+        guard let opts = payload["options"] as? [String: Any] else { return }
+        let srv = payload["server"] as? [String: Any] ?? [:]
+        qwen4Options = Qwen4OptionsStatus(
+            serverRunning: (srv["running"] as? Bool) ?? false,
+            activeModel: (srv["active_model"] as? String) ?? "Qwen4-35B-A3B-oQ6e-mtp",
+            loopDepth: (opts["loop_depth"] as? Int) ?? 1,
+            activeLoopDepth: (opts["active_loop_depth"] as? Int) ?? 1,
+            loopCdOmega: (opts["loop_cd_omega"] as? Double) ?? 0.0,
+            loopAdapterInstalled: (opts["loop_adapter_installed"] as? Bool) ?? false,
+            mtpEnabled: (opts["mtp_enabled"] as? Bool) ?? true,
+            turboquantKvEnabled: (opts["turboquant_kv_enabled"] as? Bool) ?? false,
+            pleSsdOffload: (opts["ple_ssd_offload"] as? Bool) ?? false,
+            memoryGuardTier: (opts["memory_guard_tier"] as? String) ?? "balanced",
+            restartNeeded: (opts["restart_needed"] as? Bool) ?? false
+        )
+    }
+
     // MARK: - Transcripts & Prompt Delivery
 
     func fetchTranscript(for tab: GodTermTab) async {
@@ -774,16 +852,32 @@ final class GodTermClient: ObservableObject {
 
     /// Dispatches a locally-composed prompt atomically via GodTerm's real `send_prompt` tool (zero local typing lag).
     @discardableResult
-    func sendPrompt(to tab: GodTermTab, text: String, imagePaths: [String] = []) async -> Bool {
+    func sendPrompt(
+        to tab: GodTermTab,
+        text: String,
+        imagePaths: [String] = [],
+        mode explicitMode: PromptDeliveryMode? = nil
+    ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !imagePaths.isEmpty else { return false }
+        let mode: PromptDeliveryMode = explicitMode ?? (tab.isWorking ? .queue : .auto)
         Haptics.medium()
 
         if isDemo {
+            if mode == .queue {
+                if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                    let nextId = (tabs[idx].queue.map(\.id).max() ?? 0) + 1
+                    tabs[idx].queue.append(QueuedPromptItem(id: nextId, text: trimmed, ageSeconds: 0))
+                    tabs[idx].queuedPrompts = tabs[idx].queue.count
+                }
+                showToast("Queued behind current work")
+                return true
+            }
             let existing = transcripts[tab.id] ?? []
             let turnId = "\(tab.id)-\(existing.count + 1)"
             let imgNote = imagePaths.isEmpty ? "" : " (with \(imagePaths.count) attached image\(imagePaths.count == 1 ? "" : "s"))"
-            let reply = "Received instantaneously via GodTerm's zero-lag composer\(imgNote)! In a live Mac session, this dispatches atomically to \(GodTermTheme.harnessDisplayName(tab.harness)) in `\(tab.folder)` without per-keystroke network latency."
+            let modeTag = mode == .now ? " (sent immediately)" : (mode == .interrupt ? " (interrupted & sent)" : "")
+            let reply = "Received instantaneously via GodTerm's zero-lag composer\(modeTag)\(imgNote)! In a live Mac session, this dispatches atomically to \(GodTermTheme.harnessDisplayName(tab.harness)) in `\(tab.folder)` without per-keystroke network latency."
             transcripts[tab.id] = existing + [
                 TranscriptTurn(id: turnId, user: trimmed.isEmpty ? "[Attached image]" : trimmed, assistant: reply, tools: ["read_file", "edit_file"])
             ]
@@ -791,29 +885,75 @@ final class GodTermClient: ObservableObject {
                 tabs[idx].preview = reply
                 tabs[idx].activeAt = Date().timeIntervalSince1970
             }
-            showToast("Sent atomically to \(tab.name)")
+            showToast(mode == .now ? "Sent now to \(tab.name)" : (mode == .interrupt ? "Interrupted & sent now" : "Sent atomically to \(tab.name)"))
             return true
+        }
+
+        // Optimistically display newly queued message immediately in Chat mode until next state sync
+        let optimisticId = -Int(Date().timeIntervalSince1970 * 1000)
+        if mode == .queue, !trimmed.isEmpty, let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+            tabs[idx].queue.append(QueuedPromptItem(id: optimisticId, text: trimmed, ageSeconds: 0))
+            tabs[idx].queuedPrompts = tabs[idx].queue.count
         }
 
         var args: [String: Any] = [
             "tab": tab.id,
             "text": trimmed,
-            "mode": tab.isWorking ? "queue" : "auto",
+            "mode": mode.rawValue,
         ]
         if !imagePaths.isEmpty {
             args["images"] = imagePaths
         }
         let resp = await callTool("send_prompt", args: args, timeoutSeconds: 30)
-        if let err = resp["error"] as? String, !err.isEmpty {
-            showToast(err)
+        let errStr = (resp["error"] as? String) ?? ((resp["result"] as? [String: Any])?["error"] as? String) ?? ""
+
+        // Clean fallback for older Mac servers that don't support mode="now"/"interrupt" yet
+        if (mode == .now || mode == .interrupt) && errStr.localizedCaseInsensitiveContains("mode must be") {
+            if mode == .interrupt {
+                sendRawKey(to: tab, sequence: "\u{1b}")
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            let payload = imagePaths.isEmpty ? trimmed : ([trimmed] + imagePaths).filter { !$0.isEmpty }.joined(separator: "\n")
+            sendRawKey(to: tab, sequence: "\u{1b}[200~\(payload)\u{1b}[201~")
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            sendRawKey(to: tab, sequence: "\r")
+            if mode == .now && tab.harness.lowercased() == "antigravity" && tab.isWorking {
+                try? await Task.sleep(nanoseconds: 160_000_000)
+                sendRawKey(to: tab, sequence: "\u{1b}m")
+            }
+            showToast(mode == .interrupt ? "Interrupted & sent now" : "Sent now")
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await self?.fetchTranscript(for: tab)
+            }
+            return true
+        }
+
+        if !errStr.isEmpty {
+            if mode == .queue, let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].queue.removeAll { $0.id == optimisticId }
+                tabs[idx].queuedPrompts = tabs[idx].queue.count
+            }
+            showToast(errStr)
             return false
         }
         if resp["ok"] as? Bool == false {
+            if mode == .queue, let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].queue.removeAll { $0.id == optimisticId }
+                tabs[idx].queuedPrompts = tabs[idx].queue.count
+            }
             showToast("Could not deliver prompt")
             return false
         }
-        if tab.isWorking {
+        switch mode {
+        case .queue:
             showToast("Queued behind current work")
+        case .now:
+            showToast("Sending now")
+        case .interrupt:
+            showToast("Interrupting & sending now")
+        case .auto:
+            break
         }
         // Auto-refresh transcript 1s after sending
         Task { [weak self] in
@@ -821,6 +961,40 @@ final class GodTermClient: ObservableObject {
             await self?.fetchTranscript(for: tab)
         }
         return true
+    }
+
+    func manageQueue(op: String, id: Int, tab: GodTermTab, text: String? = nil, delta: Int? = nil) async {
+        Haptics.light()
+        if isDemo || id < 0 {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                if op == "remove" || op == "send_now" || op == "interrupt_send" {
+                    tabs[idx].queue.removeAll { $0.id == id }
+                    tabs[idx].queuedPrompts = tabs[idx].queue.count
+                }
+            }
+            showToast(op == "send_now" ? "Sending now" : (op == "interrupt_send" ? "Interrupting & sending now" : "Updated queue"))
+            return
+        }
+        var args: [String: Any] = ["op": op, "id": id]
+        if let text { args["text"] = text }
+        if let delta { args["delta"] = delta }
+        let resp = await callTool("manage_queue", args: args, timeoutSeconds: 15)
+        let errStr = (resp["error"] as? String) ?? ((resp["result"] as? [String: Any])?["error"] as? String) ?? ""
+        if !errStr.isEmpty {
+            showToast(errStr)
+            return
+        }
+        if let say = (resp["result"] as? [String: Any])?["say"] as? String, !say.isEmpty {
+            showToast(say)
+        } else {
+            showToast(op == "send_now" ? "Sending now" : (op == "remove" ? "Removed from queue" : "Updated queue"))
+        }
+    }
+
+    func sendAntigravityImmediate(to tab: GodTermTab) {
+        Haptics.medium()
+        sendRawKey(to: tab, sequence: "\u{1b}m")
+        showToast("Sent Alt+M (send immediately)")
     }
 
     func sendRawKey(to tab: GodTermTab, sequence: String) {

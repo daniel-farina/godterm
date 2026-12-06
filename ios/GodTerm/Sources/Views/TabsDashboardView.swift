@@ -4,6 +4,10 @@ struct TabsDashboardView: View {
     @EnvironmentObject private var client: GodTermClient
     @State private var searchText = ""
     @State private var selectedFilter: TabFilter = .all
+    @State private var workingTimeframe: WorkingTimeframe = .now
+    @State private var customTimeValue: Int = 2
+    @State private var customTimeUnit: CustomTimeUnit = .hours
+    @State private var showCustomTimePicker = false
     @State private var selectedHarness: String? = nil
     @State private var grouping: TabGrouping = .account
     @State private var sortOrder: TabSort = .tabOrder
@@ -56,7 +60,15 @@ struct TabsDashboardView: View {
             switch selectedFilter {
             case .all: break
             case .needsYou: if !tab.needsAttention { return false }
-            case .working: if !tab.isWorking { return false }
+            case .working:
+                let secs = workingTimeframe.windowSeconds(customValue: customTimeValue, customUnit: customTimeUnit)
+                if secs <= 0 {
+                    if !tab.isWorking { return false }
+                } else if !tab.isWorking {
+                    if tab.state.lowercased() == "not started" { return false }
+                    let now = Date().timeIntervalSince1970
+                    if tab.activeAt <= 0 || (now - tab.activeAt) > secs { return false }
+                }
             case .ready: if !tab.isReady { return false }
             case .pinned: if !tab.pinned { return false }
             }
@@ -170,6 +182,11 @@ struct TabsDashboardView: View {
 
                     filterStrip
 
+                    if selectedFilter == .working {
+                        workingTimeframeStrip
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
                     if filteredTabs.isEmpty {
                         emptyState
                     } else {
@@ -207,7 +224,8 @@ struct TabsDashboardView: View {
                 .padding(.bottom, 28)
             }
             .background(GodTermTheme.bg.ignoresSafeArea())
-            .navigationTitle(client.activeHost?.name ?? "GodTerm")
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "Filter tabs, repos, models, or branches")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -485,17 +503,107 @@ struct TabsDashboardView: View {
                     let active = selectedFilter == filter
                     Button {
                         Haptics.light()
-                        selectedFilter = filter
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectedFilter = filter
+                            if filter != .working { showCustomTimePicker = false }
+                        }
                     } label: {
                         Text(filter.rawValue)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(active ? GodTermTheme.bg : GodTermTheme.fg)
-                            .padding(.horizontal, 12)
+                            .foregroundStyle(active ? .white : GodTermTheme.dim)
+                            .padding(.horizontal, 13)
                             .padding(.vertical, 7)
-                            .background(active ? GodTermTheme.sage : GodTermTheme.surface, in: Capsule())
-                            .overlay(Capsule().stroke(active ? Color.clear : GodTermTheme.border, lineWidth: 1))
+                            .background(active ? GodTermTheme.surfaceElevated : GodTermTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(active ? GodTermTheme.orbGlow.opacity(0.65) : GodTermTheme.border, lineWidth: 1))
                     }
                 }
+            }
+        }
+    }
+
+    private var workingTimeframeStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(WorkingTimeframe.allCases) { tf in
+                        let isCustom = tf == .custom
+                        let active = workingTimeframe == tf || (isCustom && showCustomTimePicker)
+                        let label = isCustom
+                            ? (workingTimeframe == .custom ? tf.chipLabel(customValue: customTimeValue, customUnit: customTimeUnit) : "Custom")
+                            : tf.rawValue
+                        Button {
+                            Haptics.light()
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                if isCustom {
+                                    showCustomTimePicker.toggle()
+                                } else {
+                                    workingTimeframe = tf
+                                    showCustomTimePicker = false
+                                }
+                            }
+                        } label: {
+                            Text(label)
+                                .font(.caption2.weight(active ? .bold : .medium))
+                                .foregroundStyle(active ? .white : GodTermTheme.dim)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    active ? GodTermTheme.orbFill : GodTermTheme.surface,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(
+                                        active ? GodTermTheme.orbGlow.opacity(0.7) : GodTermTheme.border,
+                                        style: isCustom && !active
+                                            ? StrokeStyle(lineWidth: 1, dash: [3, 2])
+                                            : StrokeStyle(lineWidth: 1)
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if showCustomTimePicker {
+                HStack(spacing: 8) {
+                    Text("Last")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(GodTermTheme.dim)
+
+                    Stepper(value: $customTimeValue, in: 1...365) {
+                        Text("\(customTimeValue)")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .frame(minWidth: 28, alignment: .trailing)
+                    }
+                    .fixedSize()
+
+                    Picker("Unit", selection: $customTimeUnit) {
+                        ForEach(CustomTimeUnit.allCases) { u in
+                            Text(u.rawValue).tag(u)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 165)
+
+                    Button("Apply") {
+                        Haptics.light()
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            workingTimeframe = .custom
+                            showCustomTimePicker = false
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(GodTermTheme.orbGlow, in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
             }
         }
     }

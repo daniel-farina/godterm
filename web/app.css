@@ -297,7 +297,15 @@ body:not(.touch) .row:hover .ar,body:not(.touch) .row.on .ar,body:not(.touch) .r
 #mcomp-ta{flex:1;min-width:0;min-height:36px;max-height:110px;padding:8px 11px;border:1px solid var(--line);border-radius:18px;background:var(--bg);color:var(--text);font:inherit;font-size:16px;line-height:1.3;resize:none;outline:none}
 #mcomp-ta:focus{border-color:var(--accent)}
 #mcomp-img{flex:none;width:36px;height:36px}
-#mcomp-send{flex:none;height:36px;min-width:56px;padding:0 13px;border:0;border-radius:18px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:14.5px;touch-action:manipulation}
+#mcomp-send{position:relative;flex:none;height:36px;min-width:56px;padding:0 13px;border:0;border-radius:18px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:14.5px;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#mcomp-send.is-busy::after,.rdr-send.is-busy::after{content:'';position:absolute;top:-2px;right:-2px;width:9px;height:9px;border-radius:50%;background:var(--warn,#e5b567);border:2px solid var(--panel,#111)}
+.rdr-send{position:relative}
+.send-pop{position:fixed;z-index:900;min-width:205px;padding:6px;border-radius:14px;background:var(--panel2,#18181b);border:1px solid var(--line,rgba(255,255,255,.12));box-shadow:0 14px 36px rgba(0,0,0,.55);display:flex;flex-direction:column;gap:3px}
+.send-pop button{display:flex;align-items:center;gap:9px;width:100%;padding:9px 11px;border:0;border-radius:9px;background:transparent;color:var(--text,#f4f4f6);font:inherit;font-size:14px;font-weight:500;text-align:left;cursor:pointer}
+.send-pop button:hover,.send-pop button:active{background:rgba(255,255,255,.08)}
+.send-pop button small{display:block;font-size:11.5px;font-weight:400;color:var(--dim,#9ca3af)}
+.send-pop .sp-ic{width:18px;text-align:center;flex:none;font-size:14px}
+#mcomp:not([hidden]) ~ #keyrow #b-ksend{display:none!important}
 
 #keyrow{display:none;flex:none;align-items:stretch;padding:0 4px var(--sab) 0;background:var(--panel);border-top:1px solid var(--line)}
 .touch #keyrow{display:flex}

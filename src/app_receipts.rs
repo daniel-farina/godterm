@@ -116,7 +116,10 @@ impl Delivery {
         match &self.rc.receipt {
             Receipt::Pending => match self.stage {
                 Stage::Queued => "queued",
-                Stage::Pasted(_) | Stage::Submitted { .. } => "sending",
+                Stage::Interrupting(_)
+                | Stage::Pasted(_)
+                | Stage::AltM(_)
+                | Stage::Submitted { .. } => "sending",
                 Stage::Delivered | Stage::Failed(_) => "sent",
             },
             Receipt::Received => "received",

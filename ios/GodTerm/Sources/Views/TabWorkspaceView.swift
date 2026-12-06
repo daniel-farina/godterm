@@ -26,6 +26,9 @@ struct TabWorkspaceView: View {
     @State private var isDictatingHere = false
 
     @State private var showGitSheet = false
+    @State private var showQwenOptionsSheet = false
+    @State private var showQuickKeys = false
+    @State private var showPhotoPicker = false
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
     @State private var showForceArchiveAlert = false
@@ -61,7 +64,7 @@ struct TabWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let tab {
-                modeHeader(tab: tab)
+                floatingGlassHeader(tab: tab)
 
                 if mode == .chat {
                     chatStreamView(tab: tab)
@@ -74,111 +77,16 @@ struct TabWorkspaceView: View {
             }
         }
         .background(GodTermTheme.bg.ignoresSafeArea())
-        .navigationTitle(tab?.name ?? "Tab")
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if mode == .terminal {
-                    Button {
-                        Haptics.light()
-                        toggleShellNonce &+= 1
-                    } label: {
-                        Image(systemName: "terminal")
-                            .foregroundStyle(GodTermTheme.fg)
-                    }
-                    .accessibilityLabel("Toggle Shared Shell")
-
-                    Button {
-                        Haptics.light()
-                        scrollBottomNonce &+= 1
-                    } label: {
-                        Image(systemName: "arrow.down.to.line.compact")
-                            .foregroundStyle(GodTermTheme.sand)
-                    }
-                    .accessibilityLabel("Scroll to Bottom")
-                }
-
-                if let tab, tab.isWorking {
-                    Button {
-                        Task { await client.interruptTab(tab) }
-                    } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .foregroundStyle(GodTermTheme.coral)
-                    }
-                    .accessibilityLabel("Interrupt Agent")
-                }
-
-                Menu {
-                    if let tab {
-                        Button {
-                            Task { await reloadTranscript() }
-                        } label: {
-                            Label("Refresh Transcript", systemImage: "arrow.clockwise")
-                        }
-
-                        Button {
-                            showGitSheet = true
-                        } label: {
-                            Label("Git Status & Changes", systemImage: "arrow.triangle.branch")
-                        }
-
-                        Button {
-                            Task { await client.togglePin(tab: tab) }
-                        } label: {
-                            Label(tab.pinned ? "Unpin Tab" : "Pin Tab", systemImage: tab.pinned ? "pin.slash" : "pin")
-                        }
-
-                        Button {
-                            renameDraft = tab.name
-                            showRenameAlert = true
-                        } label: {
-                            Label("Rename Tab", systemImage: "pencil")
-                        }
-
-                        if tab.isWorking {
-                            Button {
-                                Task { await client.interruptTab(tab) }
-                            } label: {
-                                Label("Interrupt (Esc)", systemImage: "stop.circle")
-                            }
-                        }
-
-                        Divider()
-
-                        Button(role: .destructive) {
-                            Task {
-                                let res = await client.archiveTab(tab, force: false)
-                                if res.needsForce {
-                                    forceArchiveReason = res.error ?? "This tab is working. Archiving stops what it is doing."
-                                    showForceArchiveAlert = true
-                                } else if res.ok {
-                                    dismiss()
-                                }
-                            }
-                        } label: {
-                            Label("Archive Tab", systemImage: "archivebox")
-                        }
-
-                        Button(role: .destructive) {
-                            Task {
-                                await client.closeTab(tab)
-                                dismiss()
-                            }
-                        } label: {
-                            Label("Close Tab", systemImage: "xmark.circle")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .foregroundStyle(GodTermTheme.fg)
-                }
-            }
-        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
         .sheet(isPresented: $showGitSheet) {
             if let tab {
                 GitStatusSheet(tab: tab)
             }
+        }
+        .sheet(isPresented: $showQwenOptionsSheet) {
+            Qwen4OptionsSheet()
         }
         .alert("Rename Tab", isPresented: $showRenameAlert) {
             TextField("Tab name", text: $renameDraft)
@@ -215,6 +123,9 @@ struct TabWorkspaceView: View {
                 }
             }
             loadDraft()
+            if tab?.isQwen == true && client.qwen4Options == nil {
+                Task { await client.fetchQwen4Options() }
+            }
             guard mode == .chat else { return }
             await reloadTranscript(showSpinner: turns.isEmpty)
             // Live auto-refresh loop: 2.5s when working/approval, 6s when idle
@@ -244,59 +155,217 @@ struct TabWorkspaceView: View {
         }
     }
 
-    private func modeHeader(tab: GodTermTab) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                HarnessBadgeView(harness: tab.harness, boxSize: 24, cornerRadius: 6)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tab.folder)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(GodTermTheme.dim)
-                        .lineLimit(1)
-
-                    if let git = tab.gitFacts {
-                        Button {
-                            Haptics.light()
-                            showGitSheet = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.branch")
-                                    .font(.system(size: 9))
-                                Text(git.branch)
-                                    .lineLimit(1)
-                                if git.dirty > 0 {
-                                    Text("+\(git.dirty)")
-                                        .foregroundStyle(GodTermTheme.sand)
-                                }
-                                if git.unpushed > 0 {
-                                    Text("↑\(git.unpushed)")
-                                        .foregroundStyle(GodTermTheme.sage)
-                                }
-                            }
-                            .font(.caption2.monospacedDigit().weight(.medium))
-                            .foregroundStyle(GodTermTheme.slate)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                Picker("Mode", selection: $mode) {
-                    ForEach(WorkspaceMode.allCases, id: \.self) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 158)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(GodTermTheme.surface)
-
-            Divider().overlay(GodTermTheme.border)
+    private func shortModelSubtitle(for tab: GodTermTab) -> String {
+        if tab.isQwen, let opts = client.qwen4Options {
+            return opts.loopDepth > 1 ? "Qwen4 \(opts.loopBadge)" : "Qwen4"
         }
+        let m = tab.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !m.isEmpty {
+            return m
+                .replacingOccurrences(of: "claude-", with: "")
+                .replacingOccurrences(of: "Qwen4-35B-A3B-", with: "Qwen4 ")
+        }
+        return GodTermTheme.harnessDisplayName(tab.harness)
+    }
+
+    private func floatingGlassHeader(tab: GodTermTab) -> some View {
+        HStack(spacing: 12) {
+            // Left circular Liquid-Glass back button (matching Gemini iOS top-left pill)
+            Button {
+                Haptics.light()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GodTermTheme.fg)
+                    .frame(width: 42, height: 42)
+                    .background(GodTermTheme.glassFill, in: Circle())
+                    .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back to Tabs")
+
+            // Center-left: Tab title + muted model/harness dropdown
+            Menu {
+                Section("View Mode") {
+                    Button {
+                        Haptics.light()
+                        mode = .chat
+                    } label: {
+                        Label("Reader Chat", systemImage: mode == .chat ? "checkmark" : "bubble.left")
+                    }
+                    Button {
+                        Haptics.light()
+                        mode = .terminal
+                    } label: {
+                        Label("Live Terminal", systemImage: mode == .terminal ? "checkmark" : "terminal")
+                    }
+                }
+
+                if tab.isQwen {
+                    Section("Local MLX / oMLX") {
+                        Button {
+                            showQwenOptionsSheet = true
+                        } label: {
+                            Label("Qwen4 Options (\(client.qwen4Options?.loopBadge ?? "T=1"))", systemImage: "cpu")
+                        }
+                    }
+                }
+
+                Section(tab.folder) {
+                    Button {
+                        showGitSheet = true
+                    } label: {
+                        Label(
+                            tab.gitFacts.map { "Git: \($0.branch)\($0.dirty > 0 ? " (+\($0.dirty))" : "")" } ?? "Git Status",
+                            systemImage: "arrow.triangle.branch"
+                        )
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(tab.name)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .lineLimit(1)
+                    Text(shortModelSubtitle(for: tab))
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(tab.isQwen && (client.qwen4Options?.loopDepth ?? 1) > 1 ? GodTermTheme.mauve : GodTermTheme.dim)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(GodTermTheme.dim)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            // Right fused 2-icon Liquid-Glass capsule (Terminal/Chat switch + More menu)
+            HStack(spacing: 0) {
+                if mode == .terminal {
+                    Button {
+                        Haptics.light()
+                        toggleShellNonce &+= 1
+                    } label: {
+                        Image(systemName: "rectangle.bottomhalf.inset.filled")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .frame(width: 44, height: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Toggle Shared Shell")
+                } else {
+                    Button {
+                        Haptics.light()
+                        mode = .terminal
+                    } label: {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .frame(width: 44, height: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Switch to Live Terminal")
+                }
+
+                Menu {
+                    Button {
+                        Haptics.light()
+                        mode = (mode == .chat ? .terminal : .chat)
+                    } label: {
+                        Label(mode == .chat ? "Open Live Terminal" : "Back to Clean Chat", systemImage: mode == .chat ? "terminal" : "bubble.left")
+                    }
+
+                    if mode == .terminal {
+                        Button {
+                            scrollBottomNonce &+= 1
+                        } label: {
+                            Label("Scroll to Bottom", systemImage: "arrow.down.to.line.compact")
+                        }
+                    }
+
+                    if tab.isQwen {
+                        Button {
+                            showQwenOptionsSheet = true
+                        } label: {
+                            Label("Qwen4 MLX Options", systemImage: "cpu")
+                        }
+                    }
+
+                    Button {
+                        Task { await reloadTranscript() }
+                    } label: {
+                        Label("Refresh Transcript", systemImage: "arrow.clockwise")
+                    }
+
+                    Button {
+                        showGitSheet = true
+                    } label: {
+                        Label("Git Status & Changes", systemImage: "arrow.triangle.branch")
+                    }
+
+                    Button {
+                        Task { await client.togglePin(tab: tab) }
+                    } label: {
+                        Label(tab.pinned ? "Unpin Tab" : "Pin Tab", systemImage: tab.pinned ? "pin.slash" : "pin")
+                    }
+
+                    Button {
+                        renameDraft = tab.name
+                        showRenameAlert = true
+                    } label: {
+                        Label("Rename Tab", systemImage: "pencil")
+                    }
+
+                    if tab.isWorking {
+                        Button {
+                            Task { await client.interruptTab(tab) }
+                        } label: {
+                            Label("Interrupt (Esc)", systemImage: "stop.circle")
+                        }
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        Task {
+                            let res = await client.archiveTab(tab, force: false)
+                            if res.needsForce {
+                                forceArchiveReason = res.error ?? "This tab is working. Archiving stops what it is doing."
+                                showForceArchiveAlert = true
+                            } else if res.ok {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Label("Archive Tab", systemImage: "archivebox")
+                    }
+
+                    Button(role: .destructive) {
+                        Task {
+                            await client.closeTab(tab)
+                            dismiss()
+                        }
+                    } label: {
+                        Label("Close Tab", systemImage: "xmark.circle")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .frame(width: 44, height: 42)
+                }
+                .buttonStyle(.plain)
+            }
+            .background(GodTermTheme.glassFill, in: Capsule())
+            .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .background(GodTermTheme.bg)
     }
 
     private func chatStreamView(tab: GodTermTab) -> some View {
@@ -348,7 +417,15 @@ struct TabWorkspaceView: View {
                         }
                     } else {
                         ForEach(turns) { turn in
-                            TurnView(turn: turn, harness: tab.harness)
+                            TurnView(
+                                turn: turn,
+                                harness: tab.harness,
+                                onSpeak: { text in voice.speak(text) },
+                                onOpenTerminal: {
+                                    Haptics.light()
+                                    mode = .terminal
+                                }
+                            )
                         }
                     }
 
@@ -376,11 +453,12 @@ struct TabWorkspaceView: View {
                     }
 
                     Color.clear
-                        .frame(height: 1)
+                        .frame(height: 12)
                         .id("bottom")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 14)
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
             }
             .onChange(of: turns.count) { _, _ in
                 withAnimation {
@@ -443,59 +521,52 @@ $ git status -sb
     }
 
     private func zeroLagComposerBar(tab: GodTermTab) -> some View {
-        VStack(spacing: 0) {
-            Divider().overlay(GodTermTheme.border)
-
-            // Quick terminal keys bar
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    quickKeyButton("Esc", sequence: "\u{1b}", tab: tab)
-                    quickKeyButton("Tab", sequence: "\t", tab: tab)
-                    quickKeyButton("Ctrl+C", sequence: "\u{03}", tab: tab, tint: GodTermTheme.coral)
-                    quickKeyButton("↑", sequence: "\u{1b}[A", tab: tab)
-                    quickKeyButton("↓", sequence: "\u{1b}[B", tab: tab)
-                    quickKeyButton("Enter", sequence: "\r", tab: tab)
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 4) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 9))
-                        Text("0ms local")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(GodTermTheme.sage.opacity(0.9))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(GodTermTheme.sage.opacity(0.10), in: Capsule())
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+        VStack(spacing: 8) {
+            // Visible Queued Messages Tray in Chat Mode (with Send now, Move up, Interrupt & Send, Remove)
+            if !tab.queue.isEmpty {
+                queuedMessagesTray(tab: tab)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
-            .background(GodTermTheme.surface.opacity(0.85))
+
+            // Optional collapsible quick terminal keys strip
+            if showQuickKeys {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        quickKeyButton("Esc", sequence: "\u{1b}", tab: tab)
+                        quickKeyButton("Tab", sequence: "\t", tab: tab)
+                        quickKeyButton("Ctrl+C", sequence: "\u{03}", tab: tab, tint: GodTermTheme.coral)
+                        quickKeyButton("↑", sequence: "\u{1b}[A", tab: tab)
+                        quickKeyButton("↓", sequence: "\u{1b}[B", tab: tab)
+                        quickKeyButton("Enter", sequence: "\r", tab: tab)
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
 
             // Voice dictation live status strip
             if isDictatingHere && voice.isListening {
                 HStack(spacing: 8) {
-                    AudioLevelBars(level: voice.audioLevel, color: GodTermTheme.coral)
-                    Text("Listening — speaking directly into draft…")
-                        .font(.caption2.weight(.medium))
+                    AudioLevelBars(level: voice.audioLevel, color: GodTermTheme.orbGlow)
+                    Text("Listening…")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(GodTermTheme.fg)
-                        .lineLimit(1)
                     Spacer()
                     Button("Done") {
                         voice.stopListening(commit: true)
                         isDictatingHere = false
                     }
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(GodTermTheme.bg)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(GodTermTheme.sage, in: Capsule())
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4)
+                    .background(GodTermTheme.orbGlow, in: Capsule())
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(GodTermTheme.coral.opacity(0.12))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(GodTermTheme.glassFill, in: Capsule())
+                .overlay(Capsule().stroke(GodTermTheme.orbGlow.opacity(0.45), lineWidth: 1))
+                .padding(.horizontal, 14)
             } else if let voiceErr = voice.errorMessage, !voiceErr.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "mic.slash.fill")
@@ -514,9 +585,7 @@ $ git status -sb
                             .foregroundStyle(GodTermTheme.faint)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(GodTermTheme.sand.opacity(0.10))
+                .padding(.horizontal, 16)
             }
 
             // Attached image chips strip
@@ -528,9 +597,9 @@ $ git status -sb
                                 Image(uiImage: att.thumbnail)
                                     .resizable()
                                     .scaledToFill()
-                                    .frame(width: 52, height: 52)
-                                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(GodTermTheme.border, lineWidth: 1))
+                                    .frame(width: 50, height: 50)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
 
                                 Button {
                                     attachments.removeAll { $0.id == att.id }
@@ -544,80 +613,208 @@ $ git status -sb
                         }
                         if isUploadingImage {
                             HStack(spacing: 6) {
-                                ProgressView().scaleEffect(0.75).tint(GodTermTheme.sage)
+                                ProgressView().scaleEffect(0.75).tint(GodTermTheme.orbGlow)
                                 Text("Uploading…")
                                     .font(.caption2)
                                     .foregroundStyle(GodTermTheme.dim)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
+                            .background(GodTermTheme.surface, in: Capsule())
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 16)
                 }
-                .background(GodTermTheme.surface)
             }
 
-            // Native zero-lag SwiftUI composer row
-            HStack(alignment: .bottom, spacing: 8) {
-                PhotosPicker(
-                    selection: $selectedPhotos,
-                    maxSelectionCount: 4,
-                    matching: .images
-                ) {
-                    Image(systemName: "photo.badge.plus")
-                        .font(.system(size: 18, weight: .medium))
+            // Subtle discoverability hint when tab is working & a prompt is ready
+            if tab.isWorking && canSend {
+                HStack(spacing: 5) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(GodTermTheme.sand)
+                    Text("Tap Send to queue · Hold Send for Send now")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(GodTermTheme.dim)
-                        .frame(width: 34, height: 36)
                 }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .transition(.opacity)
+            }
+
+            // Floating Liquid-Glass bottom composer capsule (Gemini iOS style)
+            HStack(alignment: .center, spacing: 10) {
+                Menu {
+                    Button {
+                        showPhotoPicker = true
+                    } label: {
+                        Label("Attach Photo", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showQuickKeys.toggle()
+                        }
+                    } label: {
+                        Label(showQuickKeys ? "Hide Terminal Keys" : "Terminal Keys (Esc, Ctrl+C…)", systemImage: "keyboard")
+                    }
+                    Button {
+                        Haptics.light()
+                        mode = .terminal
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            toggleShellNonce &+= 1
+                        }
+                    } label: {
+                        Label("Open Shared Shell", systemImage: "terminal")
+                    }
+                    if tab.isQwen {
+                        Button {
+                            showQwenOptionsSheet = true
+                        } label: {
+                            Label("Qwen4 MLX Options (\(client.qwen4Options?.loopBadge ?? "T=1"))", systemImage: "cpu")
+                        }
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 19, weight: .regular))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .frame(width: 34, height: 34)
+                        if showQuickKeys || !attachments.isEmpty {
+                            Circle()
+                                .fill(GodTermTheme.orbGlow)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -2, y: 3)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
                 .disabled(isUploadingImage)
-                .accessibilityLabel("Attach Photo")
+                .accessibilityLabel("Add attachment or tools")
 
                 TextField(
-                    tab.isWorking ? "Queue follow-up (instant local typing)…" : "Message \(tab.name) — instant typing…",
+                    tab.isWorking ? "Queue follow-up…" : "Ask \(tab.name)",
                     text: $draft,
                     axis: .vertical
                 )
                 .lineLimit(1...5)
                 .focused($composerFocused)
-                .font(.subheadline)
+                .font(.system(size: 16))
                 .foregroundStyle(GodTermTheme.fg)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(GodTermTheme.bg, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(isDictatingHere && voice.isListening ? GodTermTheme.coral.opacity(0.6) : GodTermTheme.border, lineWidth: 1))
+                .tint(GodTermTheme.orbGlow)
 
-                // Voice dictation mic button
                 Button {
                     toggleDictation()
                 } label: {
-                    Image(systemName: (isDictatingHere && voice.isListening) ? "stop.circle.fill" : "mic.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(
-                            (isDictatingHere && voice.isListening)
-                                ? GodTermTheme.coral
-                                : GodTermTheme.slate
-                        )
+                    Image(systemName: (isDictatingHere && voice.isListening) ? "mic.fill" : "mic")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle((isDictatingHere && voice.isListening) ? GodTermTheme.coral : GodTermTheme.fg.opacity(0.85))
+                        .frame(width: 34, height: 34)
                 }
-                .accessibilityLabel(isDictatingHere && voice.isListening ? "Stop Dictation" : "Dictate Prompt")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dictate Prompt")
 
                 Button {
-                    submitComposer(for: tab)
+                    if canSend {
+                        submitComposer(for: tab)
+                    } else if tab.isWorking {
+                        Haptics.medium()
+                        Task { await client.interruptTab(tab) }
+                    } else {
+                        toggleDictation()
+                    }
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(canSend ? GodTermTheme.sage : GodTermTheme.faint)
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if canSend {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else if tab.isWorking {
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(0.92))
+                            }
+                        }
+                        .frame(width: 38, height: 38)
+                        .background(
+                            canSend
+                                ? GodTermTheme.orbGlow
+                                : (tab.isWorking ? GodTermTheme.coral : GodTermTheme.orbFill),
+                            in: Circle()
+                        )
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+
+                        // Subtle hold-for-Send-Now indicator badge when tab is busy
+                        if tab.isWorking && canSend {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 8, weight: .black))
+                                .foregroundStyle(Color.black)
+                                .frame(width: 15, height: 15)
+                                .background(GodTermTheme.sand, in: Circle())
+                                .overlay(Circle().stroke(GodTermTheme.glassFill, lineWidth: 1.5))
+                                .offset(x: 3, y: -3)
+                        }
+                    }
                 }
-                .disabled(!canSend)
-                .accessibilityLabel("Send Prompt")
+                .buttonStyle(.plain)
+                .contentShape(.contextMenuPreview, Circle())
+                .contextMenu {
+                    if canSend {
+                        Button {
+                            submitComposer(for: tab, mode: .now)
+                        } label: {
+                            Label(
+                                tab.harness.lowercased() == "antigravity"
+                                    ? "Send Now (Alt+M)"
+                                    : "Send Now",
+                                systemImage: "bolt.fill"
+                            )
+                        }
+
+                        Button {
+                            submitComposer(for: tab, mode: .interrupt)
+                        } label: {
+                            Label("Interrupt & Send Now", systemImage: "stop.circle.fill")
+                        }
+
+                        Button {
+                            submitComposer(for: tab, mode: .queue)
+                        } label: {
+                            Label("Queue Behind Work", systemImage: "clock.arrow.circlepath")
+                        }
+                    } else if tab.isWorking {
+                        if tab.harness.lowercased() == "antigravity" {
+                            Button {
+                                client.sendAntigravityImmediate(to: tab)
+                            } label: {
+                                Label("Send Queued Now (Alt+M)", systemImage: "bolt.fill")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            Haptics.medium()
+                            Task { await client.interruptTab(tab) }
+                        } label: {
+                            Label("Interrupt (Esc)", systemImage: "stop.circle")
+                        }
+                    }
+                }
+                .accessibilityLabel(canSend ? (tab.isWorking ? "Queue Prompt, hold for Send Now" : "Send Prompt") : (tab.isWorking ? "Stop Agent" : "Voice Input"))
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
-            .background(GodTermTheme.surface)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
+            .frame(minHeight: 54)
+            .background(GodTermTheme.glassFill, in: Capsule())
+            .overlay(Capsule().stroke(isDictatingHere && voice.isListening ? GodTermTheme.orbGlow.opacity(0.65) : GodTermTheme.border, lineWidth: 1))
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
         }
+        .background(GodTermTheme.bg)
     }
 
     private func toggleDictation() {
@@ -650,7 +847,95 @@ $ git status -sb
         )
     }
 
-    private func submitComposer(for tab: GodTermTab) {
+    private func queuedMessagesTray(tab: GodTermTab) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(GodTermTheme.sand)
+                Text("Queued (\(tab.queue.count))")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(GodTermTheme.dim)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+
+            ForEach(Array(tab.queue.enumerated()), id: \.element.id) { idx, item in
+                HStack(spacing: 8) {
+                    Text(item.text)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if idx > 0 && item.id > 0 {
+                        Button {
+                            Task { await client.manageQueue(op: "move", id: item.id, tab: tab, delta: -1) }
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(GodTermTheme.dim)
+                                .frame(width: 26, height: 26)
+                                .background(GodTermTheme.surfaceElevated, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Move Up")
+                    }
+
+                    Button {
+                        Task { await client.manageQueue(op: "send_now", id: item.id, tab: tab) }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Send now")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(GodTermTheme.sand, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            Task { await client.manageQueue(op: "send_now", id: item.id, tab: tab) }
+                        } label: {
+                            Label("Send Now", systemImage: "bolt.fill")
+                        }
+                        Button {
+                            Task { await client.manageQueue(op: "interrupt_send", id: item.id, tab: tab) }
+                        } label: {
+                            Label("Interrupt & Send Now", systemImage: "stop.circle.fill")
+                        }
+                        Button(role: .destructive) {
+                            Task { await client.manageQueue(op: "remove", id: item.id, tab: tab) }
+                        } label: {
+                            Label("Remove", systemImage: "trash")
+                        }
+                    }
+
+                    Button {
+                        Task { await client.manageQueue(op: "remove", id: item.id, tab: tab) }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(GodTermTheme.dim)
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove from queue")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(GodTermTheme.glassFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func submitComposer(for tab: GodTermTab, mode: PromptDeliveryMode? = nil) {
         if isDictatingHere && voice.isListening {
             voice.stopListening(commit: false)
             isDictatingHere = false
@@ -667,7 +952,7 @@ $ git status -sb
         isSending = true
 
         Task {
-            let ok = await client.sendPrompt(to: tab, text: msg, imagePaths: paths)
+            let ok = await client.sendPrompt(to: tab, text: msg, imagePaths: paths, mode: mode)
             isSending = false
             if !ok {
                 draft = savedDraft
@@ -751,20 +1036,49 @@ struct AudioLevelBars: View {
 private struct TurnView: View {
     let turn: TranscriptTurn
     let harness: String
+    let onSpeak: (String) -> Void
+    let onOpenTerminal: () -> Void
     @State private var showTools = false
+    @State private var expandedUser = false
+    @State private var copied = false
+
+    private var isLongUserPrompt: Bool {
+        turn.user.count > 160 || turn.user.components(separatedBy: "\n").count > 4
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             if !turn.user.isEmpty {
                 HStack {
-                    Spacer(minLength: 36)
-                    Text(turn.user)
-                        .font(.subheadline)
-                        .foregroundStyle(GodTermTheme.fg)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(GodTermTheme.border, lineWidth: 1))
+                    Spacer(minLength: 48)
+                    ZStack(alignment: .bottomTrailing) {
+                        Text(turn.user)
+                            .font(.system(size: 16, weight: .regular))
+                            .lineSpacing(4)
+                            .foregroundStyle(GodTermTheme.fg)
+                            .lineLimit(isLongUserPrompt && !expandedUser ? 4 : nil)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .padding(.bottom, isLongUserPrompt && !expandedUser ? 10 : 0)
+
+                        if isLongUserPrompt {
+                            Button {
+                                Haptics.light()
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    expandedUser.toggle()
+                                }
+                            } label: {
+                                Image(systemName: expandedUser ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(GodTermTheme.dim)
+                                    .frame(width: 26, height: 26)
+                                    .background(GodTermTheme.surfaceElevated.opacity(0.9), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(8)
+                        }
+                    }
+                    .background(GodTermTheme.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 }
             }
 
@@ -785,10 +1099,10 @@ private struct TurnView: View {
                             .font(.caption2)
                             .foregroundStyle(GodTermTheme.faint)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 11)
                     .padding(.vertical, 5)
                     .background(GodTermTheme.surface, in: Capsule())
-                    .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+                    .overlay(Capsule().stroke(GodTermTheme.borderSubtle, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
 
@@ -797,27 +1111,64 @@ private struct TurnView: View {
                     Text(uniqueTools.joined(separator: " · "))
                         .font(.caption2.monospaced())
                         .foregroundStyle(GodTermTheme.faint)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 4)
                 }
             }
 
             if !turn.assistant.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        HarnessLogoView(harness: harness, size: 13)
-                        Text(GodTermTheme.harnessDisplayName(harness))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(GodTermTheme.harnessColor(harness))
-                    }
+                // Bubble-less, airy Gemini-style reading flow directly on pure OLED black
+                VStack(alignment: .leading, spacing: 12) {
                     Text(LocalizedStringKey(turn.assistant))
-                        .font(.subheadline)
+                        .font(.system(size: 16, weight: .regular))
+                        .lineSpacing(5)
                         .foregroundStyle(GodTermTheme.fg)
                         .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // Subtle Gemini-style action bar right underneath each reply
+                    HStack(spacing: 22) {
+                        Button {
+                            Haptics.light()
+                            UIPasteboard.general.string = turn.assistant
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(copied ? GodTermTheme.sage : GodTermTheme.dim)
+                        }
+                        .buttonStyle(.plain)
+
+                        ShareLink(item: turn.assistant) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+
+                        Button {
+                            Haptics.light()
+                            onSpeak(turn.assistant)
+                        } label: {
+                            Image(systemName: "speaker.wave.2")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            onOpenTerminal()
+                        } label: {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+                    }
+                    .padding(.top, 2)
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(GodTermTheme.border, lineWidth: 1))
+                .padding(.vertical, 4)
             }
         }
     }
@@ -950,7 +1301,7 @@ private struct LiveWebTerminalRepresentable: UIViewRepresentable {
           if (!document.getElementById('gt-ios-embed-css')) {
             var s = document.createElement('style');
             s.id = 'gt-ios-embed-css';
-            s.textContent = 'body.embed-ios{--hh:0px}body.embed-ios #top{display:none!important}';
+            s.textContent = 'body.embed-ios{--hh:0px}body.embed-ios #top{display:none!important}#mcomp:not([hidden]) ~ #keyrow #b-ksend{display:none!important}';
             (document.head || document.documentElement).appendChild(s);
           }
           if (!window.__gtScrollBottom) {

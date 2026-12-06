@@ -2,20 +2,26 @@ import SwiftUI
 import UIKit
 
 enum GodTermTheme {
-    static let bg = Color(red: 0.082, green: 0.090, blue: 0.102)
-    static let surface = Color(red: 0.118, green: 0.129, blue: 0.145)
-    static let surfaceElevated = Color(red: 0.157, green: 0.173, blue: 0.196)
-    static let border = Color.white.opacity(0.08)
+    // True OLED dark canvas + Liquid-Glass elevated capsules
+    static let bg = Color.black
+    static let surface = Color(red: 0.082, green: 0.082, blue: 0.094)          // #151518
+    static let surfaceElevated = Color(red: 0.118, green: 0.118, blue: 0.133)  // #1E1E22
+    static let userBubble = Color(red: 0.098, green: 0.098, blue: 0.110)       // #19191C
+    static let glassFill = Color(red: 0.090, green: 0.090, blue: 0.102)        // #17171A
+    static let border = Color.white.opacity(0.10)
+    static let borderSubtle = Color.white.opacity(0.06)
 
-    static let fg = Color(red: 0.925, green: 0.937, blue: 0.953)
-    static let dim = Color(red: 0.620, green: 0.651, blue: 0.694)
-    static let faint = Color(red: 0.435, green: 0.467, blue: 0.514)
+    static let fg = Color(red: 0.945, green: 0.949, blue: 0.961)
+    static let dim = Color(red: 0.596, green: 0.608, blue: 0.643)
+    static let faint = Color(red: 0.420, green: 0.431, blue: 0.471)
 
-    static let sage = Color(red: 0.612, green: 0.722, blue: 0.620)
-    static let sand = Color(red: 0.855, green: 0.686, blue: 0.467)
+    static let sage = Color(red: 0.580, green: 0.745, blue: 0.620)
+    static let sand = Color(red: 0.875, green: 0.706, blue: 0.475)
     static let slate = Color(red: 0.545, green: 0.659, blue: 0.769)
-    static let coral = Color(red: 0.878, green: 0.478, blue: 0.420)
-    static let mauve = Color(red: 0.718, green: 0.608, blue: 0.776)
+    static let coral = Color(red: 0.910, green: 0.467, blue: 0.416)
+    static let mauve = Color(red: 0.545, green: 0.420, blue: 0.965)
+    static let orbFill = Color(red: 0.145, green: 0.173, blue: 0.400)          // Gemini-style deep indigo orb
+    static let orbGlow = Color(red: 0.365, green: 0.475, blue: 0.980)
 
     /// Official brand colors matching GodTerm Web's `HCOLOR` in `web/js/avatar.js`
     static func harnessColor(_ harness: String) -> Color {

@@ -18,6 +18,10 @@ pub enum Mode {
 
     Queue,
 
+    Now,
+
+    Interrupt,
+
     Side,
 
     Background,
@@ -28,6 +32,8 @@ impl Mode {
         match self {
             Mode::Direct => "direct",
             Mode::Queue => "queue",
+            Mode::Now => "now",
+            Mode::Interrupt => "interrupt",
             Mode::Side => "side",
             Mode::Background => "background",
         }
@@ -42,6 +48,8 @@ impl Mode {
 pub enum ModeArg {
     Auto,
     Queue,
+    Now,
+    Interrupt,
     Background,
     Side,
 }
@@ -51,10 +59,12 @@ impl ModeArg {
         match s.map(|s| s.trim().to_lowercase()).as_deref() {
             None | Some("") | Some("auto") => Ok(ModeArg::Auto),
             Some("queue") | Some("queued") => Ok(ModeArg::Queue),
+            Some("now") | Some("immediate") | Some("steer") => Ok(ModeArg::Now),
+            Some("interrupt") | Some("interrupt_now") => Ok(ModeArg::Interrupt),
             Some("background") | Some("bg") | Some("fork") => Ok(ModeArg::Background),
             Some("side") | Some("btw") | Some("side_question") => Ok(ModeArg::Side),
             Some(o) => Err(format!(
-                "mode must be auto, queue, background or side (not \"{o}\")"
+                "mode must be auto, queue, now, interrupt, background or side (not \"{o}\")"
             )),
         }
     }
@@ -165,6 +175,22 @@ pub fn choose(
     };
     match arg {
         ModeArg::Queue => queue_or_direct(None),
+        ModeArg::Now => (
+            if busy == Busy::NotUp {
+                Mode::Queue
+            } else {
+                Mode::Now
+            },
+            None,
+        ),
+        ModeArg::Interrupt => (
+            if busy == Busy::NotUp {
+                Mode::Queue
+            } else {
+                Mode::Interrupt
+            },
+            None,
+        ),
         _ if !claude && arg != ModeArg::Auto => (
             Mode::Queue,
             Some("this is a Grok tab: it has no side channel or background sessions, so the prompt is queued".into()),
@@ -532,6 +558,8 @@ impl App {
         let id = match mode {
             Mode::Side => self.start_side(uid, s, t, plain),
             Mode::Background => self.start_background(uid, s, t, text, busy != Busy::Ready),
+            Mode::Now => self.deliver_now(uid, s, t, text),
+            Mode::Interrupt => self.deliver_interrupt_now(uid, s, t, text),
             Mode::Direct | Mode::Queue => {
                 let id = self.deliver_request(uid, text);
                 if let Some(d) = self.deliveries.iter_mut().find(|d| d.id == id) {

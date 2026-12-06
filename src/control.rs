@@ -339,7 +339,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Give claude in one or more tabs a prompt to work on. A busy tab is never just left \"queued\": mode picks how it gets the prompt. auto (default): an idle tab gets it typed in; a busy Claude tab gets a question that needs no tools through its side channel (/btw: answered at once from its conversation, without interrupting its work; it cannot read files or run anything) and any other request in a background session (a fork of the tab's session, same folder and account, working in parallel). side: force the side channel. background: force a forked background session (also for an idle tab, to work in parallel). queue: type it in behind the tab's current work (the old behaviour; use it only when the user wants the tab itself to do it after what it is doing). Grok tabs have neither channel and queue. Returns per tab a delivery id, mode (the mode used: direct, queue, side or background; mode_note says why when it differs from what was asked, e.g. the side channel was not available and it was queued instead), status (delivered: typed in and taken; queued: the tab is busy or starting, it is sent once ready; failed, with the reason) and state, the receipt from the tab's own transcript: queued, sending, sent (typed in, not in the transcript yet), received (claude has it, queued behind its current work), started, done, dropped or interrupted (lost: the user should resend), unconfirmed (no transcript to check). Say a tab got a request only when its state is received, started or done; the deliveries in get_state follow each one later. Wording: say \"queued\" only when mode is queue. For side say you asked its side channel; for background say \"<tab> is busy, so I started a background session for it\" (background_session has its id; the user can claude attach it); the answer or result of a side or background run is reported back to you like any other answer (will_report is true). More than one tab needs one confirmation for the whole set. expect_reply true: you are asking the tab's agent a question for the user; GodTerm watches for its answer and starts a turn for you to tell the user when it arrives (default: true when the text or the user's request is a question). The result says will_report: promise the user to report back only when will_report is true; when it is false, say the prompt was sent and that they can ask later. images: attached images (numbers, or paths) the tab gets with the prompt, as files its agent reads; include them when the user asks to pass them on or to work on them in that tab, and never to a tab they did not mean.",
         schema: || {
             props(
-                json!({"tab": tab_prop(), "account": account_prop(), "text": {"type": "string"}, "mode": {"type": "string", "enum": ["auto", "queue", "background", "side"], "description": "auto (default): idle tab types it in; busy tab: a question goes through the side channel, a work request to a background session. queue: behind the tab's current work. background: a forked background session. side: /btw."}, "expect_reply": {"type": "boolean"}, "images": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Images the user attached that this prompt is about: their numbers (1 for image 1) from the user's messages of the last 30 minutes, or image file paths. Only the images the user means for this tab."}, "confirm_token": token_prop(), "reissue_token": reissue_prop()}),
+                json!({"tab": tab_prop(), "account": account_prop(), "text": {"type": "string"}, "mode": {"type": "string", "enum": ["auto", "queue", "now", "interrupt", "background", "side"], "description": "auto (default): idle tab types it in; busy tab: a question goes through the side channel, a work request to a background session. queue: behind the tab's current work. now: paste and submit immediately without waiting (triggers Alt+M send-immediately on Antigravity). interrupt: send Esc to interrupt current work, then paste and submit immediately. background: a forked background session. side: /btw."}, "expect_reply": {"type": "boolean"}, "images": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Images the user attached that this prompt is about: their numbers (1 for image 1) from the user's messages of the last 30 minutes, or image file paths. Only the images the user means for this tab."}, "confirm_token": token_prop(), "reissue_token": reissue_prop()}),
                 &["text"],
             )
         },
@@ -1101,7 +1101,11 @@ fn err(msg: impl Into<String>) -> Value {
 pub enum Stage {
     Queued,
 
+    Interrupting(Instant),
+
     Pasted(Instant),
+
+    AltM(Instant),
 
     Submitted {
         at: Instant,
@@ -1136,7 +1140,13 @@ pub struct Delivery {
 
 impl Delivery {
     pub fn in_flight(&self) -> bool {
-        matches!(self.stage, Stage::Pasted(_) | Stage::Submitted { .. })
+        matches!(
+            self.stage,
+            Stage::Interrupting(_)
+                | Stage::Pasted(_)
+                | Stage::AltM(_)
+                | Stage::Submitted { .. }
+        )
     }
     pub fn done(&self) -> bool {
         matches!(self.stage, Stage::Delivered | Stage::Failed(_))
@@ -1147,7 +1157,10 @@ impl Delivery {
                 "queued",
                 Some("the tab is not ready yet; it gets the prompt once it is".into()),
             ),
-            Stage::Pasted(_) | Stage::Submitted { .. } => ("sending", None),
+            Stage::Interrupting(_)
+            | Stage::Pasted(_)
+            | Stage::AltM(_)
+            | Stage::Submitted { .. } => ("sending", None),
             Stage::Delivered => ("delivered", None),
             Stage::Failed(r) => ("failed", Some(r.clone())),
         }
@@ -1338,6 +1351,68 @@ impl App {
         id
     }
 
+    pub fn deliver_now(&mut self, uid: u64, s: usize, t: usize, text: &str) -> u64 {
+        self.delivery_seq += 1;
+        let id = self.delivery_seq;
+        let before = self.last_user_text(s, t);
+        let busy = matches!(
+            self.panes[s].tabs[t].activity,
+            Activity::Working | Activity::Permission
+        );
+        let mut rc = crate::app_receipts::Track::new(busy);
+        rc.notify = true;
+        rc.mode = crate::app_busy::Mode::Now;
+        rc.before = Some((
+            self.panes[s].tabs[t].model.clone(),
+            self.panes[s].tabs[t].effort.clone(),
+        ));
+        rc.from_offset = self
+            .transcript_path(s, t)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len());
+        rc.sent_ms = Some(chrono::Utc::now().timestamp_millis());
+        rc.sent_at = Some(Instant::now());
+        self.paste_prompt(s, t, text);
+        self.deliveries.push(Delivery {
+            id,
+            uid,
+            text: text.to_string(),
+            stage: Stage::Pasted(Instant::now()),
+            created: Instant::now(),
+            before,
+            reported: false,
+            rc,
+        });
+        self.state_dirty = true;
+        id
+    }
+
+    pub fn deliver_interrupt_now(&mut self, uid: u64, s: usize, t: usize, text: &str) -> u64 {
+        self.delivery_seq += 1;
+        let id = self.delivery_seq;
+        let before = self.last_user_text(s, t);
+        let busy = matches!(
+            self.panes[s].tabs[t].activity,
+            Activity::Working | Activity::Permission
+        );
+        let mut rc = crate::app_receipts::Track::new(busy);
+        rc.notify = true;
+        rc.mode = crate::app_busy::Mode::Interrupt;
+        self.panes[s].tabs[t].write_own(b"\x1b");
+        self.deliveries.push(Delivery {
+            id,
+            uid,
+            text: text.to_string(),
+            stage: Stage::Interrupting(Instant::now()),
+            created: Instant::now(),
+            before,
+            reported: false,
+            rc,
+        });
+        self.state_dirty = true;
+        id
+    }
+
     fn paste_prompt(&mut self, s: usize, t: usize, text: &str) {
         let tab = &mut self.panes[s].tabs[t];
         tab.reset_scroll();
@@ -1507,6 +1582,21 @@ impl App {
                         ));
                     }
                 }
+                Stage::Interrupting(at) => {
+                    if at.elapsed() >= Duration::from_millis(250) {
+                        let tab = &self.panes[s].tabs[t];
+                        let text = d.text.clone();
+                        d.rc.before = Some((tab.model.clone(), tab.effort.clone()));
+                        d.rc.from_offset = self
+                            .transcript_path(s, t)
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len());
+                        self.paste_prompt(s, t, &text);
+                        d.stage = Stage::Pasted(Instant::now());
+                        d.rc.sent_ms = Some(chrono::Utc::now().timestamp_millis());
+                        d.rc.sent_at = Some(Instant::now());
+                    }
+                }
                 Stage::Pasted(at) => {
                     if d.rc.spoken && self.spoken_prompt_up(s, t) {
                         crate::log::info(&format!(
@@ -1541,10 +1631,29 @@ impl App {
                             ));
                         }
                         self.panes[s].tabs[t].write_own(b"\r");
+                        let is_agy = self.panes[s]
+                            .account
+                            .and_then(|a| self.cfg.accounts.get(a))
+                            .is_some_and(|a| a.harness() == crate::harness::Harness::Antigravity);
+                        let is_working = self.panes[s].tabs[t].activity == Activity::Working;
+                        if d.rc.mode == crate::app_busy::Mode::Now && is_agy && is_working {
+                            d.stage = Stage::AltM(Instant::now());
+                        } else {
+                            d.stage = Stage::Submitted {
+                                at: Instant::now(),
+                                retried: false,
+                                echoed,
+                            };
+                        }
+                    }
+                }
+                Stage::AltM(at) => {
+                    if at.elapsed() >= Duration::from_millis(150) {
+                        self.panes[s].tabs[t].write_own(b"\x1bm");
                         d.stage = Stage::Submitted {
                             at: Instant::now(),
                             retried: false,
-                            echoed,
+                            echoed: true,
                         };
                     }
                 }
@@ -4146,12 +4255,22 @@ impl App {
                         let text = self.deliveries[pos].text.clone();
                         let (sl, t) = self.find_tab(uid).ok_or("that tab is gone")?;
                         self.paste_prompt(sl, t, &text);
+                        self.deliveries[pos].rc.mode = crate::app_busy::Mode::Now;
                         self.deliveries[pos].stage = Stage::Pasted(Instant::now());
                         self.deliveries[pos].rc.sent_ms =
                             Some(chrono::Utc::now().timestamp_millis());
                         self.deliveries[pos].rc.sent_at = Some(Instant::now());
                         self.state_dirty = true;
                         ok(json!({"say": "Sending now"}))
+                    }
+                    "interrupt_send" => {
+                        let uid = self.deliveries[pos].uid;
+                        let (sl, t) = self.find_tab(uid).ok_or("that tab is gone")?;
+                        self.panes[sl].tabs[t].write_own(b"\x1b");
+                        self.deliveries[pos].rc.mode = crate::app_busy::Mode::Interrupt;
+                        self.deliveries[pos].stage = Stage::Interrupting(Instant::now());
+                        self.state_dirty = true;
+                        ok(json!({"say": "Interrupting and sending now"}))
                     }
                     _ => return Err(format!("unknown manage_queue op {op:?}")),
                 }

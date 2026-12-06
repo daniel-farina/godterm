@@ -54,10 +54,32 @@ export class Reader {
     });
     this.sendBtn = h('button.ib.sm.rdr-send', {
       type: 'submit',
-      title: 'Send (Enter)',
+      title: 'Send (Enter) · Hold or right-click for Send now',
       'aria-label': 'Send',
       html: icon('send'),
       disabled: true,
+    });
+    this._sendPop = null;
+    let holdTimer = 0;
+    let held = false;
+    this.sendBtn.addEventListener('pointerdown', () => {
+      if (this.sendBtn.disabled) return;
+      held = false;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => { held = true; this.openSendMenu(); }, 420);
+    });
+    const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+    this.sendBtn.addEventListener('pointerup', cancelHold);
+    this.sendBtn.addEventListener('pointercancel', cancelHold);
+    this.sendBtn.addEventListener('pointerleave', cancelHold);
+    this.sendBtn.addEventListener('contextmenu', (e) => {
+      if (this.sendBtn.disabled) return;
+      e.preventDefault();
+      held = true;
+      this.openSendMenu();
+    });
+    this.sendBtn.addEventListener('click', (e) => {
+      if (held) { e.preventDefault(); e.stopPropagation(); held = false; }
     });
     this.modeHint = h('span.rdr-hint', { hidden: true });
     this.comp = h('form.rdr-comp', { onsubmit: (e) => { e.preventDefault(); this.submit(); } },
@@ -246,8 +268,9 @@ export class Reader {
       ? `Queue a follow-up for ${HARNESS[hs] || hs}…`
       : `Message ${t?.name || HARNESS[hs] || 'tab'}…`;
     this.stopBtn.hidden = !busy;
+    this.sendBtn.classList.toggle('is-busy', busy);
     this.modeHint.hidden = !busy;
-    if (busy) this.modeHint.textContent = 'Tab is working — Enter queues your follow-up behind current work';
+    if (busy) this.modeHint.textContent = 'Tab is working — Enter queues · Hold or right-click Send for Send now';
     this.syncComposer();
 
     // Tappable Input Requested card for any open approval on this tab
@@ -319,21 +342,56 @@ export class Reader {
     toast('Sent Esc to interrupt', 'info');
   }
 
-  async submit() {
+  openSendMenu() {
+    this._sendPop?.remove();
+    this._sendPop = null;
+    const text = this.ta.value.trim();
+    if (!text || !this.pane.id) return;
+    const rect = this.sendBtn.getBoundingClientRect();
+    const close = () => { this._sendPop?.remove(); this._sendPop = null; };
+    const pop = h('div.send-pop', { role: 'menu' },
+      h('button', { type: 'button', onclick: () => { close(); this.submit('now'); } },
+        h('span.sp-ic', {}, '⚡'),
+        h('span', {}, 'Send now', h('small', {}, 'Deliver immediately without waiting'))),
+      h('button', { type: 'button', onclick: () => { close(); this.submit('interrupt'); } },
+        h('span.sp-ic', {}, '⏹'),
+        h('span', {}, 'Interrupt & Send now', h('small', {}, 'Stop current work first'))),
+      h('button', { type: 'button', onclick: () => { close(); this.submit('queue'); } },
+        h('span.sp-ic', {}, '🕒'),
+        h('span', {}, 'Queue behind work', h('small', {}, 'Wait until tab finishes'))));
+    document.body.append(pop);
+    const pw = pop.offsetWidth || 215;
+    const ph = pop.offsetHeight || 130;
+    pop.style.left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.right - pw)) + 'px';
+    pop.style.top = Math.max(8, rect.top - ph - 8) + 'px';
+    this._sendPop = pop;
+    const dismiss = (ev) => {
+      if (!pop.contains(ev.target)) {
+        close();
+        document.removeEventListener('pointerdown', dismiss, true);
+      }
+    };
+    setTimeout(() => document.addEventListener('pointerdown', dismiss, true), 0);
+  }
+
+  async submit(explicitMode = null) {
     const text = this.ta.value.trim();
     if (!text || !this.pane.id) return;
     const t = tabById(this.pane.id);
     const busy = !!(t && (t.state === 'working' || t.busy));
+    const mode = explicitMode || (busy ? 'queue' : 'auto');
     this.ta.value = '';
     this.syncComposer();
-    const r = await tool('send_prompt', { tab: this.pane.id, text, mode: busy ? 'queue' : 'auto' }, 30000);
+    const r = await tool('send_prompt', { tab: this.pane.id, text, mode }, 30000);
     if (r?.ok === false || r?.error || r?.result?.error) {
       toast(r?.error || r?.result?.error || 'Could not send message', 'error');
       this.ta.value = text;
       this.syncComposer();
       return;
     }
-    if (busy) toast('Queued behind current work', 'ok');
+    if (mode === 'queue') toast('Queued behind current work', 'ok');
+    else if (mode === 'now') toast('Sending now', 'ok');
+    else if (mode === 'interrupt') toast('Interrupting & sending now', 'ok');
     setTimeout(() => this.refresh(true), 450);
   }
 }

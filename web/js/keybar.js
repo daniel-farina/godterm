@@ -1,6 +1,8 @@
 import { $, h, on, emit, toast, paintIcons, isTouch, store } from './util.js';
 import { panes, setInputHook } from './term.js';
 import { openSheet, closeSheet } from './sheet.js';
+import { tabById, harnessOf } from './state.js';
+import { tool } from './ws.js';
 
 const sendImages = (files, p) => import('./images.js').then((m) => m.sendImages(files, p));
 
@@ -272,36 +274,127 @@ export function initKeybar() {
   const msend = $('#mcomp-send');
   if (mcomp && mta) {
     let draftTab = '';
+    const isTabBusy = (p) => {
+      const t = p?.id ? tabById(p.id) : null;
+      return !!(t && (t.state === 'working' || t.busy));
+    };
+    const isTabAgy = (p) => {
+      const t = p?.id ? tabById(p.id) : null;
+      return !!(t && harnessOf(t) === 'antigravity');
+    };
     const grow = () => {
       mta.style.height = 'auto';
       mta.style.height = Math.min(110, Math.max(36, mta.scrollHeight)) + 'px';
-      if (msend) msend.textContent = mta.value.trim() ? 'Send' : '↵';
+      const p = cur();
+      const busy = isTabBusy(p);
+      if (msend) {
+        msend.textContent = mta.value.trim() ? 'Send' : '↵';
+        msend.classList.toggle('is-busy', busy);
+        msend.title = busy ? 'Tap to send · Hold for Send now / Interrupt' : 'Send message';
+      }
     };
     const syncTab = (p) => {
       const id = p?.id || '';
       const hideForReader = !!p?.reader?.open;
       mcomp.hidden = hideForReader;
-      if (id === draftTab) return;
+      if (id === draftTab) {
+        grow();
+        return;
+      }
       draftTab = id;
       mta.value = id ? (store.get('draft.p.' + id, '') || '') : '';
       const nm = p?.name?.textContent?.trim();
       mta.placeholder = nm ? `Message ${nm}…` : 'Type a message…';
       grow();
     };
-    const submitLocal = async (e) => {
+    const submitLocal = async (e, mode = 'default') => {
       e?.preventDefault();
       const p = cur();
       if (!p?.id) return toast('Pick a tab first', 'warn');
       const text = mta.value;
       if (!text.trim()) {
-        p.input('\r');
+        if (mode === 'now' && isTabAgy(p)) {
+          p.input('\x1bm');
+          toast('Sent Alt+M (send immediately)', 'ok');
+        } else if (mode === 'interrupt') {
+          p.input('\x1b');
+          toast('Sent Esc to interrupt', 'info');
+        } else {
+          p.input('\r');
+        }
         return;
       }
       mta.value = '';
       store.set('draft.p.' + p.id, null);
       grow();
+      if (mode === 'queue') {
+        const r = await tool('send_prompt', { tab: p.id, text: text.trim(), mode: 'queue' }, 30000);
+        if (r?.ok === false || r?.error) toast(r?.error || 'Could not queue', 'error');
+        else toast('Queued behind current work', 'ok');
+        return;
+      }
+      if (mode === 'interrupt') {
+        p.input('\x1b');
+        await new Promise((r) => setTimeout(r, 250));
+        await p.pasteThenEnter(text);
+        toast('Interrupted & sent now', 'ok');
+        return;
+      }
       await p.pasteThenEnter(text);
+      if (mode === 'now' && isTabAgy(p) && isTabBusy(p)) {
+        await new Promise((r) => setTimeout(r, 150));
+        p.input('\x1bm');
+        toast('Sent immediately (Alt+M)', 'ok');
+      }
     };
+    let sendPop = null;
+    const closeSendPop = () => { sendPop?.remove(); sendPop = null; };
+    const openSendMenu = () => {
+      closeSendPop();
+      const p = cur();
+      if (!p?.id) return;
+      const agy = isTabAgy(p);
+      const hasText = !!mta.value.trim();
+      const rect = msend.getBoundingClientRect();
+      const pop = h('div.send-pop', { role: 'menu' },
+        h('button', { type: 'button', onclick: () => { closeSendPop(); submitLocal(null, 'now'); } },
+          h('span.sp-ic', {}, '⚡'),
+          h('span', {}, 'Send now', h('small', {}, agy ? (hasText ? 'Submit + Alt+M immediately' : 'Send queued via Alt+M') : 'Deliver immediately without waiting'))),
+        h('button', { type: 'button', onclick: () => { closeSendPop(); submitLocal(null, 'interrupt'); } },
+          h('span.sp-ic', {}, '⏹'),
+          h('span', {}, hasText ? 'Interrupt & Send now' : 'Interrupt (Esc)', h('small', {}, 'Stop current work first'))),
+        hasText ? h('button', { type: 'button', onclick: () => { closeSendPop(); submitLocal(null, 'queue'); } },
+          h('span.sp-ic', {}, '🕒'),
+          h('span', {}, 'Queue behind work', h('small', {}, 'Wait until tab finishes'))) : null);
+      document.body.append(pop);
+      const pw = pop.offsetWidth || 215;
+      const ph = pop.offsetHeight || 130;
+      pop.style.left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.right - pw)) + 'px';
+      pop.style.top = Math.max(8, rect.top - ph - 8) + 'px';
+      sendPop = pop;
+      const dismiss = (ev) => {
+        if (!pop.contains(ev.target)) {
+          closeSendPop();
+          document.removeEventListener('pointerdown', dismiss, true);
+        }
+      };
+      setTimeout(() => document.addEventListener('pointerdown', dismiss, true), 0);
+    };
+    if (msend) {
+      let holdTimer = 0;
+      let held = false;
+      msend.addEventListener('pointerdown', () => {
+        held = false;
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => { held = true; openSendMenu(); }, 420);
+      });
+      const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+      msend.addEventListener('pointerup', cancelHold);
+      msend.addEventListener('pointercancel', cancelHold);
+      msend.addEventListener('pointerleave', cancelHold);
+      msend.addEventListener('contextmenu', (e) => { e.preventDefault(); held = true; openSendMenu(); });
+      msend.addEventListener('click', (e) => { if (held) { e.preventDefault(); e.stopPropagation(); held = false; } });
+    }
     mta.addEventListener('input', () => {
       if (draftTab) store.set('draft.p.' + draftTab, mta.value || null);
       grow();
