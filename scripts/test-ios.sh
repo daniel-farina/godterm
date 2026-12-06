@@ -61,10 +61,25 @@ capture_shot() {
   echo "  saved $OUT_DIR/${name}.png"
 }
 
-echo "==> Capturing Demo verification screenshots (Hub, Qwen4 Chat, Qwen4 Options)"
+echo "==> Capturing Demo verification screenshots (Hub, Qwen4, Codex, OpenCode, Git, Sessions)"
 capture_shot "demo-hub-working-15m" 3.5 -demo -filter working -timeframe 15m
 capture_shot "demo-qwen4-chat" 3.5 -demo -open-tab qwen4_demo
 capture_shot "demo-qwen4-options" 3.5 -demo -open-tab qwen4_demo -openQwenOptions
+capture_shot "demo-codex-chat" 3.5 -demo -open-tab codex
+capture_shot "demo-opencode-chat" 3.5 -demo -open-tab opencode
+capture_shot "demo-sessions" 3.5 -demo -open-sessions
+
+# Also verify iPad Split View if an iPad simulator is booted
+IPAD_UDID="$(xcrun simctl list devices booted | grep -E 'iPad' | head -n1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/' || true)"
+if [[ -n "$IPAD_UDID" ]]; then
+  echo "==> Capturing iPad Split View screenshot on $IPAD_UDID"
+  xcrun simctl install "$IPAD_UDID" "$APP_PATH"
+  xcrun simctl terminate "$IPAD_UDID" "$BUNDLE_ID" 2>/dev/null || true
+  xcrun simctl launch "$IPAD_UDID" "$BUNDLE_ID" -demo -open-tab qwen4_demo >/dev/null
+  sleep 4.0
+  xcrun simctl io "$IPAD_UDID" screenshot "$OUT_DIR/ipad-split-qwen4.png" >/dev/null
+  echo "  saved $OUT_DIR/ipad-split-qwen4.png"
+fi
 
 if [[ "$RUN_LIVE" -eq 1 ]]; then
   TOKEN_FILE="$REAL_HOME/.godterm/web-token"

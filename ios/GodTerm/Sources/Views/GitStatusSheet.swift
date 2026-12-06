@@ -8,6 +8,8 @@ struct GitStatusSheet: View {
     @State private var gitData: GitViewData?
     @State private var errorMessage: String?
     @State private var isLoading = true
+    @State private var selectedDiffFile: String? = nil
+    @State private var showFullDiff = false
 
     var body: some View {
         NavigationStack {
@@ -96,6 +98,12 @@ struct GitStatusSheet: View {
             .task {
                 await load()
             }
+            .navigationDestination(isPresented: Binding(
+                get: { selectedDiffFile != nil || showFullDiff },
+                set: { if !$0 { selectedDiffFile = nil; showFullDiff = false } }
+            )) {
+                GitDiffDetailView(tab: tab, filePath: selectedDiffFile)
+            }
         }
     }
 
@@ -156,13 +164,28 @@ struct GitStatusSheet: View {
                     .foregroundStyle(GodTermTheme.faint)
                 Spacer()
                 if total > 0 {
-                    HStack(spacing: 6) {
-                        Text("+\(data.addedLines)")
-                            .foregroundStyle(GodTermTheme.sage)
-                        Text("-\(data.removedLines)")
-                            .foregroundStyle(GodTermTheme.coral)
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text("+\(data.addedLines)")
+                                .foregroundStyle(GodTermTheme.sage)
+                            Text("-\(data.removedLines)")
+                                .foregroundStyle(GodTermTheme.coral)
+                        }
+                        .font(.caption2.monospaced().weight(.semibold))
+
+                        Button("View Diff") {
+                            Haptics.light()
+                            selectedDiffFile = nil
+                            showFullDiff = true
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(GodTermTheme.surfaceElevated, in: Capsule())
+                        .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+                        .accessibilityIdentifier("viewFullDiffButton")
                     }
-                    .font(.caption2.monospaced().weight(.semibold))
                 }
             }
 
@@ -181,31 +204,43 @@ struct GitStatusSheet: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(data.files) { file in
-                        HStack(spacing: 8) {
-                            Text(file.staged ? "S" : "M")
-                                .font(.caption2.monospaced().weight(.bold))
-                                .foregroundStyle(file.staged ? GodTermTheme.sage : GodTermTheme.sand)
-                                .frame(width: 18, height: 18)
-                                .background((file.staged ? GodTermTheme.sage : GodTermTheme.sand).opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                        Button {
+                            Haptics.light()
+                            selectedDiffFile = file.path
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(file.staged ? "S" : "M")
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .foregroundStyle(file.staged ? GodTermTheme.sage : GodTermTheme.sand)
+                                    .frame(width: 18, height: 18)
+                                    .background((file.staged ? GodTermTheme.sage : GodTermTheme.sand).opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
 
-                            Text(file.path)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(GodTermTheme.fg)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                Text(file.path)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(GodTermTheme.fg)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
 
-                            Spacer()
+                                Spacer()
 
-                            HStack(spacing: 4) {
-                                Text("+\(file.added)")
-                                    .foregroundStyle(GodTermTheme.sage)
-                                Text("-\(file.removed)")
-                                    .foregroundStyle(GodTermTheme.coral)
+                                HStack(spacing: 4) {
+                                    Text("+\(file.added)")
+                                        .foregroundStyle(GodTermTheme.sage)
+                                    Text("-\(file.removed)")
+                                        .foregroundStyle(GodTermTheme.coral)
+                                }
+                                .font(.caption2.monospacedDigit())
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(GodTermTheme.faint)
                             }
-                            .font(.caption2.monospacedDigit())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("gitFileRow_\(file.path)")
 
                         Divider().overlay(GodTermTheme.border)
                     }
@@ -294,5 +329,147 @@ struct GitStatusSheet: View {
             errorMessage = err.localizedDescription
         }
         isLoading = false
+    }
+}
+
+enum DiffLineKind: Equatable {
+    case fileHeader, hunk, added, removed, context
+
+    static func classify(_ line: String) -> DiffLineKind {
+        if line.hasPrefix("diff --git ") || line.hasPrefix("+++ ") || line.hasPrefix("--- ") {
+            return .fileHeader
+        }
+        if line.hasPrefix("@@") { return .hunk }
+        if line.hasPrefix("+") { return .added }
+        if line.hasPrefix("-") { return .removed }
+        return .context
+    }
+}
+
+struct GitDiffDetailView: View {
+    @EnvironmentObject private var client: GodTermClient
+    let tab: GodTermTab
+    let filePath: String?
+
+    @State private var diffText = ""
+    @State private var errorMessage: String?
+    @State private var isLoading = true
+    @State private var reviewNote = ""
+    @State private var isSendingNote = false
+
+    private var lines: [String] {
+        diffText.components(separatedBy: "\n")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if isLoading {
+                VStack(spacing: 10) {
+                    ProgressView().tint(GodTermTheme.sage)
+                    Text("Loading diff…")
+                        .font(.caption)
+                        .foregroundStyle(GodTermTheme.dim)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(GodTermTheme.coral)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(GodTermTheme.dim)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("No staged or unstaged diff for this file.")
+                    .font(.subheadline)
+                    .foregroundStyle(GodTermTheme.dim)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            let kind = DiffLineKind.classify(line)
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(lineColor(kind))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(lineBackground(kind))
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+                .accessibilityIdentifier("gitDiffScrollView")
+            }
+
+            // Quick review note bar straight to the tab
+            HStack(spacing: 8) {
+                TextField("Send review note to \(tab.name)…", text: $reviewNote)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(GodTermTheme.glassFill, in: Capsule())
+                    .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))
+
+                Button {
+                    sendReviewNote()
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(reviewNote.trimmingCharacters(in: .whitespaces).isEmpty ? GodTermTheme.faint : GodTermTheme.sage)
+                }
+                .disabled(reviewNote.trimmingCharacters(in: .whitespaces).isEmpty || isSendingNote)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(GodTermTheme.surface)
+            .overlay(Rectangle().frame(height: 1).foregroundStyle(GodTermTheme.border), alignment: .top)
+        }
+        .background(GodTermTheme.bg.ignoresSafeArea())
+        .navigationTitle(filePath?.split(separator: "/").last.map(String.init) ?? "Full Diff")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            isLoading = true
+            let res = await client.fetchGitDiff(for: tab, file: filePath)
+            switch res {
+            case .success(let txt): diffText = txt
+            case .failure(let err): errorMessage = err.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+
+    private func lineColor(_ kind: DiffLineKind) -> Color {
+        switch kind {
+        case .added: return GodTermTheme.sage
+        case .removed: return GodTermTheme.coral
+        case .hunk: return GodTermTheme.slate
+        case .fileHeader: return GodTermTheme.sand
+        case .context: return GodTermTheme.fg.opacity(0.88)
+        }
+    }
+
+    private func lineBackground(_ kind: DiffLineKind) -> Color {
+        switch kind {
+        case .added: return GodTermTheme.sage.opacity(0.13)
+        case .removed: return GodTermTheme.coral.opacity(0.14)
+        case .hunk: return GodTermTheme.slate.opacity(0.12)
+        case .fileHeader: return GodTermTheme.surfaceElevated
+        case .context: return Color.clear
+        }
+    }
+
+    private func sendReviewNote() {
+        let trimmed = reviewNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let prefix = filePath.map { "[Review on \($0)] " } ?? "[Diff review] "
+        isSendingNote = true
+        reviewNote = ""
+        Task {
+            _ = await client.sendPrompt(to: tab, text: prefix + trimmed)
+            isSendingNote = false
+        }
     }
 }

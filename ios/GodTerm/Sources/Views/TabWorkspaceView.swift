@@ -13,6 +13,7 @@ struct TabWorkspaceView: View {
     @EnvironmentObject private var client: GodTermClient
     @EnvironmentObject private var voice: VoiceManager
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let tabId: String
 
     @State private var activeTabId: String
@@ -120,7 +121,11 @@ struct TabWorkspaceView: View {
         } message: {
             Text(forceArchiveReason)
         }
+        .onAppear {
+            client.activeWorkspaceTabId = activeTabId
+        }
         .task(id: "\(activeTabId)-\(mode.rawValue)") {
+            client.activeWorkspaceTabId = activeTabId
             if !didApplyLaunchMode {
                 didApplyLaunchMode = true
                 if ProcessInfo.processInfo.arguments.contains("-terminal") || client.pendingOpenMode == "terminal" {
@@ -161,7 +166,10 @@ struct TabWorkspaceView: View {
                 voice.stopListening(commit: true)
                 isDictatingHere = false
             }
-            client.trimTranscriptMemory(keepingActive: nil)
+            if client.activeWorkspaceTabId == activeTabId {
+                client.activeWorkspaceTabId = nil
+            }
+            client.trimTranscriptMemory(keepingActive: client.activeWorkspaceTabId)
         }
         .onChange(of: draft) { _, newValue in
             UserDefaults.standard.set(newValue, forKey: "godterm.draft.\(activeTabId)")
@@ -188,20 +196,22 @@ struct TabWorkspaceView: View {
 
     private func floatingGlassHeader(tab: GodTermTab) -> some View {
         HStack(spacing: 12) {
-            // Left circular Liquid-Glass back button (matching Gemini iOS top-left pill)
-            Button {
-                Haptics.light()
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GodTermTheme.fg)
-                    .frame(width: 42, height: 42)
-                    .background(GodTermTheme.glassFill, in: Circle())
-                    .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
+            if sizeClass != .regular {
+                // Left circular Liquid-Glass back button (compact iPhone navigation)
+                Button {
+                    Haptics.light()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .frame(width: 42, height: 42)
+                        .background(GodTermTheme.glassFill, in: Circle())
+                        .overlay(Circle().stroke(GodTermTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back to Tabs")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Back to Tabs")
 
             // Center-left: Tab title + muted model/harness dropdown
             Menu {
@@ -226,6 +236,22 @@ struct TabWorkspaceView: View {
                             showQwenOptionsSheet = true
                         } label: {
                             Label("Qwen4 Options (\(client.qwen4Options?.loopBadge ?? "T=1"))", systemImage: "cpu")
+                        }
+                    }
+                } else {
+                    let models = HarnessModelCatalog.options(for: tab.harness)
+                    if !models.isEmpty {
+                        Menu {
+                            ForEach(models) { opt in
+                                Button {
+                                    Task { await client.setTabModel(tab, model: opt.id) }
+                                } label: {
+                                    let isCur = tab.model.lowercased().contains(opt.id.lowercased())
+                                    Label("\(opt.label) — \(opt.subtitle)", systemImage: isCur ? "checkmark" : "sparkles")
+                                }
+                            }
+                        } label: {
+                            Label("Switch Model", systemImage: "slider.horizontal.3")
                         }
                     }
                 }

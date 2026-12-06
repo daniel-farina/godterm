@@ -571,6 +571,51 @@ struct Qwen4OptionsStatus: Equatable {
     )
 }
 
+struct HarnessModelOption: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let subtitle: String
+}
+
+enum HarnessModelCatalog {
+    static func options(for harness: String) -> [HarnessModelOption] {
+        switch harness.lowercased() {
+        case "claude":
+            return [
+                HarnessModelOption(id: "opus", label: "Claude Opus", subtitle: "Deepest reasoning"),
+                HarnessModelOption(id: "sonnet", label: "Claude Sonnet", subtitle: "Fast balanced coding"),
+                HarnessModelOption(id: "haiku", label: "Claude Haiku", subtitle: "Quickest replies"),
+            ]
+        case "codex", "openai":
+            return [
+                HarnessModelOption(id: "gpt-5.3-codex", label: "GPT-5.3 Codex", subtitle: "Flagship agentic coding"),
+                HarnessModelOption(id: "gpt-5.4", label: "GPT-5.4", subtitle: "General reasoning"),
+                HarnessModelOption(id: "o3", label: "o3", subtitle: "Extended thinking"),
+            ]
+        case "grok":
+            return [
+                HarnessModelOption(id: "grok-4.7-build-fast", label: "Grok 4.7 Build Fast", subtitle: "Low-latency builds"),
+                HarnessModelOption(id: "grok-4.7", label: "Grok 4.7", subtitle: "Full flagship"),
+                HarnessModelOption(id: "grok-4.6", label: "Grok 4.6", subtitle: "Previous generation"),
+            ]
+        case "antigravity", "gemini":
+            return [
+                HarnessModelOption(id: "auto", label: "Auto", subtitle: "Recommended routing"),
+                HarnessModelOption(id: "gemini-3-pro", label: "Gemini 3 Pro", subtitle: "Deep multi-step"),
+                HarnessModelOption(id: "claude-sonnet", label: "Claude Sonnet", subtitle: "Fast coding"),
+            ]
+        case "opencode":
+            return [
+                HarnessModelOption(id: "default", label: "Default Provider", subtitle: "Configured in opencode.json"),
+                HarnessModelOption(id: "claude-sonnet", label: "Claude Sonnet", subtitle: "Balanced"),
+                HarnessModelOption(id: "gpt-5.3-codex", label: "GPT-5.3 Codex", subtitle: "OpenAI Codex"),
+            ]
+        default:
+            return []
+        }
+    }
+}
+
 enum DemoDataset {
     static let accounts: [GodTermAccount] = [
         GodTermAccount(
@@ -594,9 +639,14 @@ enum DemoDataset {
             recommended: true, pct5hLeft: 28, pct7dLeft: 54
         ),
         GodTermAccount(
-            id: "acc-5", accountNumber: 5, label: "Qwen4 Local", harness: "qwen4",
+            id: "acc-5", accountNumber: 5, label: "Qwen4 Local", harness: "qwen",
             email: "mlx@studio.local", available: true, loggedIn: true, tabsCount: 1,
             recommended: false, pct5hLeft: 100, pct7dLeft: 100
+        ),
+        GodTermAccount(
+            id: "acc-6", accountNumber: 6, label: "OpenCode Studio", harness: "opencode",
+            email: "local@opencode.ai", available: true, loggedIn: true, tabsCount: 1,
+            recommended: true, pct5hLeft: nil, pct7dLeft: nil
         ),
     ]
 
@@ -751,6 +801,26 @@ enum DemoDataset {
             ],
             sessionId: "sess-demo-107"
         ),
+        GodTermTab(
+            uid: 108,
+            id: "t108",
+            name: "OpenCode Shader Studio",
+            folder: "~/code/3d-shooter",
+            accountNumber: 6,
+            accountLabel: "OpenCode Studio",
+            harness: "opencode",
+            state: "ready",
+            label: "ready",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: Date().timeIntervalSince1970 - 180,
+            preview: "Three.js cockpit HUD and starfield shaders verified live via OpenCode.",
+            model: "qwen4-local",
+            gitFacts: GitFacts(branch: "feat/hud-shaders", dirty: 2, unpushed: 0, behind: 0),
+            positionIndex: 1,
+            sessionId: "ses_demo_108"
+        ),
     ]
 
     static let initialApprovals: [GodTermApproval] = [
@@ -801,8 +871,25 @@ enum DemoDataset {
             TranscriptTurn(
                 id: "t103-1",
                 user: "Profile why `/v1/metrics/daily` spikes above 150ms for large workspaces.",
-                assistant: "EXPLAIN QUERY PLAN showed a full scan on `events` when filtering by `org_id` + `created_at`.\n\nAdded covering index `idx_events_org_created_val` and verified p99 dropped from **184ms → 19ms** on the 2.4M-row fixture.",
-                tools: ["run_command", "edit_file", "run_command"]
+                assistant: """
+### Covering Index Optimization
+
+`EXPLAIN QUERY PLAN` showed a full table scan on `events` when filtering by `org_id` + `created_at`.
+
+```sql
+CREATE INDEX idx_events_org_created_val
+  ON events (org_id, created_at DESC, value);
+```
+
+- Verified **p99 latency dropped from 184ms → 19ms** on the 2.4M-row fixture.
+""",
+                thinking: "First run EXPLAIN QUERY PLAN on the daily metrics query to check whether SQLite is using a temp B-tree for ORDER BY created_at. A covering index on (org_id, created_at, value) should eliminate both the scan and row lookup.",
+                tools: ["exec_command", "apply_patch", "exec_command"],
+                toolCalls: [
+                    ToolCallItem(id: "t103-tc1", name: "exec_command", detail: "sqlite3 analytics.db 'EXPLAIN QUERY PLAN ...'"),
+                    ToolCallItem(id: "t103-tc2", name: "apply_patch", detail: "migrations/019_events_covering.sql"),
+                    ToolCallItem(id: "t103-tc3", name: "exec_command", detail: "cargo test --release metrics_bench"),
+                ]
             )
         ],
         "t104": [
@@ -862,6 +949,30 @@ struct LoopedDepthConfig {
                     ToolCallItem(id: "tc-1", name: "Read", detail: "src/scene.ts"),
                     ToolCallItem(id: "tc-2", name: "Edit", detail: "src/waterShader.glsl"),
                     ToolCallItem(id: "tc-3", name: "Bash", detail: "npm run build && npm test"),
+                ]
+            )
+        ],
+        "t108": [
+            TranscriptTurn(
+                id: "t108-1",
+                user: "Build the cockpit HUD shader overlay and verify it in Chrome.",
+                assistant: """
+### Cockpit HUD Shader Live
+
+Created the procedural reticle and thruster gauges in `src/hud.ts` and verified clean 60fps rendering in Chrome.
+
+```ts
+export const hudUniforms = {
+  uTime: { value: 0 },
+  uGlow: { value: 0.85 },
+};
+```
+""",
+                thinking: "Attach the HUD canvas plane in camera space so pitch/roll maneuvers keep the reticle aligned with the forward vector.",
+                tools: ["write", "bash"],
+                toolCalls: [
+                    ToolCallItem(id: "t108-tc1", name: "write", detail: "src/hud.ts"),
+                    ToolCallItem(id: "t108-tc2", name: "bash", detail: "npm run preview -- --port 8385"),
                 ]
             )
         ],

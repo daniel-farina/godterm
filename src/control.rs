@@ -4148,15 +4148,40 @@ impl App {
                         let cdir = self.cfg.accounts[a].config_dir();
                         crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
                     });
-                    let page = path
-                        .as_deref()
-                        .map(|p| crate::handoff::read_rich_turns_page(harness, p, offset, max_turns))
-                        .unwrap_or(crate::handoff::RichTurnPage {
+                    let is_opencode_backed = harness == crate::harness::Harness::OpenCode
+                        || (harness == crate::harness::Harness::Qwen
+                            && tab.qwen_harness == Some(crate::qwen4::QwenHarness::OpenCode));
+                    let page = if let Some(p) = path.as_deref() {
+                        crate::handoff::read_rich_turns_page(harness, p, offset, max_turns)
+                    } else if is_opencode_backed {
+                        let cdir = self.panes[sl]
+                            .account
+                            .map(|a| self.cfg.accounts[a].config_dir())
+                            .unwrap_or_else(crate::config::home_dir);
+                        crate::handoff::find_opencode_db(&cdir)
+                            .map(|db| {
+                                crate::handoff::read_opencode_rich_page(
+                                    &db,
+                                    tab.session_id.as_deref(),
+                                    Some(&tab.cwd),
+                                    offset,
+                                    max_turns,
+                                )
+                            })
+                            .unwrap_or(crate::handoff::RichTurnPage {
+                                turns: vec![],
+                                total: 0,
+                                has_more: false,
+                                next_offset: offset,
+                            })
+                    } else {
+                        crate::handoff::RichTurnPage {
                             turns: vec![],
                             total: 0,
                             has_more: false,
                             next_offset: offset,
-                        });
+                        }
+                    };
                     let turns: Vec<Value> = page
                         .turns
                         .into_iter()

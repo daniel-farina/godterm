@@ -172,5 +172,30 @@ final class GodTermTests: XCTestCase {
         for (k, v) in client.transcripts where k != "t4" {
             XCTAssertLessThanOrEqual(v.count, 4)
         }
+
+        // iPad Split View regression: old workspace onDisappear with keepingActive: nil
+        // must never evict the newly active workspace tab tracked in activeWorkspaceTabId.
+        client.transcripts["t5"] = turns
+        client.activeWorkspaceTabId = "t5"
+        client.trimTranscriptMemory(keepingActive: nil, maxCachedTabs: 2, maxInactiveTurns: 4)
+        XCTAssertEqual(client.transcripts["t5"]?.count, 12)
+    }
+
+    func testHarnessModelCatalogCoversAllMajorHarnesses() {
+        XCTAssertGreaterThanOrEqual(HarnessModelCatalog.options(for: "claude").count, 3)
+        XCTAssertGreaterThanOrEqual(HarnessModelCatalog.options(for: "codex").count, 3)
+        XCTAssertGreaterThanOrEqual(HarnessModelCatalog.options(for: "grok").count, 3)
+        XCTAssertGreaterThanOrEqual(HarnessModelCatalog.options(for: "antigravity").count, 3)
+        XCTAssertGreaterThanOrEqual(HarnessModelCatalog.options(for: "opencode").count, 2)
+    }
+
+    func testUnifiedDiffLineClassification() {
+        XCTAssertEqual(DiffLineKind.classify("diff --git a/foo.rs b/foo.rs"), .fileHeader)
+        XCTAssertEqual(DiffLineKind.classify("--- a/foo.rs"), .fileHeader)
+        XCTAssertEqual(DiffLineKind.classify("+++ b/foo.rs"), .fileHeader)
+        XCTAssertEqual(DiffLineKind.classify("@@ -10,4 +10,8 @@ fn main()"), .hunk)
+        XCTAssertEqual(DiffLineKind.classify("+    let x = 42;"), .added)
+        XCTAssertEqual(DiffLineKind.classify("-    let x = 0;"), .removed)
+        XCTAssertEqual(DiffLineKind.classify("     Ok(())"), .context)
     }
 }

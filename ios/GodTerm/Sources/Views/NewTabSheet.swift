@@ -9,6 +9,7 @@ struct NewTabSheet: View {
     var onCreated: ((String?) -> Void)? = nil
 
     @State private var selectedHarness: String = ""
+    @State private var selectedQwenBackend: String = "claude" // claude | opencode | qwen_code
     @State private var selectedAccountNumber: Int = 1
     @State private var folderPath: String = ""
     @State private var tabName: String = ""
@@ -26,7 +27,15 @@ struct NewTabSheet: View {
                 out.append(k)
             }
         }
+        // Always offer Qwen4 (local MLX) so users can launch Qwen4 via Claude Code / OpenCode / Qwen Code
+        if !out.contains(where: { $0.hasPrefix("qwen") }) {
+            out.append("qwen")
+        }
         return out.isEmpty ? ["claude"] : out
+    }
+
+    private var isQwenSelected: Bool {
+        selectedHarness.lowercased().hasPrefix("qwen")
     }
 
     private var accountsForSelectedHarness: [GodTermAccount] {
@@ -56,7 +65,11 @@ struct NewTabSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     providerSection
-                    accountSection
+                    if isQwenSelected {
+                        qwenBackendSection
+                    } else {
+                        accountSection
+                    }
                     folderSection
                     detailsSection
                 }
@@ -124,7 +137,52 @@ struct NewTabSheet: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("providerPill_\(h.lowercased())")
                     }
+                }
+            }
+        }
+    }
+
+    private var qwenBackendSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Qwen4 CLI Harness")
+                .font(.caption.weight(.bold))
+                .textCase(.uppercase)
+                .foregroundStyle(GodTermTheme.faint)
+
+            HStack(spacing: 8) {
+                ForEach([
+                    ("claude", "Claude Code", "Best tools"),
+                    ("opencode", "OpenCode", "Native TUI"),
+                    ("qwen_code", "Qwen Code", "Official CLI"),
+                ], id: \.0) { id, title, sub in
+                    let on = selectedQwenBackend == id
+                    Button {
+                        Haptics.light()
+                        selectedQwenBackend = id
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text(title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(on ? .white : GodTermTheme.fg)
+                            Text(sub)
+                                .font(.caption2)
+                                .foregroundStyle(on ? Color.white.opacity(0.78) : GodTermTheme.faint)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            on ? GodTermTheme.mauve.opacity(0.35) : GodTermTheme.surface,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(on ? GodTermTheme.mauve : GodTermTheme.border, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("qwenBackend_\(id)")
                 }
             }
         }
@@ -349,8 +407,14 @@ struct NewTabSheet: View {
         guard !isCreating else { return }
         isCreating = true
         Task {
+            var accountToUse = selectedAccountNumber
+            if isQwenSelected {
+                if let ensured = await client.ensureQwen4Account(harness: selectedQwenBackend) {
+                    accountToUse = ensured
+                }
+            }
             let openedId = await client.openTab(
-                account: selectedAccountNumber,
+                account: accountToUse,
                 dir: folderPath.isEmpty ? nil : folderPath,
                 name: tabName.isEmpty ? nil : tabName,
                 prompt: initialPrompt.isEmpty ? nil : initialPrompt,

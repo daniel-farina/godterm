@@ -1080,6 +1080,319 @@ fn parse_grok_rich(lines: &[String]) -> Vec<RichTurn> {
     turns
 }
 
+fn summarize_apply_patch(input: &str) -> Option<String> {
+    for line in input.lines() {
+        let t = line.trim();
+        for prefix in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let cleaned = rest.trim();
+                if !cleaned.is_empty() {
+                    return Some(compact_path_detail(cleaned));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_codex_rich(lines: &[String]) -> Vec<RichTurn> {
+    let mut turns: Vec<RichTurn> = vec![];
+    for line in lines {
+        if !line.contains("\"event_msg\"") && !line.contains("\"response_item\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = &v["payload"];
+        let pty = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        match (ty, pty) {
+            ("event_msg", "user_message") => {
+                if let Some(msg) = payload.get("message").and_then(Value::as_str).map(str::trim) {
+                    if !msg.is_empty() {
+                        turns.push(RichTurn::new(msg.to_string(), None));
+                    }
+                }
+            }
+            ("event_msg", "agent_message") => {
+                if let Some(msg) = payload.get("message").and_then(Value::as_str).map(str::trim) {
+                    if !msg.is_empty() {
+                        let last = ensure_turn_mut(&mut turns);
+                        match &mut last.assistant {
+                            Some(prev) if !prev.ends_with(msg) => {
+                                prev.push_str("\n\n");
+                                prev.push_str(msg);
+                            }
+                            None => last.assistant = Some(msg.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ("event_msg", "task_complete") => {
+                if let Some(msg) = payload
+                    .get("last_agent_message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    if !msg.is_empty() {
+                        let last = ensure_turn_mut(&mut turns);
+                        match &mut last.assistant {
+                            Some(prev) if !prev.contains(msg) => {
+                                prev.push_str("\n\n");
+                                prev.push_str(msg);
+                            }
+                            None => last.assistant = Some(msg.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ("event_msg", "web_search_end") => {
+                let last = ensure_turn_mut(&mut turns);
+                let q = payload.get("query").and_then(Value::as_str);
+                let detail = q.map(|s| truncate_inline(s, 64));
+                if last.tools.len() < 40 {
+                    last.tools.push("web_search".to_string());
+                    last.tool_calls.push(ToolCallSummary {
+                        name: "web_search".to_string(),
+                        detail,
+                    });
+                }
+            }
+            ("event_msg", "mcp_tool_call_end") => {
+                let inv = &payload["invocation"];
+                if let Some(tool) = inv.get("tool").and_then(Value::as_str) {
+                    let last = ensure_turn_mut(&mut turns);
+                    push_tool_call(last, tool, inv.get("arguments"));
+                }
+            }
+            ("response_item", "reasoning") => {
+                let last = ensure_turn_mut(&mut turns);
+                if let Some(arr) = payload.get("summary").and_then(Value::as_array) {
+                    for s in arr {
+                        if let Some(txt) = s.get("text").and_then(Value::as_str) {
+                            append_thinking(&mut last.thinking, txt);
+                        }
+                    }
+                }
+                if let Some(arr) = payload.get("content").and_then(Value::as_array) {
+                    for c in arr {
+                        if let Some(txt) = c.get("text").and_then(Value::as_str) {
+                            append_thinking(&mut last.thinking, txt);
+                        }
+                    }
+                }
+            }
+            ("response_item", "function_call") => {
+                if let Some(name) = payload.get("name").and_then(Value::as_str) {
+                    let last = ensure_turn_mut(&mut turns);
+                    push_tool_call(last, name, payload.get("arguments"));
+                }
+            }
+            ("response_item", "custom_tool_call") => {
+                if let Some(name) = payload.get("name").and_then(Value::as_str) {
+                    let last = ensure_turn_mut(&mut turns);
+                    let detail = payload
+                        .get("input")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| {
+                            if name == "apply_patch" {
+                                summarize_apply_patch(raw)
+                            } else {
+                                Some(truncate_inline(raw, 64))
+                            }
+                        });
+                    if last.tools.len() < 40 {
+                        let short = short_tool_name(name).to_string();
+                        last.tools.push(short.clone());
+                        last.tool_calls.push(ToolCallSummary {
+                            name: short,
+                            detail,
+                        });
+                    }
+                }
+            }
+            ("response_item", "message") => {
+                let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                if role == "assistant" {
+                    if let Some(t) = value_text(&payload["content"]) {
+                        let last = ensure_turn_mut(&mut turns);
+                        if last.assistant.is_none() {
+                            last.assistant = Some(t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+pub fn find_opencode_db(config_dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        config_dir.join("opencode.db"),
+        config_dir.join(".local/share/opencode/opencode.db"),
+        crate::config::home_dir().join(".local/share/opencode/opencode.db"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn sql_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn read_opencode_rich(
+    db_path: &Path,
+    session_id: Option<&str>,
+    cwd: Option<&Path>,
+) -> Vec<RichTurn> {
+    if !db_path.is_file() {
+        return vec![];
+    }
+    let resolved_sid: Option<String> = if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        Some(sid.trim().to_string())
+    } else if let Some(dir) = cwd {
+        let dir_str = dir.to_string_lossy();
+        let q = format!(
+            "SELECT id FROM session WHERE directory = {} ORDER BY time_updated DESC LIMIT 1;",
+            sql_quote(&dir_str)
+        );
+        std::process::Command::new("sqlite3")
+            .args(["-readonly", &db_path.to_string_lossy(), &q])
+            .output()
+            .ok()
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            })
+    } else {
+        None
+    };
+
+    let Some(sid) = resolved_sid else {
+        return vec![];
+    };
+
+    let sql = format!(
+        "SELECT m.id, hex(m.data), COALESCE(hex(p.data), '') \
+         FROM message m \
+         LEFT JOIN part p ON p.message_id = m.id \
+         WHERE m.session_id = {} \
+         ORDER BY m.time_created ASC, m.id ASC, p.time_created ASC, p.id ASC;",
+        sql_quote(&sid)
+    );
+    let Ok(out) = std::process::Command::new("sqlite3")
+        .args(["-readonly", "-separator", "\t", &db_path.to_string_lossy(), &sql])
+        .output()
+    else {
+        return vec![];
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut turns: Vec<RichTurn> = vec![];
+    let mut last_user_msg_id = String::new();
+
+    for line in stdout.lines() {
+        let mut cols = line.split('\t');
+        let Some(msg_id) = cols.next() else { continue };
+        let Some(msg_hex) = cols.next() else { continue };
+        let part_hex = cols.next().unwrap_or("");
+        let Some(msg_bytes) = hex_decode(msg_hex.trim()) else { continue };
+        let Ok(msg_v) = serde_json::from_slice::<Value>(&msg_bytes) else { continue };
+        let role = msg_v.get("role").and_then(Value::as_str).unwrap_or("");
+
+        let part_v: Option<Value> = (!part_hex.trim().is_empty())
+            .then(|| hex_decode(part_hex.trim()))
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+
+        match role {
+            "user" => {
+                if let Some(pv) = &part_v {
+                    if pv.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(t) = pv.get("text").and_then(Value::as_str).map(str::trim) {
+                            if !t.is_empty() {
+                                if last_user_msg_id != msg_id {
+                                    last_user_msg_id = msg_id.to_string();
+                                    turns.push(RichTurn::new(t.to_string(), None));
+                                } else if let Some(last) = turns.last_mut() {
+                                    last.user.push('\n');
+                                    last.user.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(pv) = &part_v {
+                    match pv.get("type").and_then(Value::as_str) {
+                        Some("reasoning") => {
+                            if let Some(th) = pv.get("text").and_then(Value::as_str) {
+                                let last = ensure_turn_mut(&mut turns);
+                                append_thinking(&mut last.thinking, th);
+                            }
+                        }
+                        Some("tool") => {
+                            if let Some(tool_name) = pv.get("tool").and_then(Value::as_str) {
+                                let last = ensure_turn_mut(&mut turns);
+                                let input = pv.get("state").and_then(|s| s.get("input"));
+                                push_tool_call(last, tool_name, input);
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(t) = pv.get("text").and_then(Value::as_str).map(str::trim) {
+                                if !t.is_empty() {
+                                    let last = ensure_turn_mut(&mut turns);
+                                    match &mut last.assistant {
+                                        Some(prev) if !prev.ends_with(t) => {
+                                            prev.push_str("\n\n");
+                                            prev.push_str(t);
+                                        }
+                                        None => last.assistant = Some(t.to_string()),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+pub fn read_opencode_rich_page(
+    db_path: &Path,
+    session_id: Option<&str>,
+    cwd: Option<&Path>,
+    offset: usize,
+    limit: usize,
+) -> RichTurnPage {
+    let limit = limit.clamp(1, 80);
+    let all = read_opencode_rich(db_path, session_id, cwd);
+    let total = all.len();
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(limit);
+    let slice = if start < end {
+        all[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    RichTurnPage {
+        has_more: start > 0,
+        next_offset: offset.saturating_add(slice.len()),
+        total,
+        turns: slice,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RichTurnPage {
     pub turns: Vec<RichTurn>,
@@ -1140,7 +1453,7 @@ pub fn read_rich_turns_page(
         let mut used_window = 0usize;
         let mut full = false;
         let parsed = match harness {
-            Harness::Claude | Harness::Qwen | Harness::Antigravity | Harness::Grok => {
+            Harness::Claude | Harness::Qwen | Harness::Antigravity | Harness::Grok | Harness::Codex => {
                 let mut acc = Vec::new();
                 for window in [256 * 1024usize, 1024 * 1024, 3 * 1024 * 1024, 6 * 1024 * 1024] {
                     used_window = window;
@@ -1149,6 +1462,7 @@ pub fn read_rich_turns_page(
                         Harness::Claude | Harness::Qwen => parse_claude_rich(&lines),
                         Harness::Antigravity => parse_antigravity_rich(&lines),
                         Harness::Grok => parse_grok_rich(&lines),
+                        Harness::Codex => parse_codex_rich(&lines),
                         _ => unreachable!(),
                     };
                     full = file_len <= window as u64;
@@ -1162,12 +1476,9 @@ pub fn read_rich_turns_page(
                 full = true;
                 read_cursor_rich(path)
             }
-            Harness::Codex | Harness::OpenCode => {
+            Harness::OpenCode => {
                 full = true;
-                read_exchanges(harness, path, need.saturating_add(20))
-                    .into_iter()
-                    .map(|e| RichTurn::new(e.user, e.assistant))
-                    .collect()
+                read_opencode_rich(path, None, None)
             }
         };
         if let Ok(mut guard) = cache.lock() {
@@ -1472,6 +1783,83 @@ mod tests {
         assert_eq!(arich[0].thinking.as_deref(), Some("Inspecting test suite"));
         assert_eq!(arich[0].tool_calls[0].name, "read_file");
         assert_eq!(arich[0].tool_calls[0].detail.as_deref(), Some("tests/main.rs"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_codex_and_opencode_rich_thinking_and_tool_calls() {
+        let dir = std::env::temp_dir().join(format!("gt-handoff-codex-oc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Codex rollout JSONL with reasoning, exec_command, apply_patch, web_search, task_complete
+        let codex = dir.join("rollout-test.jsonl");
+        fs::write(
+            &codex,
+            concat!(
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Optimize SQLite query"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Check EXPLAIN QUERY PLAN before adding index."}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sqlite3 app.db 'EXPLAIN QUERY PLAN SELECT * FROM events'\"}"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: /Users/dan/app/src/db.rs\n@@\n+CREATE INDEX idx_ev"}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"web_search_end","query":"sqlite covering index"}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Added covering index; p99 dropped to 19ms."}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let crich = read_rich_turns(Harness::Codex, &codex, 5);
+        assert_eq!(crich.len(), 1);
+        assert_eq!(crich[0].user, "Optimize SQLite query");
+        assert_eq!(
+            crich[0].thinking.as_deref(),
+            Some("Check EXPLAIN QUERY PLAN before adding index.")
+        );
+        assert_eq!(crich[0].tool_calls.len(), 3);
+        assert_eq!(crich[0].tool_calls[0].name, "exec_command");
+        assert!(crich[0].tool_calls[0].detail.as_deref().unwrap().contains("sqlite3"));
+        assert_eq!(crich[0].tool_calls[1].name, "apply_patch");
+        assert_eq!(crich[0].tool_calls[1].detail.as_deref(), Some("src/db.rs"));
+        assert_eq!(crich[0].tool_calls[2].name, "web_search");
+        assert_eq!(
+            crich[0].assistant.as_deref(),
+            Some("Added covering index; p99 dropped to 19ms.")
+        );
+
+        // 2. OpenCode SQLite DB (matching real opencode.db schema)
+        let db = dir.join("opencode.db");
+        let init_sql = r#"
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_updated INTEGER NOT NULL);
+            CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+            INSERT INTO session VALUES ('ses_1', '/Users/dan/demo', 100);
+            INSERT INTO message VALUES ('m1', 'ses_1', 10, '{"role":"user"}');
+            INSERT INTO part VALUES ('p1', 'm1', 'ses_1', 11, '{"type":"text","text":"Build shader preview"}');
+            INSERT INTO message VALUES ('m2', 'ses_1', 20, '{"role":"assistant"}');
+            INSERT INTO part VALUES ('p2', 'm2', 'ses_1', 21, '{"type":"reasoning","text":"Check Three.js camera uniforms first."}');
+            INSERT INTO part VALUES ('p3', 'm2', 'ses_1', 22, '{"type":"tool","tool":"bash","state":{"input":{"command":"npm run dev"}}}');
+            INSERT INTO part VALUES ('p4', 'm2', 'ses_1', 23, '{"type":"text","text":"Shader preview is live on localhost:5173."}');
+        "#;
+        let st = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(init_sql)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let oc = read_opencode_rich_page(&db, None, Some(Path::new("/Users/dan/demo")), 0, 8);
+        assert_eq!(oc.turns.len(), 1);
+        assert_eq!(oc.turns[0].user, "Build shader preview");
+        assert_eq!(
+            oc.turns[0].thinking.as_deref(),
+            Some("Check Three.js camera uniforms first.")
+        );
+        assert_eq!(oc.turns[0].tool_calls.len(), 1);
+        assert_eq!(oc.turns[0].tool_calls[0].name, "bash");
+        assert_eq!(oc.turns[0].tool_calls[0].detail.as_deref(), Some("npm run dev"));
+        assert_eq!(
+            oc.turns[0].assistant.as_deref(),
+            Some("Shader preview is live on localhost:5173.")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

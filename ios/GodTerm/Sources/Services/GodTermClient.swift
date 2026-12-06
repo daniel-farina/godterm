@@ -40,6 +40,7 @@ final class GodTermClient: ObservableObject {
     static let olderTranscriptBatch = 12
     private var transcriptLoadedLimits: [String: Int] = [:]
     private var transcriptLRU: [String] = []
+    var activeWorkspaceTabId: String?
     private var memoryWarningObserver: NSObjectProtocol?
     @Published var toastMessage: String?
     @Published var selectedMainTab: Int = 0
@@ -88,19 +89,23 @@ final class GodTermClient: ObservableObject {
 
     func handleMemoryWarning() {
         MarkdownParser.clearCache()
-        trimTranscriptMemory(keepingActive: transcriptLRU.last, maxCachedTabs: 1, maxInactiveTurns: 0)
-        screenTails.removeAll()
+        trimTranscriptMemory(keepingActive: activeWorkspaceTabId ?? transcriptLRU.last, maxCachedTabs: 1, maxInactiveTurns: 0)
+        if !isDemo {
+            screenTails.removeAll()
+        }
     }
 
     /// Keeps iOS RAM lean by trimming inactive tab transcripts and capping cached tabs via LRU.
     func trimTranscriptMemory(keepingActive activeId: String?, maxCachedTabs: Int = 3, maxInactiveTurns: Int = 4) {
-        if let activeId {
-            transcriptLRU.removeAll { $0 == activeId }
-            transcriptLRU.append(activeId)
+        if isDemo { return }
+        let protectedId = activeId ?? activeWorkspaceTabId
+        if let protectedId {
+            transcriptLRU.removeAll { $0 == protectedId }
+            transcriptLRU.append(protectedId)
         }
         let keepSet = Set(transcriptLRU.suffix(maxCachedTabs))
         for tabId in Array(transcripts.keys) {
-            if tabId == activeId { continue }
+            if tabId == protectedId { continue }
             if !keepSet.contains(tabId) || maxInactiveTurns == 0 {
                 transcripts.removeValue(forKey: tabId)
                 transcriptHasMore.removeValue(forKey: tabId)
@@ -1254,6 +1259,35 @@ final class GodTermClient: ObservableObject {
         return openedId
     }
 
+    func ensureQwen4Account(harness: String) async -> Int? {
+        if isDemo {
+            return accounts.first(where: { $0.harness.lowercased().hasPrefix("qwen") })?.accountNumber ?? 5
+        }
+        let resp = await callTool("qwen4_ensure_account", args: ["harness": harness], timeoutSeconds: 15)
+        if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return nil
+        }
+        return (resp["account"] as? NSNumber)?.intValue
+    }
+
+    func setTabModel(_ tab: GodTermTab, model: String) async {
+        Haptics.light()
+        if isDemo {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].model = model
+            }
+            showToast("Model set to \(model)")
+            return
+        }
+        let resp = await callTool("set_tab_model", args: ["tab": tab.id, "model": model], timeoutSeconds: 15)
+        if let err = resp["error"] as? String, !err.isEmpty {
+            showToast(err)
+        } else {
+            showToast(resp["say"] as? String ?? "Model switched to \(model)")
+        }
+    }
+
     func togglePin(tab: GodTermTab) async {
         Haptics.light()
         if isDemo {
@@ -1428,6 +1462,120 @@ final class GodTermClient: ObservableObject {
             untracked: ch["untracked"] as? [String] ?? [],
             commits: commits
         ))
+    }
+
+    func fetchGitDiff(for tab: GodTermTab, file: String? = nil) async -> Result<String, Error> {
+        if isDemo {
+            let target = file ?? "src/webhooks/stripe.rs"
+            return .success("""
+            diff --git a/\(target) b/\(target)
+            --- a/\(target)
+            +++ b/\(target)
+            @@ -42,8 +42,14 @@ pub async fn handle_webhook(event: StripeEvent, db: &Pool) -> Result<()> {
+            -    credit_account(db, &event.account_id, event.amount).await?;
+            +    let inserted = sqlx::query!(
+            +        "INSERT INTO webhook_events (provider, event_id) VALUES ('stripe', $1) ON CONFLICT DO NOTHING",
+            +        event.id
+            +    ).execute(db).await?.rows_affected();
+            +    if inserted == 0 {
+            +        return Ok(()); // Idempotent replay
+            +    }
+            +    credit_account(db, &event.account_id, event.amount).await?;
+                 Ok(())
+             }
+            """)
+        }
+        var args: [String: Any] = ["tab": tab.id]
+        if let file, !file.isEmpty { args["file"] = file }
+        let res = await callTool("git_diff", args: args, timeoutSeconds: 15)
+        let payload = (res["result"] as? [String: Any]) ?? res
+        if let err = payload["error"] as? String, !err.isEmpty {
+            return .failure(NSError(domain: "GodTerm", code: 3, userInfo: [NSLocalizedDescriptionKey: err]))
+        }
+        let diff = payload["diff"] as? String ?? ""
+        return .success(diff)
+    }
+
+    // MARK: - Sessions & Archived Tabs
+
+    func fetchArchivedTabs() async -> [ArchivedTabItem] {
+        if isDemo {
+            return [
+                ArchivedTabItem(id: "arch-1", name: "Codex Billing Migration", folder: "~/code/payments-api", harness: "codex", archivedAt: "2h ago"),
+                ArchivedTabItem(id: "arch-2", name: "OpenCode Shaders v1", folder: "~/code/3d-shooter", harness: "opencode", archivedAt: "1d ago"),
+            ]
+        }
+        let res = await callTool("list_archived", args: [:], timeoutSeconds: 12)
+        let payload = (res["result"] as? [String: Any]) ?? res
+        let rows = payload["archived"] as? [[String: Any]] ?? []
+        return rows.enumerated().map { idx, row in
+            ArchivedTabItem(
+                id: row["id"] as? String ?? row["name"] as? String ?? "arch-\(idx)",
+                name: row["name"] as? String ?? "Archived Tab",
+                folder: row["folder"] as? String ?? row["cwd"] as? String ?? "",
+                harness: row["harness"] as? String ?? "claude",
+                archivedAt: row["when"] as? String ?? row["archived_at"] as? String ?? ""
+            )
+        }
+    }
+
+    func restoreArchivedTab(id: String, name: String) async -> String? {
+        Haptics.medium()
+        if isDemo {
+            showToast("Restored \(name)")
+            return tabs.first?.id
+        }
+        let res = await callTool("restore_archived", args: ["tab": name], timeoutSeconds: 20)
+        let payload = (res["result"] as? [String: Any]) ?? res
+        if let err = payload["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return nil
+        }
+        showToast(payload["say"] as? String ?? "Restored \(name)")
+        return payload["tab"] as? String ?? payload["tab_id"] as? String
+    }
+
+    func fetchSessionHistory() async -> [SessionHistoryItem] {
+        if isDemo {
+            return [
+                SessionHistoryItem(id: "s1", sessionId: "rollout-019dd0bc", title: "Squadron X shader uniforms & fog", folder: "~/code/gamev1", harness: "codex", when: "3h ago", openInTab: nil),
+                SessionHistoryItem(id: "s2", sessionId: "ses_1ead00cb", title: "Game preview & X-wing cockpit", folder: "~/code/3d-shooter", harness: "opencode", when: "5h ago", openInTab: "t108"),
+                SessionHistoryItem(id: "s3", sessionId: "sess-qwen-42", title: "Looped-Qwen4 T=2 island lighting", folder: "~/qwen4_demo", harness: "qwen", when: "12m ago", openInTab: "t107"),
+            ]
+        }
+        let res = await callTool("sessions", args: ["limit": 25], timeoutSeconds: 15)
+        let payload = (res["result"] as? [String: Any]) ?? res
+        let rows = payload["sessions"] as? [[String: Any]] ?? []
+        return rows.enumerated().map { idx, row in
+            let sid = row["id"] as? String ?? row["session_id"] as? String ?? "s-\(idx)"
+            let openTab: String? = (row["open_in_tab"] as? String)
+                ?? (row["open_in_tab"] as? NSNumber).map { "t\($0.intValue)" }
+            return SessionHistoryItem(
+                id: "\(sid)-\(idx)",
+                sessionId: sid,
+                title: row["title"] as? String ?? row["summary"] as? String ?? row["first_prompt"] as? String ?? sid,
+                folder: row["folder"] as? String ?? row["cwd"] as? String ?? "",
+                harness: row["harness"] as? String ?? "claude",
+                when: row["when"] as? String ?? row["age"] as? String ?? "",
+                openInTab: openTab
+            )
+        }
+    }
+
+    func resumeSession(_ item: SessionHistoryItem) async -> String? {
+        Haptics.medium()
+        if isDemo {
+            showToast("Resumed \(item.title)")
+            return tabs.first?.id
+        }
+        let res = await callTool("open_session", args: ["session": item.sessionId], timeoutSeconds: 25)
+        let payload = (res["result"] as? [String: Any]) ?? res
+        if let err = payload["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return nil
+        }
+        showToast(payload["say"] as? String ?? "Resumed session")
+        return payload["tab"] as? String ?? payload["tab_id"] as? String
     }
 
     // MARK: - Image Upload & Resizing

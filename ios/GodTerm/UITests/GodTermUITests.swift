@@ -86,4 +86,81 @@ final class GodTermUITests: XCTestCase {
         termBtn.tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'zsh'")).firstMatch.waitForExistence(timeout: 4))
     }
+
+    func testCodexChatThinkingToolTraceAndSQLCodeBlock() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-tab", "codex"]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["SQLite Query Optimizer"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Copy"].waitForExistence(timeout: 4))
+
+        let thinkingBtn = app.buttons["thinkingToggleButton"]
+        XCTAssertTrue(thinkingBtn.waitForExistence(timeout: 4))
+        thinkingBtn.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'EXPLAIN QUERY PLAN'")).firstMatch.waitForExistence(timeout: 3))
+
+        let toolsBtn = app.buttons["toolsToggleButton"]
+        XCTAssertTrue(toolsBtn.waitForExistence(timeout: 4))
+        toolsBtn.tap()
+        XCTAssertTrue(app.staticTexts["migrations/019_events_covering.sql"].waitForExistence(timeout: 3))
+    }
+
+    func testOpenCodeChatThinkingToolsAndTSCodeBlock() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-tab", "opencode"]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["OpenCode Shader Studio"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Copy"].waitForExistence(timeout: 4))
+
+        let toolsBtn = app.buttons["toolsToggleButton"]
+        XCTAssertTrue(toolsBtn.waitForExistence(timeout: 4))
+        toolsBtn.tap()
+        XCTAssertTrue(app.staticTexts["src/hud.ts"].waitForExistence(timeout: 3))
+    }
+
+    func testNewTabSheetMultiHarnessAndQwen4Backends() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-new-tab"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["New Tab"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["providerPill_codex"].exists)
+        XCTAssertTrue(app.buttons["providerPill_opencode"].exists)
+
+        let qwenPill = app.buttons["providerPill_qwen"]
+        XCTAssertTrue(qwenPill.waitForExistence(timeout: 4))
+        qwenPill.tap()
+
+        XCTAssertTrue(app.buttons["qwenBackend_claude"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["qwenBackend_opencode"].exists)
+        XCTAssertTrue(app.buttons["qwenBackend_qwen_code"].exists)
+    }
+
+    func testGitStatusAndRedGreenDiffViewer() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-tab", "t101", "-open-git"]
+        app.launch()
+
+        let fileBtn = app.buttons["gitFileRow_src/webhooks/stripe.rs"]
+        XCTAssertTrue(fileBtn.waitForExistence(timeout: 6))
+        fileBtn.tap()
+
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'webhook_events'")).firstMatch.waitForExistence(timeout: 4))
+    }
+
+    func testSessionsAndArchivedTabsSheet() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-sessions"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Sessions & Archive"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Codex Billing Migration"].waitForExistence(timeout: 4))
+
+        let sessionsSeg = app.buttons["Sessions"]
+        XCTAssertTrue(sessionsSeg.exists)
+        sessionsSeg.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Squadron X'")).firstMatch.waitForExistence(timeout: 4))
+    }
 }

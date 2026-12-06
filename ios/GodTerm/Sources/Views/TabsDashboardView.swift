@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TabsDashboardView: View {
     @EnvironmentObject private var client: GodTermClient
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var searchText = ""
     @State private var selectedFilter: TabFilter = .all
     @State private var workingTimeframe: WorkingTimeframe = .now
@@ -12,9 +13,11 @@ struct TabsDashboardView: View {
     @State private var grouping: TabGrouping = .account
     @State private var sortOrder: TabSort = .tabOrder
     @State private var navPath = NavigationPath()
+    @State private var splitSelectedTabId: String? = nil
     @State private var didHandleLaunchTab = false
 
     @State private var showNewTabSheet = false
+    @State private var showSessionsSheet = false
     @State private var newTabPresetDir: String? = nil
     @State private var renamingTab: GodTermTab? = nil
     @State private var renameDraft: String = ""
@@ -166,157 +169,243 @@ struct TabsDashboardView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $navPath) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    statusSummaryHeader
-
-                    if !harnessRingItems.isEmpty {
-                        HarnessFilterRingBar(
-                            items: harnessRingItems,
-                            totalTabs: client.tabs.count,
-                            anyNeedsAttention: client.tabs.contains(where: \.needsAttention),
-                            selectedHarness: $selectedHarness
-                        )
-                    }
-
-                    filterStrip
-
-                    if selectedFilter == .working {
-                        workingTimeframeStrip
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-
-                    if filteredTabs.isEmpty {
-                        emptyState
+        Group {
+            if sizeClass == .regular {
+                NavigationSplitView {
+                    hubContent(isSplit: true)
+                        .navigationSplitViewColumnWidth(min: 330, ideal: 375, max: 440)
+                } detail: {
+                    if let selectedId = splitSelectedTabId ?? client.tabs.first?.id {
+                        TabWorkspaceView(tabId: selectedId)
+                            .id(selectedId)
                     } else {
-                        ForEach(groupedSections) { section in
-                            VStack(alignment: .leading, spacing: 8) {
-                                if !section.title.isEmpty {
-                                    sectionHeader(section)
-                                }
+                        ContentUnavailableView(
+                            "Select a Tab",
+                            systemImage: "square.grid.2x2",
+                            description: Text("Pick any agent tab from the sidebar or tap + to launch a new one.")
+                        )
+                        .background(GodTermTheme.bg.ignoresSafeArea())
+                    }
+                }
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                NavigationStack(path: $navPath) {
+                    hubContent(isSplit: false)
+                        .navigationDestination(for: String.self) { tabId in
+                            TabWorkspaceView(tabId: tabId)
+                        }
+                }
+            }
+        }
+        .sheet(isPresented: $showNewTabSheet) {
+            NewTabSheet(
+                presetHarness: selectedHarness,
+                presetDir: newTabPresetDir
+            ) { openedId in
+                if let openedId, !openedId.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        navigateToTab(openedId)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showSessionsSheet) {
+            SessionsSheet { openedId in
+                if let openedId, !openedId.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        navigateToTab(openedId)
+                    }
+                }
+            }
+        }
+        .alert("Rename Tab", isPresented: Binding(
+            get: { renamingTab != nil },
+            set: { if !$0 { renamingTab = nil } }
+        )) {
+            TextField("Tab name", text: $renameDraft)
+            Button("Save") {
+                if let tab = renamingTab {
+                    let target = renameDraft
+                    Task { await client.renameTab(tab, to: target) }
+                }
+                renamingTab = nil
+            }
+            Button("Cancel", role: .cancel) { renamingTab = nil }
+        }
+        .alert("Archive Working Tab?", isPresented: Binding(
+            get: { forceArchiveTab != nil },
+            set: { if !$0 { forceArchiveTab = nil } }
+        )) {
+            Button("Archive Anyway", role: .destructive) {
+                if let tab = forceArchiveTab {
+                    Task { _ = await client.archiveTab(tab, force: true) }
+                }
+                forceArchiveTab = nil
+            }
+            Button("Cancel", role: .cancel) { forceArchiveTab = nil }
+        } message: {
+            Text(forceArchiveReason.isEmpty ? "This tab is still working. Archiving stops what it is doing." : forceArchiveReason)
+        }
+        .onAppear {
+            if sizeClass == .regular && splitSelectedTabId == nil {
+                splitSelectedTabId = client.tabs.first?.id
+            }
+            handleLaunchArgsIfReady()
+        }
+        .onChange(of: client.tabs.count) { _, _ in
+            if sizeClass == .regular && splitSelectedTabId == nil {
+                splitSelectedTabId = client.tabs.first?.id
+            }
+            handleLaunchArgsIfReady()
+        }
+        .onChange(of: client.pendingOpenTabQuery) { _, query in
+            if let query, !query.isEmpty {
+                openTabMatching(query)
+                client.pendingOpenTabQuery = nil
+            }
+        }
+    }
 
-                                ForEach(section.tabs) { tab in
-                                    NavigationLink(value: tab.id) {
-                                        TabRowCard(
-                                            tab: tab,
-                                            onPin: { Task { await client.togglePin(tab: tab) } },
-                                            onRename: {
-                                                renamingTab = tab
-                                                renameDraft = tab.name
-                                            },
-                                            onInterrupt: { Task { await client.interruptTab(tab) } },
-                                            onArchive: { requestArchive(tab) },
-                                            onClose: { Task { await client.closeTab(tab) } }
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
-                                        tabContextMenuButtons(for: tab)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 28)
-            }
-            .background(GodTermTheme.bg.ignoresSafeArea())
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "Filter tabs, repos, models, or branches")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    connectionPill
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu {
-                        Section("Group By") {
-                            Picker("Group By", selection: $grouping) {
-                                ForEach(TabGrouping.allCases) { g in
-                                    Text(g.rawValue).tag(g)
-                                }
-                            }
-                        }
-                        Section("Sort By") {
-                            Picker("Sort By", selection: $sortOrder) {
-                                ForEach(TabSort.allCases) { s in
-                                    Text(s.rawValue).tag(s)
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
-                            .foregroundStyle(GodTermTheme.fg)
-                    }
+    private func navigateToTab(_ id: String) {
+        if sizeClass == .regular {
+            splitSelectedTabId = id
+        } else {
+            navPath.append(id)
+        }
+    }
 
-                    Button {
-                        Haptics.light()
-                        newTabPresetDir = nil
-                        showNewTabSheet = true
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .foregroundStyle(GodTermTheme.sage)
-                    }
-                    .accessibilityLabel("New Tab")
+    private func hubContent(isSplit: Bool) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                statusSummaryHeader
+
+                if !harnessRingItems.isEmpty {
+                    HarnessFilterRingBar(
+                        items: harnessRingItems,
+                        totalTabs: client.tabs.count,
+                        anyNeedsAttention: client.tabs.contains(where: \.needsAttention),
+                        selectedHarness: $selectedHarness
+                    )
                 }
-            }
-            .navigationDestination(for: String.self) { tabId in
-                TabWorkspaceView(tabId: tabId)
-            }
-            .sheet(isPresented: $showNewTabSheet) {
-                NewTabSheet(
-                    presetHarness: selectedHarness,
-                    presetDir: newTabPresetDir
-                ) { openedId in
-                    if let openedId, !openedId.isEmpty {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            navPath.append(openedId)
+
+                filterStrip
+
+                if selectedFilter == .working {
+                    workingTimeframeStrip
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if filteredTabs.isEmpty {
+                    emptyState
+                } else {
+                    ForEach(groupedSections) { section in
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !section.title.isEmpty {
+                                sectionHeader(section)
+                            }
+
+                            ForEach(section.tabs) { tab in
+                                Group {
+                                    if isSplit {
+                                        Button {
+                                            Haptics.light()
+                                            splitSelectedTabId = tab.id
+                                        } label: {
+                                            TabRowCard(
+                                                tab: tab,
+                                                onPin: { Task { await client.togglePin(tab: tab) } },
+                                                onRename: {
+                                                    renamingTab = tab
+                                                    renameDraft = tab.name
+                                                },
+                                                onInterrupt: { Task { await client.interruptTab(tab) } },
+                                                onArchive: { requestArchive(tab) },
+                                                onClose: { Task { await client.closeTab(tab) } }
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                    .stroke(splitSelectedTabId == tab.id ? GodTermTheme.sage.opacity(0.6) : Color.clear, lineWidth: 1.5)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        NavigationLink(value: tab.id) {
+                                            TabRowCard(
+                                                tab: tab,
+                                                onPin: { Task { await client.togglePin(tab: tab) } },
+                                                onRename: {
+                                                    renamingTab = tab
+                                                    renameDraft = tab.name
+                                                },
+                                                onInterrupt: { Task { await client.interruptTab(tab) } },
+                                                onArchive: { requestArchive(tab) },
+                                                onClose: { Task { await client.closeTab(tab) } }
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .contextMenu {
+                                    tabContextMenuButtons(for: tab)
+                                }
+                            }
                         }
                     }
                 }
             }
-            .alert("Rename Tab", isPresented: Binding(
-                get: { renamingTab != nil },
-                set: { if !$0 { renamingTab = nil } }
-            )) {
-                TextField("Tab name", text: $renameDraft)
-                Button("Save") {
-                    if let tab = renamingTab {
-                        let target = renameDraft
-                        Task { await client.renameTab(tab, to: target) }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .background(GodTermTheme.bg.ignoresSafeArea())
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Filter tabs, repos, models, or branches")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                connectionPill
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Haptics.light()
+                    showSessionsSheet = true
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(GodTermTheme.fg)
+                }
+                .accessibilityLabel("Sessions and Archive")
+                .accessibilityIdentifier("sessionsToolbarButton")
+
+                Menu {
+                    Section("Group By") {
+                        Picker("Group By", selection: $grouping) {
+                            ForEach(TabGrouping.allCases) { g in
+                                Text(g.rawValue).tag(g)
+                            }
+                        }
                     }
-                    renamingTab = nil
-                }
-                Button("Cancel", role: .cancel) { renamingTab = nil }
-            }
-            .alert("Archive Working Tab?", isPresented: Binding(
-                get: { forceArchiveTab != nil },
-                set: { if !$0 { forceArchiveTab = nil } }
-            )) {
-                Button("Archive Anyway", role: .destructive) {
-                    if let tab = forceArchiveTab {
-                        Task { _ = await client.archiveTab(tab, force: true) }
+                    Section("Sort By") {
+                        Picker("Sort By", selection: $sortOrder) {
+                            ForEach(TabSort.allCases) { s in
+                                Text(s.rawValue).tag(s)
+                            }
+                        }
                     }
-                    forceArchiveTab = nil
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .foregroundStyle(GodTermTheme.fg)
                 }
-                Button("Cancel", role: .cancel) { forceArchiveTab = nil }
-            } message: {
-                Text(forceArchiveReason.isEmpty ? "This tab is still working. Archiving stops what it is doing." : forceArchiveReason)
-            }
-            .onAppear {
-                handleLaunchArgsIfReady()
-            }
-            .onChange(of: client.tabs.count) { _, _ in
-                handleLaunchArgsIfReady()
-            }
-            .onChange(of: client.pendingOpenTabQuery) { _, query in
-                if let query, !query.isEmpty {
-                    openTabMatching(query)
-                    client.pendingOpenTabQuery = nil
+
+                Button {
+                    Haptics.light()
+                    newTabPresetDir = nil
+                    showNewTabSheet = true
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .foregroundStyle(GodTermTheme.sage)
                 }
+                .accessibilityLabel("New Tab")
+                .accessibilityIdentifier("newTabToolbarButton")
             }
         }
     }
@@ -329,13 +418,17 @@ struct TabsDashboardView: View {
             matched = client.tabs.first
         } else if q == "qwen" {
             matched = client.tabs.first(where: { $0.isQwen })
+        } else if q == "codex" {
+            matched = client.tabs.first(where: { $0.harness.lowercased() == "codex" })
+        } else if q == "opencode" {
+            matched = client.tabs.first(where: { $0.harness.lowercased() == "opencode" })
         } else {
             matched = client.tabs.first(where: { $0.id.lowercased() == q })
                 ?? client.tabs.first(where: { $0.name.lowercased() == q })
                 ?? client.tabs.first(where: { $0.name.lowercased().contains(q) })
         }
         if let matched {
-            navPath.append(matched.id)
+            navigateToTab(matched.id)
         }
     }
 
@@ -361,6 +454,13 @@ struct TabsDashboardView: View {
             }
             return
         }
+        if args.contains("-open-sessions") {
+            didHandleLaunchTab = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                showSessionsSheet = true
+            }
+            return
+        }
         if let pending = client.pendingOpenTabQuery, !pending.isEmpty, !client.tabs.isEmpty {
             didHandleLaunchTab = true
             openTabMatching(pending)
@@ -372,8 +472,9 @@ struct TabsDashboardView: View {
            !client.tabs.isEmpty {
             let target = args[idx + 1]
             let prevCount = navPath.count
+            let prevSplit = splitSelectedTabId
             openTabMatching(target)
-            if navPath.count > prevCount {
+            if navPath.count > prevCount || splitSelectedTabId != prevSplit {
                 didHandleLaunchTab = true
             }
         }
