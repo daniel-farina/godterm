@@ -389,6 +389,8 @@ struct OmlxLiveActivity: Equatable {
     let prefillDone: Int
     let prefillTarget: Int
     let throttled: Bool
+    let throttleChunk: Int?
+    let memoryPressure: String
     let memoryGb: Double?
     let lastTokPerSec: Double?
     let lastOutputTokens: Int?
@@ -413,6 +415,8 @@ struct OmlxLiveActivity: Equatable {
             prefillDone: dict["prefill_done"] as? Int ?? 0,
             prefillTarget: dict["prefill_target"] as? Int ?? 0,
             throttled: dict["throttled"] as? Bool ?? false,
+            throttleChunk: dict["throttle_chunk"] as? Int,
+            memoryPressure: dict["memory_pressure"] as? String ?? "ok",
             memoryGb: dict["memory_gb"] as? Double,
             lastTokPerSec: dict["last_tok_per_sec"] as? Double,
             lastOutputTokens: dict["last_output_tokens"] as? Int,
@@ -428,6 +432,8 @@ struct OmlxLiveActivity: Equatable {
         prefillDone: 425_984,
         prefillTarget: 502_339,
         throttled: false,
+        throttleChunk: nil,
+        memoryPressure: "ok",
         memoryGb: 84.2,
         lastTokPerSec: 37.0,
         lastOutputTokens: 2610,
@@ -543,6 +549,11 @@ struct Qwen4OptionsStatus: Equatable {
     var turboquantKvEnabled: Bool
     var pleSsdOffload: Bool
     var memoryGuardTier: String // safe | balanced | aggressive
+    var autoCompactMode: String = "auto" // auto | off | custom
+    var autoCompactPct: Int = 35
+    var recommendedAutoCompactPct: Int = 35
+    var recommendedAutoCompactReason: String = "128 GB RAM · T=2 + 4-bit KV → 35% suggested"
+    var ramGb: Int = 128
     var restartNeeded: Bool
     var liveActivity: OmlxLiveActivity? = nil
 
@@ -566,6 +577,11 @@ struct Qwen4OptionsStatus: Equatable {
         turboquantKvEnabled: true,
         pleSsdOffload: false,
         memoryGuardTier: "balanced",
+        autoCompactMode: "auto",
+        autoCompactPct: 35,
+        recommendedAutoCompactPct: 35,
+        recommendedAutoCompactReason: "128 GB RAM · T=2 + 4-bit KV → 35% suggested (compacts before OOM/throttle)",
+        ramGb: 128,
         restartNeeded: false,
         liveActivity: .demoPrefill
     )

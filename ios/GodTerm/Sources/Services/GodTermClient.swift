@@ -878,6 +878,18 @@ final class GodTermClient: ObservableObject {
             if let b = args["turboquant_kv_enabled"] as? Bool { cur.turboquantKvEnabled = b; cur.restartNeeded = true }
             if let b = args["ple_ssd_offload"] as? Bool { cur.pleSsdOffload = b; cur.restartNeeded = true }
             if let t = args["memory_guard_tier"] as? String { cur.memoryGuardTier = t; cur.restartNeeded = true }
+            if let ac = args["auto_compact_pct"] as? String {
+                if ac == "auto" {
+                    cur.autoCompactMode = "auto"
+                    cur.autoCompactPct = cur.recommendedAutoCompactPct
+                } else if ac == "off" {
+                    cur.autoCompactMode = "off"
+                    cur.autoCompactPct = 0
+                }
+            } else if let ac = args["auto_compact_pct"] as? Int {
+                cur.autoCompactMode = ac == 0 ? "off" : "custom"
+                cur.autoCompactPct = ac
+            }
             if args["restart_server"] as? Bool == true {
                 cur.activeLoopDepth = cur.loopDepth
                 cur.restartNeeded = false
@@ -921,9 +933,33 @@ final class GodTermClient: ObservableObject {
             turboquantKvEnabled: (opts["turboquant_kv_enabled"] as? Bool) ?? false,
             pleSsdOffload: (opts["ple_ssd_offload"] as? Bool) ?? false,
             memoryGuardTier: (opts["memory_guard_tier"] as? String) ?? "balanced",
+            autoCompactMode: (opts["auto_compact_mode"] as? String) ?? "auto",
+            autoCompactPct: (opts["auto_compact_pct"] as? Int) ?? 35,
+            recommendedAutoCompactPct: (opts["recommended_auto_compact_pct"] as? Int) ?? 35,
+            recommendedAutoCompactReason: (opts["recommended_auto_compact_reason"] as? String) ?? "RAM-based auto-compact suggestion",
+            ramGb: (payload["ram_gb"] as? Int) ?? 0,
             restartNeeded: (opts["restart_needed"] as? Bool) ?? false,
             liveActivity: act
         )
+    }
+
+    func fastCompactTab(_ tab: GodTermTab, note: String? = nil) async -> Bool {
+        if isDemo {
+            showToast("Fast-compacted \(tab.name) (Demo)")
+            return true
+        }
+        qwen4Busy = true
+        defer { qwen4Busy = false }
+        var args: [String: Any] = ["tab": tab.id]
+        if let note, !note.isEmpty { args["note"] = note }
+        let res = await callTool("fast_compact_tab", args: args, timeoutSeconds: 20)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return false
+        }
+        let say = (res["say"] as? String) ?? "Fast-compacted \(tab.name)"
+        showToast(say)
+        return true
     }
 
     // MARK: - Transcripts & Prompt Delivery

@@ -9,6 +9,14 @@ struct Qwen4OptionsSheet: View {
         client.tabs.contains { $0.isQwen && $0.isWorking }
     }
 
+    private var activeQwenTab: GodTermTab? {
+        if let activeId = client.activeWorkspaceTabId,
+           let t = client.tabs.first(where: { $0.id == activeId && $0.isQwen }) {
+            return t
+        }
+        return client.tabs.first(where: { $0.isQwen })
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -17,7 +25,11 @@ struct Qwen4OptionsSheet: View {
                         headerBanner(opts)
                         loopDepthCard(opts)
                         togglesCard(opts)
+                        autoCompactCard(opts)
                         memoryGuardCard(opts)
+                        if let qTab = activeQwenTab {
+                            fastCompactButton(tab: qTab, opts: opts)
+                        }
                         reloadButton(opts)
                     } else {
                         HStack(spacing: 10) {
@@ -257,6 +269,99 @@ struct Qwen4OptionsSheet: View {
         .disabled(disabled)
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+    }
+
+    private func autoCompactCard(_ opts: Qwen4OptionsStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Auto-Compact")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                    let badge = opts.autoCompactMode == "auto"
+                        ? "Auto \(opts.recommendedAutoCompactPct)%"
+                        : (opts.autoCompactPct > 0 ? "\(opts.autoCompactPct)%" : "Off")
+                    Text(badge)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(opts.autoCompactPct > 0 ? GodTermTheme.mauve : GodTermTheme.dim)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (opts.autoCompactPct > 0 ? GodTermTheme.mauve : GodTermTheme.dim).opacity(0.16),
+                            in: Capsule()
+                        )
+                }
+                Text(opts.recommendedAutoCompactReason)
+                    .font(.caption)
+                    .foregroundStyle(GodTermTheme.dim)
+            }
+
+            let choices: [(String, Any, String)] = [
+                ("auto", "auto", "Auto"),
+                ("20", 20, "20%"),
+                ("35", 35, "35%"),
+                ("50", 50, "50%"),
+                ("off", "off", "Off"),
+            ]
+            HStack(spacing: 6) {
+                ForEach(choices, id: \.0) { key, payload, label in
+                    let on: Bool = {
+                        if key == "auto" { return opts.autoCompactMode == "auto" }
+                        if key == "off" { return opts.autoCompactMode == "off" || opts.autoCompactPct == 0 }
+                        return opts.autoCompactMode == "custom" && String(opts.autoCompactPct) == key
+                    }()
+                    Button {
+                        Haptics.light()
+                        Task { await client.updateQwen4Options(["auto_compact_pct": payload], label: "Auto-Compact \(label)") }
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(on ? .white : GodTermTheme.dim)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(on ? GodTermTheme.mauve.opacity(0.35) : GodTermTheme.surfaceElevated, in: Capsule())
+                            .overlay(Capsule().stroke(on ? GodTermTheme.mauve : GodTermTheme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(client.qwen4Busy)
+                }
+            }
+        }
+        .padding(14)
+        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+    }
+
+    private func fastCompactButton(tab: GodTermTab, opts: Qwen4OptionsStatus) -> some View {
+        let highCtx = (opts.liveActivity?.throttled == true)
+            || (opts.liveActivity?.totalTokens ?? 0) >= 200_000
+            || opts.liveActivity?.memoryPressure == "hard"
+            || opts.liveActivity?.memoryPressure == "aborted"
+        return Button {
+            Haptics.medium()
+            Task {
+                let ok = await client.fastCompactTab(tab)
+                if ok { dismiss() }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: highCtx ? "exclamationmark.triangle.fill" : "sparkles.rectangle.stack")
+                    .font(.subheadline.weight(.semibold))
+                Text("Fast Compact \(tab.name) (2s Handoff)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(highCtx ? GodTermTheme.sand : GodTermTheme.fg)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(
+                highCtx ? GodTermTheme.sand.opacity(0.16) : GodTermTheme.surface,
+                in: Capsule()
+            )
+            .overlay(Capsule().stroke(highCtx ? GodTermTheme.sand : GodTermTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(client.qwen4Busy)
     }
 
     private func memoryGuardCard(_ opts: Qwen4OptionsStatus) -> some View {

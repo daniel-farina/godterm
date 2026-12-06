@@ -8,6 +8,14 @@ import { hlogo } from './avatar.js';
 import { lastQwen4Status, fetchQwen4Status } from './qwen4.js';
 
 let qwenWarmed = false;
+let qwenPollTimer = null;
+
+function fmtKTok(n) {
+  if (!n || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
 
 const BROWSER = {
   ready: ['browser ready', 'ok', 'BrowserSkill is ready: this tab\'s agent can drive its Chrome profile'],
@@ -93,17 +101,34 @@ function qwenOpts(t, a) {
     qwenWarmed = true;
     fetchQwen4Status(null);
   }
-  const opts = lastQwen4Status()?.options;
+  const st = lastQwen4Status();
+  const opts = st?.options;
+  const act = st?.live_activity;
   const depth = Number(opts?.loop_depth || 1);
   const activeDepth = Number(opts?.active_loop_depth || 1);
   const cdOn = Number(opts?.loop_cd_omega || 0) > 0.001;
   const reload = !!opts?.restart_needed;
-  const lbl = reload ? 'Qwen4 · Reload oMLX'
+  const isPrefill = act?.phase === 'prefilling';
+  const isWarn = !!act?.throttled || act?.memory_pressure === 'hard' || act?.memory_pressure === 'aborted';
+  let lbl = reload ? 'Qwen4 · Reload oMLX'
     : depth > 1 ? `Qwen4 · Loop T=${activeDepth || depth}${cdOn ? '+CD' : ''}`
       : 'Qwen4 Options';
-  const cls = 'sb-qwen' + (reload ? ' warn' : depth > 1 ? ' on' : '');
-  const tip = 'Qwen4 model options: Looped Depth (Off / T=2 / T=3), LoopCD-Hidden, MTP, TurboQuant KV, PLE SSD Offload, Memory Guard';
-  return item('qwenopts', cls, tip,
+  if (!reload && isPrefill) {
+    const tot = Math.max(Number(act.prefill_target || 0), Number(act.total_tokens || 0));
+    const done = Math.min(Number(act.prefill_done || 0), tot);
+    const prog = tot > 0 ? `${fmtKTok(done)}/${fmtKTok(tot)}` : 'prefill';
+    lbl = `Qwen4 · ${prog}${act.throttled ? ' · throttled ⚠' : ''}`;
+  } else if (!reload && isWarn && act?.memory_gb != null) {
+    lbl = `${lbl} · ${Number(act.memory_gb).toFixed(0)}GB ⚠`;
+  }
+  const cls = 'sb-qwen' + ((reload || isWarn) ? ' warn' : depth > 1 ? ' on' : '');
+  const tipParts = [
+    act?.summary,
+    act?.memory_gb != null ? `${Number(act.memory_gb).toFixed(1)} GB RAM` : null,
+    opts?.auto_compact_pct ? `Auto-Compact ${opts.auto_compact_pct}%` : null,
+    'Click for Qwen4 options & Fast Compact',
+  ].filter(Boolean);
+  return item('qwenopts', cls, tipParts.join(' · '),
     h('span.sb-ic.sb-qic', { html: hlogo('qwen') }),
     h('span.sb-v', {}, lbl),
     h('span.sb-d', {}, '▾'));
@@ -150,8 +175,28 @@ function paint() {
   bar.setAttribute('style', tcStyle(t));
   const a = acctOf(t.account);
   const jobs = (S.jobs?.jobs || []).filter((j) => j.tab === t.name).length;
-  const qOpts = lastQwen4Status()?.options;
-  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.restart_needed]);
+  const qSt = lastQwen4Status();
+  const qOpts = qSt?.options;
+  const qAct = qSt?.live_activity;
+  const isQwenFocused = (t.harness || a?.harness) === 'qwen';
+  if (isQwenFocused && (t.busy || t.state === 'working' || qAct?.phase === 'prefilling')) {
+    if (!qwenPollTimer) {
+      qwenPollTimer = setInterval(() => {
+        const ft = isDesk() ? tabById(panes.focused()?.id) : null;
+        const fa = ft ? acctOf(ft.account) : null;
+        if (!ft || (ft.harness || fa?.harness) !== 'qwen') {
+          clearInterval(qwenPollTimer);
+          qwenPollTimer = null;
+          return;
+        }
+        fetchQwen4Status(null);
+      }, 5000);
+    }
+  } else if (qwenPollTimer) {
+    clearInterval(qwenPollTimer);
+    qwenPollTimer = null;
+  }
+  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.auto_compact_pct, qOpts?.restart_needed, qAct?.phase, qAct?.prefill_done, qAct?.throttled, qAct?.memory_pressure, qAct?.memory_gb]);
   if (s === sig) return;
   sig = s;
   const items = [color(t), usage(t), model(t), qwenOpts(t, a), browser(t), loops(t), git(t)].filter(Boolean);

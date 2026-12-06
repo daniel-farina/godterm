@@ -130,6 +130,22 @@ function anyQwenTabBusy() {
   });
 }
 
+function focusedQwenTab() {
+  const fid = panes.focused()?.id;
+  if (!fid) return null;
+  const t = (S.tabs || []).find((x) => idOf(x) === fid);
+  if (!t) return null;
+  const hName = t.harness || S.accounts?.find((a) => a.account === t.account)?.harness;
+  return hName === 'qwen' ? t : null;
+}
+
+function fmtK(n) {
+  if (!n || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
+
 function buildQwenOptionsSection(st, { busy = false, compact = false, onApply }) {
   const opts = st?.options || {
     loop_depth: 1,
@@ -141,12 +157,17 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
     turboquant_kv_enabled: false,
     ple_ssd_offload: false,
     memory_guard_tier: 'balanced',
+    auto_compact_mode: 'auto',
+    auto_compact_pct: 35,
+    recommended_auto_compact_pct: 35,
+    recommended_auto_compact_reason: 'RAM-based auto-compact suggestion',
     restart_needed: false,
   };
   const depth = Number(opts.loop_depth || 1);
   const activeDepth = Number(opts.active_loop_depth || 1);
   const loopCdOn = Number(opts.loop_cd_omega || 0) > 0.001;
   const srvUp = !!st?.server?.running;
+  const act = st?.live_activity || null;
 
   const seg = (items, cur, pick) => h('div.qw-seg', {}, items.map(([val, lbl, tip]) =>
     h('button.qw-sb' + (cur === val ? '.on' : ''), {
@@ -167,6 +188,21 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
   }, h('i'));
 
   const rows = [];
+
+  // 0. Live oMLX Telemetry Banner (prefill progress, throttle chunk, RAM pressure)
+  if (act && (act.summary || act.memory_gb != null)) {
+    const isWarn = !!act.throttled || act.memory_pressure === 'hard' || act.memory_pressure === 'aborted' || act.memory_pressure === 'soft';
+    const target = Math.max(Number(act.prefill_target || 0), Number(act.total_tokens || 0));
+    const done = Math.min(Number(act.prefill_done || 0), target);
+    const pct = act.phase === 'prefilling' && target > 0 ? Math.max(2, Math.min(100, Math.round((done / target) * 100))) : null;
+    const ramBit = act.memory_gb != null ? `${Number(act.memory_gb).toFixed(1)} GB` : '';
+    const pressBit = act.memory_pressure && act.memory_pressure !== 'ok' ? ` · ${act.memory_pressure} RAM` : '';
+    rows.push(h('div.qw-live' + (isWarn ? '.warn' : ''), {},
+      h('div.qw-live-top', {},
+        h('span.qw-live-sum', {}, act.summary || `oMLX ${act.phase || 'idle'}`),
+        ramBit ? h('span.qw-live-ram', {}, `${ramBit}${pressBit}`) : null),
+      pct != null ? h('div.qw-live-bar', {}, h('i', { style: `width:${pct}%` })) : null));
+  }
 
   // 1. Looped-Qwen4 Recurrent Depth (T=1 / T=2 / T=3)
   const loopSub = !opts.loop_adapter_installed
@@ -219,7 +255,40 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
     sw(opts.ple_ssd_offload, 'PLE SSD Offload', 'Toggle PLE SSD offload', false, (on) =>
       onApply({ ple_ssd_offload: on }, `${on ? 'Enabling' : 'Disabling'} PLE SSD offload…`))));
 
-  // 6. Memory Guard Tier
+  // 6. Auto-Compact (RAM-aware suggestion for Claude Code local Qwen4 tabs)
+  const acMode = opts.auto_compact_mode || 'auto';
+  const acPct = Number(opts.auto_compact_pct || 0);
+  const recPct = Number(opts.recommended_auto_compact_pct || 35);
+  const acCur = acMode === 'auto' ? 'auto' : acMode === 'off' || acPct === 0 ? 'off' : acPct;
+  const acBadge = acMode === 'auto'
+    ? `Auto ${recPct}%`
+    : acPct > 0
+      ? `${acPct}%`
+      : 'Off';
+  const acSub = opts.recommended_auto_compact_reason
+    || `${st?.ram_gb ? `${st.ram_gb} GB RAM` : 'Local RAM'} → ${recPct}% recommended (compacts before OOM/throttle)`;
+
+  rows.push(h('div.qw-orow', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'Auto-Compact', h('span.qw-obadge' + (acPct > 0 ? '.on' : ''), {}, acBadge)),
+      h('small', {}, acSub)),
+    seg([
+      ['auto', 'Auto', `Use RAM-based suggestion (${recPct}%) for new Qwen4 Claude tabs`],
+      [20, '20%', 'Compact early at 20% context (best for 48–64 GB RAM or T=3)'],
+      [35, '35%', 'Compact at 35% context (sweet spot for 96–128 GB RAM + T=2)'],
+      [50, '50%', 'Compact at 50% context (best for 128–192+ GB RAM)'],
+      ['off', 'Off', 'Use Claude Code default compaction threshold'],
+    ], acCur, (val) =>
+      onApply(
+        { auto_compact_pct: val },
+        val === 'auto'
+          ? `Setting Auto-Compact to Auto (${recPct}% suggested)…`
+          : val === 'off'
+            ? 'Disabling local Auto-Compact override…'
+            : `Setting Auto-Compact to ${val}%…`,
+      ))));
+
+  // 7. Memory Guard Tier
   rows.push(h('div.qw-orow', {},
     h('div.qw-otxt', {},
       h('b', {}, 'Memory Guard'),
@@ -257,6 +326,29 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
   }, srvUp ? (opts.restart_needed ? 'Apply & Reload oMLX' : 'Reload oMLX') : 'Start oMLX');
 
   const footKids = [reloadBtn];
+  const fQwen = focusedQwenTab();
+  if (compact && fQwen) {
+    const highCtx = !!act?.throttled || Number(act?.total_tokens || 0) >= 200_000 || act?.memory_pressure === 'hard' || act?.memory_pressure === 'aborted';
+    const compactBtn = h('button.btn.sm' + (highCtx ? '.warn' : ''), {
+      type: 'button',
+      disabled: busy,
+      title: `Fast-compact ${fQwen.name} from disk (${act?.total_tokens ? fmtK(act.total_tokens) + ' tok' : 'handoff + /clear'}) in ~2s without waiting on a slow local prefill`,
+      onclick: async () => {
+        compactBtn.disabled = true;
+        compactBtn.textContent = 'Compacting…';
+        const r = await tool('fast_compact_tab', { tab: idOf(fQwen) }, 20000);
+        if (r.ok === false || r.error) {
+          toast(r.error || r.result?.error || 'Fast compact failed', 'error');
+          compactBtn.disabled = false;
+          compactBtn.textContent = 'Fast Compact';
+        } else {
+          toast(r.result?.say || `Fast-compacted ${fQwen.name}`, 'ok');
+          closeSheet();
+        }
+      },
+    }, highCtx ? 'Fast Compact ⚠' : 'Fast Compact');
+    footKids.push(compactBtn);
+  }
   if (compact) {
     footKids.push(h('button.btn.sm', { type: 'button', disabled: busy, onclick: () => qwen4Sheet() }, 'Setup…'));
   }

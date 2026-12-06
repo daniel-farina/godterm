@@ -447,7 +447,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "qwen4_set_options",
-        description: "Configure local Qwen4 runtime options: Looped-Qwen4 recurrent depth (loop_depth: 1|2|3), LoopCD-Hidden (loop_cd_omega: 0.0|0.15), MTP speculative decode (mtp_enabled), TurboQuant 4-bit KV cache (turboquant_kv_enabled), PLE SSD offload (ple_ssd_offload), memory_guard_tier (safe|balanced|aggressive), download the 23 MB loop sidecar (install_loop: true), or reload the local oMLX server (restart_server: true).",
+        description: "Configure local Qwen4 runtime options: Looped-Qwen4 recurrent depth (loop_depth: 1|2|3), LoopCD-Hidden (loop_cd_omega: 0.0|0.15), MTP speculative decode (mtp_enabled), TurboQuant 4-bit KV cache (turboquant_kv_enabled), PLE SSD offload (ple_ssd_offload), memory_guard_tier (safe|balanced|aggressive), auto_compact_pct (\"auto\" for RAM-based suggestion, \"off\"/0, or 10..=95), download the 23 MB loop sidecar (install_loop: true), or reload the local oMLX server (restart_server: true).",
         schema: || props(json!({
             "loop_depth": {"type": "integer", "enum": [1, 2, 3]},
             "loop_cd_omega": {"type": "number"},
@@ -455,8 +455,17 @@ pub const TOOLS: &[Tool] = &[
             "turboquant_kv_enabled": {"type": "boolean"},
             "ple_ssd_offload": {"type": "boolean"},
             "memory_guard_tier": {"type": "string", "enum": ["safe", "balanced", "aggressive"]},
+            "auto_compact_pct": {"description": "Auto-compact context % override for local Qwen4 Claude Code tabs: 'auto' (RAM-based suggestion), 'off' or 0, or integer 10..=95"},
             "install_loop": {"type": "boolean"},
             "restart_server": {"type": "boolean"}
+        }), &[]),
+    },
+    Tool {
+        name: "fast_compact_tab",
+        description: "Instantly compact a long-context tab (especially local Qwen4/oMLX sessions) without waiting on a slow LLM prefill: writes a lightweight GodTerm handoff file from the transcript on disk, clears context (/clear or /new), and resumes the conversation with the compact summary.",
+        schema: || props(json!({
+            "tab": {"type": "string", "description": "Tab id or name (defaults to focused tab)"},
+            "note": {"type": "string", "description": "Optional extra instruction appended to the resume prompt"}
         }), &[]),
     },
     Tool {
@@ -4759,8 +4768,70 @@ impl App {
                 })));
             }
             "qwen4_set_options" => {
-                let st = crate::qwen4::set_options(&self.cfg, args)?;
-                return Ok(ok(serde_json::to_value(st).unwrap_or_else(|_| json!({}))));
+                let _st = crate::qwen4::set_options(&self.cfg, args)?;
+                return Ok(ok(crate::qwen4::status_json(&self.cfg)));
+            }
+            "fast_compact_tab" => {
+                let (sl, ti) = self.one_tab(args)?;
+                let tab = &self.panes[sl].tabs[ti];
+                let uid = tab.uid;
+                let tab_name = tab.name().to_string();
+                let cwd = tab.cwd.clone();
+                let session_id = tab.session_id.clone();
+                let acct_idx = self.panes[sl].account.ok_or("tab has no account")?;
+                let acct = &self.cfg.accounts[acct_idx];
+                let harness = acct.harness();
+                let account_label = acct.display().to_string();
+                let config_dir = acct.config_dir();
+                let screen = self.tab_screen(sl, ti);
+
+                let handoff = crate::handoff::create_handoff(
+                    &crate::handoff::SourceContext {
+                        harness,
+                        account_label: &account_label,
+                        config_dir: &config_dir,
+                        cwd: &cwd,
+                        tab_name: &tab_name,
+                        session_id: session_id.as_deref(),
+                        screen: &screen,
+                    },
+                    harness,
+                )
+                .map_err(|e| format!("fast compact handoff failed: {e:#}"))?;
+
+                let clear_cmd = match harness {
+                    crate::harness::Harness::OpenCode => "/new",
+                    crate::harness::Harness::Qwen
+                        if acct.qwen_harness() == crate::qwen4::QwenHarness::OpenCode =>
+                    {
+                        "/new"
+                    }
+                    _ => "/clear",
+                };
+                let mut resume_prompt = handoff.prompt.clone();
+                if let Some(note) = s("note").filter(|n| !n.trim().is_empty()) {
+                    resume_prompt.push_str("\n\nNext instruction: ");
+                    resume_prompt.push_str(note.trim());
+                } else {
+                    resume_prompt.push_str(
+                        "\n\nContext was fast-compacted by GodTerm to save RAM. Briefly confirm you have the state and continue right where you left off.",
+                    );
+                }
+
+                // Clear the bloated context first, then queue the compact handoff prompt right behind it.
+                self.deliver_request(uid, clear_cmd);
+                self.deliver(uid, &resume_prompt);
+
+                let tid = tab_id(uid);
+                let file_str = crate::config::tilde(&handoff.file);
+                return Ok(ok(json!({
+                    "tab": tid,
+                    "name": tab_name,
+                    "file": file_str,
+                    "turns": handoff.turns,
+                    "clear_cmd": clear_cmd,
+                    "say": format!("Fast-compacted {tab_name} ({} turns → {file_str}), cleared context, and queued resume.", handoff.turns),
+                })));
             }
             "tab_browser" => return self.tab_browser_tool(args),
             "open_desktop" => return self.open_desktop_tool(args),

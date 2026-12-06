@@ -105,6 +105,9 @@ pub struct QwenPrefs {
     pub loop_cd_omega: f32,
     #[serde(default)]
     pub pending_restart: bool,
+    /// `None` = Auto (RAM-based recommendation), `Some(0)` = Off, `Some(10..=95)` = custom pct.
+    #[serde(default)]
+    pub auto_compact_pct: Option<u8>,
 }
 
 impl Default for QwenPrefs {
@@ -116,6 +119,7 @@ impl Default for QwenPrefs {
             loop_depth: 1,
             loop_cd_omega: 0.0,
             pending_restart: false,
+            auto_compact_pct: None,
         }
     }
 }
@@ -271,6 +275,10 @@ pub struct QwenOptionsStatus {
     pub turboquant_kv_enabled: bool,
     pub ple_ssd_offload: bool,
     pub memory_guard_tier: String,
+    pub auto_compact_mode: String, // "auto" | "off" | "custom"
+    pub auto_compact_pct: u8,
+    pub recommended_auto_compact_pct: u8,
+    pub recommended_auto_compact_reason: String,
     pub restart_needed: bool,
 }
 
@@ -942,7 +950,7 @@ pub fn status(cfg: &crate::config::Config) -> Qwen4Status {
             .into_owned(),
     );
 
-    let options = read_options(&home, &app_home, &runtime, &server, &prefs);
+    let options = read_options(&home, &app_home, ram_gb, &runtime, &server, &prefs);
 
     Qwen4Status {
         platform: platform.into(),
@@ -978,6 +986,8 @@ pub struct OmlxLiveActivity {
     pub prefill_done: u64,
     pub prefill_target: u64,
     pub throttled: bool,
+    pub throttle_chunk: Option<u64>,
+    pub memory_pressure: String, // "ok" | "soft" | "hard" | "aborted"
     pub memory_gb: Option<f64>,
     pub last_tok_per_sec: Option<f64>,
     pub last_output_tokens: Option<u64>,
@@ -1018,6 +1028,7 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
     }
     let mut act = OmlxLiveActivity {
         phase: "idle".to_string(),
+        memory_pressure: "ok".to_string(),
         ..Default::default()
     };
     let mut saw_any = false;
@@ -1025,6 +1036,21 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
     for line in tail.lines() {
         if let Some(gb) = parse_f64_after(line, "current=").filter(|_| line.contains("GB")) {
             act.memory_gb = Some((gb * 10.0).round() / 10.0);
+        }
+        if let Some(idx) = line.find("Memory pressure level:") {
+            let tail_p = &line[idx..];
+            if tail_p.contains("-> hard") {
+                act.memory_pressure = "hard".to_string();
+            } else if tail_p.contains("-> soft") {
+                act.memory_pressure = "soft".to_string();
+            } else if tail_p.contains("-> ok") {
+                act.memory_pressure = "ok".to_string();
+            }
+        }
+        if line.contains("Aborted ") && line.contains("due to memory pressure") {
+            saw_any = true;
+            act.memory_pressure = "aborted".to_string();
+            act.throttled = true;
         }
         if line.contains("Prefix cache restore for ") {
             saw_any = true;
@@ -1036,6 +1062,7 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
             act.prefill_done = cached;
             act.prefill_target = act.total_tokens;
             act.throttled = false;
+            act.throttle_chunk = None;
             act.phase = if suffix > 2048 {
                 "prefilling".to_string()
             } else {
@@ -1052,6 +1079,18 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
                     act.phase = "prefilling".to_string();
                 }
             }
+        } else if line.contains("Prefill above max_bytes at ") {
+            saw_any = true;
+            act.throttled = true;
+            if let Some(done_suffix) = parse_u64_after(line, "Prefill above max_bytes at ") {
+                let progressed = act.cached_tokens.saturating_add(done_suffix);
+                if progressed > act.prefill_done {
+                    act.prefill_done = progressed.min(act.prefill_target.max(progressed));
+                }
+            }
+            if act.phase == "idle" {
+                act.phase = "prefilling".to_string();
+            }
         } else if line.contains("Prefill interrupted at ") {
             saw_any = true;
             if let Some(idx) = line.find("Prefill interrupted at ") {
@@ -1066,17 +1105,31 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
                     }
                 }
             }
-            act.phase = "prefilling".to_string();
+            if line.contains("aborted") {
+                act.phase = "idle".to_string();
+                act.memory_pressure = "aborted".to_string();
+            } else {
+                act.phase = "prefilling".to_string();
+            }
         } else if line.contains("adaptive_prefill_throttle")
-            || line.contains("Prefill above max_bytes")
+            || line.contains("Prefill throttled for ")
             || line.contains("Prefill runs slower until usage drops")
         {
             saw_any = true;
             act.throttled = true;
+            if let Some(ch) = parse_u64_after(line, " -> ") {
+                if ch > 0 {
+                    act.throttle_chunk = Some(ch);
+                }
+            }
+            if act.phase == "idle" && act.total_tokens > 0 {
+                act.phase = "prefilling".to_string();
+            }
         } else if line.contains("Anthropic message:") || line.contains("Chat completion:") {
             saw_any = true;
             act.phase = "idle".to_string();
             act.throttled = false;
+            act.throttle_chunk = None;
             if let Some(idx) = line.find(" tokens in ") {
                 let before = &line[..idx];
                 if let Some(tok_str) = before.rsplit([',', ' ']).find(|s| !s.is_empty()) {
@@ -1104,7 +1157,15 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
         "prefilling" => {
             let total = act.prefill_target.max(act.total_tokens);
             let done = act.prefill_done.min(total);
-            let throttle_tag = if act.throttled { " · RAM throttled" } else { "" };
+            let throttle_tag = if act.throttled {
+                if let Some(ch) = act.throttle_chunk {
+                    format!(" · RAM throttled ({ch} tok/chunk)")
+                } else {
+                    " · RAM throttled".to_string()
+                }
+            } else {
+                String::new()
+            };
             if total > 0 && done > 0 && done < total {
                 format!(
                     "Prefilling {} / {} tokens ({} left){}",
@@ -1929,6 +1990,13 @@ pub fn build_launch_plan(
             extra_env.push(("ANTHROPIC_BASE_URL".into(), base.to_string()));
             extra_env.push(("ANTHROPIC_API_KEY".into(), "EMPTY".into()));
             extra_env.push(("ANTHROPIC_MODEL".into(), model_id.to_string()));
+            let compact_pct = effective_auto_compact_pct_current();
+            if compact_pct > 0 {
+                extra_env.push((
+                    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(),
+                    compact_pct.to_string(),
+                ));
+            }
             extra_env.extend(crate::providers::claude::no_reporting_env(
                 crate::harness::Harness::Claude,
             ));
@@ -2062,9 +2130,85 @@ pub fn write_loop_runtime(app_home: &Path, loop_depth: u8, loop_cd_omega: f32) -
     Ok(())
 }
 
+/// Recommend `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` based on unified RAM, active loop depth,
+/// 4-bit TurboQuant KV cache, and PLE SSD offload so local oMLX sessions compact *before*
+/// hitting prefix-cache thrashing or hard memory aborts.
+pub fn recommended_auto_compact(
+    ram_gb: u64,
+    loop_depth: u8,
+    turboquant_kv_enabled: bool,
+    ple_ssd_offload: bool,
+) -> (u8, String) {
+    let base: i32 = match ram_gb {
+        0 => 35,
+        1..=48 => 15,
+        49..=72 => 25,
+        73..=112 => 35,
+        113..=160 => 40,
+        _ => 55,
+    };
+    let loop_adj: i32 = match loop_depth {
+        0 | 1 => 0,
+        2 => -10,
+        _ => -15,
+    };
+    let kv_adj: i32 = if turboquant_kv_enabled { 0 } else { -10 };
+    let ple_adj: i32 = if ple_ssd_offload { 5 } else { 0 };
+    let pct = (base + loop_adj + kv_adj + ple_adj).clamp(15, 75) as u8;
+
+    let ram_lbl = if ram_gb > 0 {
+        format!("{ram_gb} GB RAM")
+    } else {
+        "Local RAM".to_string()
+    };
+    let depth_lbl = if loop_depth > 1 {
+        format!("T={loop_depth}")
+    } else {
+        "T=1".to_string()
+    };
+    let kv_lbl = if turboquant_kv_enabled {
+        "4-bit KV"
+    } else {
+        "FP16 KV"
+    };
+    let reason = format!(
+        "{ram_lbl} · {depth_lbl} + {kv_lbl} → {pct}% suggested (compacts before OOM/throttle)"
+    );
+    (pct, reason)
+}
+
+pub fn effective_auto_compact_pct_current() -> u8 {
+    let home = discovery_home();
+    let app_home = crate::config::app_home();
+    let prefs = load_prefs();
+    if let Some(p) = prefs.auto_compact_pct {
+        return if p == 0 { 0 } else { p.clamp(10, 95) };
+    }
+    let ram_gb = detect_ram_gb(current_platform());
+    let mut loop_depth = prefs.loop_depth.clamp(1, 3);
+    if let Ok(txt) = std::fs::read_to_string(loop_runtime_path_for(&app_home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let Some(d) = v["loop_depth"].as_u64() {
+                loop_depth = (d as u8).clamp(1, 3);
+            }
+        }
+    }
+    let mut turboquant_kv_enabled = false;
+    let mut ple_ssd_offload = false;
+    if let Ok(txt) = std::fs::read_to_string(omlx_model_settings_path(&home)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            let m = &v["models"][DEFAULT_MODEL_ID];
+            turboquant_kv_enabled = m["turboquant_kv_enabled"].as_bool().unwrap_or(false);
+            ple_ssd_offload = m["qwen4_ple_ssd_offload"].as_bool().unwrap_or(false);
+        }
+    }
+    recommended_auto_compact(ram_gb, loop_depth, turboquant_kv_enabled, ple_ssd_offload).0
+}
+
 pub fn read_options(
     home: &Path,
     app_home: &Path,
+    ram_gb: u64,
     runtime: &RuntimeStatus,
     server: &ServerStatus,
     prefs: &QwenPrefs,
@@ -2130,6 +2274,13 @@ pub fn read_options(
     }
 
     let restart_needed = server.running && (loop_depth != active_loop_depth || prefs.pending_restart);
+    let (recommended_auto_compact_pct, recommended_auto_compact_reason) =
+        recommended_auto_compact(ram_gb, loop_depth, turboquant_kv_enabled, ple_ssd_offload);
+    let (auto_compact_mode, auto_compact_pct) = match prefs.auto_compact_pct {
+        None => ("auto".to_string(), recommended_auto_compact_pct),
+        Some(0) => ("off".to_string(), 0),
+        Some(p) => ("custom".to_string(), p.clamp(10, 95)),
+    };
 
     QwenOptionsStatus {
         loop_depth,
@@ -2142,6 +2293,10 @@ pub fn read_options(
         turboquant_kv_enabled,
         ple_ssd_offload,
         memory_guard_tier,
+        auto_compact_mode,
+        auto_compact_pct,
+        recommended_auto_compact_pct,
+        recommended_auto_compact_reason,
         restart_needed,
     }
 }
@@ -2327,6 +2482,24 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
             )
             .map_err(|e| format!("writing {}: {e}", spath.display()))?;
             needs_reload = true;
+        }
+    }
+
+    if let Some(ac) = args.get("auto_compact_pct") {
+        if let Some(s) = ac.as_str() {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "auto" | "recommended" => prefs.auto_compact_pct = None,
+                "off" | "0" => prefs.auto_compact_pct = Some(0),
+                other => {
+                    if let Ok(n) = other.trim_end_matches('%').parse::<u8>() {
+                        prefs.auto_compact_pct = Some(if n == 0 { 0 } else { n.clamp(10, 95) });
+                    }
+                }
+            }
+        } else if let Some(n) = ac.as_u64() {
+            prefs.auto_compact_pct = Some(if n == 0 { 0 } else { (n as u8).clamp(10, 95) });
+        } else if ac.is_null() {
+            prefs.auto_compact_pct = None;
         }
     }
 
@@ -2724,5 +2897,40 @@ mod tests {
         assert_eq!(b.last_output_tokens, Some(1432));
         assert_eq!(b.last_tok_per_sec, Some(30.5));
         assert!(b.summary.contains("30.5 tok/s"));
+
+        // Throttled chunk size + incremental max_bytes progress + hard memory pressure
+        let throttled_log = concat!(
+            "2026-12-06 11:06:28,962 - omlx.scheduler - INFO - Prefix cache restore for req3: source=paged cached=65536 suffix=649876 blocks=8\n",
+            "2026-12-06 11:11:40,815 - omlx.scheduler - INFO - Prefill throttled for req3: chunk 8192 -> 192 (usage 91.28GB vs sizing target 95.03GB)\n",
+            "2026-12-06 11:13:03,832 - omlx.scheduler - WARNING - Prefill above max_bytes at 32768 tokens: 94.0GB > 92.6GB (ceiling: 97.5GB)\n",
+            "2026-12-06 11:13:14,528 - omlx.process_memory_enforcer - INFO - Memory pressure level: soft -> hard (current=96.5GB, soft=93.4GB, hard=96.4GB, ceiling=98.4GB)\n"
+        );
+        let c = parse_omlx_log_activity(throttled_log).expect("throttled activity");
+        assert_eq!(c.phase, "prefilling");
+        assert!(c.throttled);
+        assert_eq!(c.throttle_chunk, Some(192));
+        assert_eq!(c.prefill_done, 65536 + 32768);
+        assert_eq!(c.memory_pressure, "hard");
+        assert_eq!(c.memory_gb, Some(96.5));
+        assert!(c.summary.contains("192 tok/chunk"));
+    }
+
+    #[test]
+    fn recommends_auto_compact_based_on_ram_and_options() {
+        // 128 GB + Loop T=2 + TurboQuant + PLE => 35%
+        let (p128_t2, reason) = recommended_auto_compact(128, 2, true, true);
+        assert_eq!(p128_t2, 35);
+        assert!(reason.contains("128 GB RAM"));
+        assert!(reason.contains("T=2"));
+        assert!(reason.contains("35%"));
+
+        // 64 GB + Loop T=2 + TurboQuant + PLE => 20%
+        assert_eq!(recommended_auto_compact(64, 2, true, true).0, 20);
+        // 192 GB + Loop T=1 + TurboQuant + PLE => 60%
+        assert_eq!(recommended_auto_compact(192, 1, true, true).0, 60);
+        // FP16 KV (TurboQuant off) tightens recommendation by 10%
+        assert_eq!(recommended_auto_compact(128, 2, false, true).0, 25);
+        // Loop T=3 tightens further
+        assert_eq!(recommended_auto_compact(128, 3, true, true).0, 30);
     }
 }
