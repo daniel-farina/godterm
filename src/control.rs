@@ -4818,6 +4818,13 @@ impl App {
                     );
                 }
 
+                // If the tab is currently stuck prefilling/working, interrupt it first so /clear runs immediately.
+                if matches!(
+                    self.panes[sl].tabs[ti].activity,
+                    Activity::Working | Activity::Permission
+                ) {
+                    self.panes[sl].tabs[ti].write(b"\x1b");
+                }
                 // Clear the bloated context first, then queue the compact handoff prompt right behind it.
                 self.deliver_request(uid, clear_cmd);
                 self.deliver(uid, &resume_prompt);

@@ -1,6 +1,6 @@
 import { $, h, esc, store, toast, icon, idOf, on, emit } from './util.js';
 import { tool } from './conn.js';
-import { S } from './state.js';
+import { S, tabById, acctOf } from './state.js';
 import { openSheet, openMenu, closeSheet } from './sheet.js';
 import { panes } from './term.js';
 import { HCOLOR, hlogo, qwenPillMeta } from './avatar.js';
@@ -132,11 +132,12 @@ function anyQwenTabBusy() {
 
 function focusedQwenTab() {
   const fid = panes.focused()?.id;
-  if (!fid) return null;
-  const t = (S.tabs || []).find((x) => idOf(x) === fid);
-  if (!t) return null;
-  const hName = t.harness || S.accounts?.find((a) => a.account === t.account)?.harness;
-  return hName === 'qwen' ? t : null;
+  const focused = fid ? tabById(fid) : null;
+  if (focused) {
+    const hName = focused.harness || acctOf(focused.account)?.harness;
+    if (hName === 'qwen') return focused;
+  }
+  return (S.tabs || []).find((x) => (x.harness || acctOf(x.account)?.harness) === 'qwen') || null;
 }
 
 function fmtK(n) {
@@ -169,7 +170,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
   const srvUp = !!st?.server?.running;
   const act = st?.live_activity || null;
 
-  const seg = (items, cur, pick) => h('div.qw-seg', {}, items.map(([val, lbl, tip]) =>
+  const seg = (items, cur, pick, full = false) => h('div.qw-seg' + (full ? '.full' : ''), {}, items.map(([val, lbl, tip]) =>
     h('button.qw-sb' + (cur === val ? '.on' : ''), {
       type: 'button',
       disabled: busy,
@@ -268,7 +269,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
   const acSub = opts.recommended_auto_compact_reason
     || `${st?.ram_gb ? `${st.ram_gb} GB RAM` : 'Local RAM'} → ${recPct}% recommended (compacts before OOM/throttle)`;
 
-  rows.push(h('div.qw-orow', {},
+  rows.push(h('div.qw-orow.stack', {},
     h('div.qw-otxt', {},
       h('b', {}, 'Auto-Compact', h('span.qw-obadge' + (acPct > 0 ? '.on' : ''), {}, acBadge)),
       h('small', {}, acSub)),
@@ -286,7 +287,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
           : val === 'off'
             ? 'Disabling local Auto-Compact override…'
             : `Setting Auto-Compact to ${val}%…`,
-      ))));
+      ), true)));
 
   // 7. Memory Guard Tier
   rows.push(h('div.qw-orow', {},
@@ -336,7 +337,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
       onclick: async () => {
         compactBtn.disabled = true;
         compactBtn.textContent = 'Compacting…';
-        const r = await tool('fast_compact_tab', { tab: idOf(fQwen) }, 20000);
+        const r = await tool('fast_compact_tab', { tab: fQwen.id }, 20000);
         if (r.ok === false || r.error) {
           toast(r.error || r.result?.error || 'Fast compact failed', 'error');
           compactBtn.disabled = false;
