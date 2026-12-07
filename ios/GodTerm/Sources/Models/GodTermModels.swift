@@ -2138,6 +2138,7 @@ struct InteractivePromptData: Equatable {
     let canCancel: Bool
     let canSubmit: Bool
     let hasTabs: Bool
+    let submitLabel: String
     let footerHint: String
 
     var badgeLabel: String {
@@ -2192,6 +2193,7 @@ struct InteractivePromptData: Equatable {
             canCancel: raw["can_cancel"] as? Bool ?? true,
             canSubmit: raw["can_submit"] as? Bool ?? false,
             hasTabs: raw["has_tabs"] as? Bool ?? !steps.isEmpty,
+            submitLabel: raw["submit_label"] as? String ?? "",
             footerHint: raw["footer_hint"] as? String ?? ""
         )
     }
@@ -2214,7 +2216,11 @@ struct InteractivePromptData: Equatable {
             return rest.trimmingCharacters(in: .whitespaces)
         }
         func parseCheckbox(_ s: String) -> (Bool, String)? {
-            for (pat, chk) in [("[ ]", false), ("[x]", true), ("[X]", true), ("☐", false), ("□", false), ("☑", true)] {
+            for (pat, chk) in [
+                ("[ ]", false), ("[x]", true), ("[X]", true), ("[×]", true),
+                ("[✓]", true), ("[✔]", true), ("☐", false), ("□", false),
+                ("☒", true), ("☑", true), ("■", true),
+            ] {
                 if s.hasPrefix(pat) {
                     let r = String(s.dropFirst(pat.count)).trimmingCharacters(in: .whitespaces)
                     return (chk, r)
@@ -2315,6 +2321,8 @@ struct InteractivePromptData: Equatable {
             if trimmed.allSatisfy({ "─━╌-═".contains($0) }) { idx += 1; continue }
             if let opt = parseOpt(lines[idx], lineIdx: idx) {
                 items.append(opt)
+            } else if ["next", "submit", "submit answers", "review"].contains(trimmed.lowercased()) {
+                items.append(RawItem(lineIdx: idx, number: nil, label: trimmed, desc: "", hasCheckbox: false, checked: false, selected: false))
             } else if lines[idx].prefix(while: { $0 == " " }).count > textCol {
                 if !items.isEmpty {
                     let prev = items[items.count - 1].desc
@@ -2355,6 +2363,7 @@ struct InteractivePromptData: Equatable {
             let free = low.hasPrefix("type something") || low == "other" || low.hasPrefix("other ") || low.hasPrefix("chat about this")
             let rec = low.contains("(recommended)")
             let cleanLabel = it.label.replacingOccurrences(of: "(Recommended)", with: "").trimmingCharacters(in: .whitespaces)
+            let isSub = ["next", "submit", "submit answers", "review"].contains(low)
             return InteractivePromptOption(
                 index: i,
                 number: it.number,
@@ -2363,12 +2372,13 @@ struct InteractivePromptData: Equatable {
                 checked: it.checked,
                 selected: it.selected,
                 isFreeText: free,
-                isSubmit: low == "submit",
+                isSubmit: isSub,
                 recommended: rec,
                 hotkey: nil
             )
         }
 
+        let subLbl = builtOpts.first(where: \.isSubmit)?.label ?? (!steps.isEmpty ? "Next" : "Submit")
         return InteractivePromptData(
             kind: multi ? "multi_select" : "question",
             title: "",
@@ -2379,8 +2389,9 @@ struct InteractivePromptData: Equatable {
             steps: steps,
             options: builtOpts,
             canCancel: true,
-            canSubmit: multi || !steps.isEmpty,
+            canSubmit: multi || !steps.isEmpty || builtOpts.contains(where: \.isSubmit),
             hasTabs: !steps.isEmpty,
+            submitLabel: subLbl,
             footerHint: ""
         )
     }

@@ -51,6 +51,8 @@ pub struct InteractivePrompt {
     pub can_submit: bool,
     pub has_tabs: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submit_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub footer_hint: String,
 }
 
@@ -103,10 +105,15 @@ fn parse_checkbox_prefix(s: &str) -> Option<(bool, &str)> {
         ("[ ]", false),
         ("[x]", true),
         ("[X]", true),
+        ("[×]", true), // Claude Code ASCII checkboxOn (U+00D7 multiplication sign)
         ("[✓]", true),
         ("[✔]", true),
+        ("[●]", true),
+        ("( )", false),
+        ("(*)", true),
         ("☐", false),
         ("□", false),
+        ("☒", true), // Claude Code Unicode checkboxOn (U+2612 ballot box with X)
         ("☑", true),
         ("■", true),
         ("◉", true),
@@ -153,11 +160,49 @@ fn looks_like_free_text(label: &str) -> bool {
 fn looks_like_submit(label: &str) -> bool {
     let l = label.trim().to_ascii_lowercase();
     l == "submit"
+        || l == "submit answers"
         || l.starts_with("submit ")
+        || l == "review"
         || l == "confirm"
         || l == "done"
         || l == "next"
         || l == "continue"
+}
+
+fn is_standalone_submit_line(
+    line: &str,
+    expect_pointer_col: usize,
+    text_col: usize,
+) -> Option<RawOpt> {
+    let lead_spaces = line.chars().take_while(|c| *c == ' ').count();
+    let trimmed_start = line.trim_start();
+    let rest = if let Some((_, r)) = strip_pointer(trimmed_start) {
+        if lead_spaces.abs_diff(expect_pointer_col) > 3 {
+            return None;
+        }
+        r.trim()
+    } else {
+        if lead_spaces < expect_pointer_col || lead_spaces > text_col + 6 {
+            return None;
+        }
+        trimmed_start.trim()
+    };
+    let low = rest.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "next" | "submit" | "submit answers" | "review"
+    ) {
+        return Some(RawOpt {
+            line_idx: 0,
+            number: None,
+            label: rest.to_string(),
+            description: String::new(),
+            has_checkbox: false,
+            checked: false,
+            hotkey: None,
+        });
+    }
+    None
 }
 
 fn looks_like_recommended(label: &str) -> bool {
@@ -582,6 +627,13 @@ pub fn parse_interactive_prompt(h: Harness, screen: &str) -> Option<InteractiveP
         .filter(|q| !q.is_empty())
         .unwrap_or_else(|| "Choose an option".into());
 
+    let can_submit = options.iter().any(|o| o.is_submit);
+    let submit_label = options
+        .iter()
+        .find(|o| o.is_submit)
+        .map(|o| o.label.clone())
+        .unwrap_or_default();
+
     Some(InteractivePrompt {
         kind: kind_str.into(),
         title,
@@ -592,8 +644,9 @@ pub fn parse_interactive_prompt(h: Harness, screen: &str) -> Option<InteractiveP
         steps: vec![],
         options,
         can_cancel: true,
-        can_submit: false,
+        can_submit,
         has_tabs: false,
+        submit_label,
         footer_hint,
     })
 }
@@ -633,8 +686,10 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
             continue;
         };
         first_opt.line_idx = sel_line_idx;
-        let want_numbered = first_opt.number.is_some();
-        let want_checkbox = first_opt.has_checkbox;
+        let mut want_numbered = first_opt.number.is_some();
+        let mut want_checkbox = first_opt.has_checkbox;
+        let first_is_submit =
+            !want_numbered && !want_checkbox && looks_like_submit(&first_opt.label);
 
         // Walk upward to collect preceding options and their wrapped descriptions.
         let mut above: Vec<RawOpt> = vec![];
@@ -648,11 +703,24 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
                 break;
             }
             if is_rule(trimmed) {
-                // Allow a single rule separator inside numbered lists (e.g. before `4. Chat about this`),
-                // otherwise stop.
                 break;
             }
+            if let Some(mut sub) = is_standalone_submit_line(l, ptr_col, text_col) {
+                if want_numbered || want_checkbox {
+                    sub.line_idx = i;
+                    above.push(sub);
+                    continue;
+                }
+            }
             if let Some(mut opt) = parse_option_line(l, ptr_col, text_col) {
+                if first_is_submit
+                    && !want_numbered
+                    && !want_checkbox
+                    && (opt.number.is_some() || opt.has_checkbox)
+                {
+                    want_numbered = opt.number.is_some();
+                    want_checkbox = opt.has_checkbox;
+                }
                 let compatible = opt.number.is_some() == want_numbered
                     && (opt.has_checkbox == want_checkbox || want_numbered);
                 if compatible && (want_numbered || want_checkbox || above.len() < 7) {
@@ -703,10 +771,11 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
                 if crossed_rule {
                     break;
                 }
-                // Look ahead 1 line in case a numbered option follows a blank line
+                // Look ahead 1 line in case a numbered option or standalone Next/Submit follows a blank line
                 if j + 1 < lines.len()
-                    && parse_option_line(lines[j + 1], ptr_col, text_col)
+                    && (parse_option_line(lines[j + 1], ptr_col, text_col)
                         .is_some_and(|o| o.number.is_some() == want_numbered)
+                        || is_standalone_submit_line(lines[j + 1], ptr_col, text_col).is_some())
                 {
                     j += 1;
                     continue;
@@ -724,7 +793,7 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
                         .find(|nl| !nl.trim().is_empty())
                         .and_then(|nl| parse_option_line(nl, ptr_col, text_col));
                     if let Some(no) = next_opt {
-                        let prev_num = opts.last().and_then(|o| o.number).unwrap_or(0);
+                        let prev_num = opts.iter().rev().find_map(|o| o.number).unwrap_or(0);
                         if no.number == Some(prev_num + 1) {
                             crossed_rule = true;
                             j += 1;
@@ -733,6 +802,14 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
                     }
                 }
                 break;
+            }
+            if let Some(mut sub) = is_standalone_submit_line(l, ptr_col, text_col) {
+                if want_numbered || want_checkbox {
+                    sub.line_idx = j;
+                    opts.push(sub);
+                    j += 1;
+                    continue;
+                }
             }
             if let Some(mut opt) = parse_option_line(l, ptr_col, text_col) {
                 let compatible = opt.number.is_some() == want_numbered
@@ -767,10 +844,18 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
             continue;
         }
 
-        // For numbered lists, verify numbers are strictly ascending (prevents matching random numbered text)
+        // For numbered lists, verify numbered options are strictly ascending (allowing an unnumbered
+        // `Next` / `Submit` action row between `Type something` and `Chat about this`).
         if want_numbered {
             let nums: Vec<u32> = opts.iter().filter_map(|o| o.number).collect();
-            if nums.len() != opts.len() || !nums.windows(2).all(|w| w[1] == w[0] + 1) {
+            let non_submit_unnumbered = opts
+                .iter()
+                .filter(|o| o.number.is_none() && !looks_like_submit(&o.label))
+                .count();
+            if nums.len() < 2
+                || non_submit_unnumbered > 0
+                || !nums.windows(2).all(|w| w[1] == w[0] + 1)
+            {
                 continue;
             }
         }
@@ -836,6 +921,17 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
             })
             .collect();
 
+        let submit_label = options
+            .iter()
+            .find(|o| o.is_submit)
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| {
+                if has_tabs {
+                    "Next".into()
+                } else {
+                    "Submit".into()
+                }
+            });
         let can_submit = multi_select || has_tabs || options.iter().any(|o| o.is_submit);
         let can_cancel = !footer_hint.is_empty()
             || screen_low.contains("esc")
@@ -857,6 +953,7 @@ fn parse_rich_choice_block(lines: &[&str]) -> Option<InteractivePrompt> {
             can_cancel,
             can_submit,
             has_tabs,
+            submit_label,
             footer_hint,
         });
     }
@@ -914,7 +1011,24 @@ pub fn keys_for_action(
 ) -> Vec<u8> {
     match action {
         InteractiveAction::Cancel => vec![0x1b],
-        InteractiveAction::Submit => vec![b'\r'],
+        InteractiveAction::Submit => {
+            // If the prompt has an explicit `Next` / `Submit` / `Submit answers` row,
+            // move cursor directly to that row and press Enter!
+            // (In Claude Code's MultiSelect, pressing Enter on a checkbox option only toggles it.)
+            if let Some(sub) = prompt.options.iter().find(|o| o.is_submit) {
+                let mut out = arrow_moves(prompt.selected, sub.index, app_cursor);
+                out.push(b'\r');
+                return out;
+            }
+            if prompt.multi_select && prompt.has_tabs {
+                return if app_cursor {
+                    b"\x1bOC".to_vec()
+                } else {
+                    b"\x1b[C".to_vec()
+                };
+            }
+            vec![b'\r']
+        }
         InteractiveAction::TabNext => {
             if app_cursor {
                 b"\x1bOC".to_vec()
@@ -1124,6 +1238,53 @@ Which test framework should we configure?
             .expect("plan_approval");
         assert_eq!(plan.kind, "plan");
         assert_eq!(plan.options.len(), 3);
+    }
+
+    #[test]
+    fn parses_claude_checked_multiplication_glyph_and_next_submit_row() {
+        let screen = "\
+──────────────────────────────────────────────────────────────
+ ← □ Tool type  □ Language  ✓ Submit →
+What kind of hacking tools should I build in /Users/dan/hack?
+> 1. [×] Security / pentest kit
+         CLI tools for recon, port scanning
+  2. [ ] Web hacking tools
+         A small web app or single-page tool
+  3. ☒ Generic utility scripts
+         Daily-driver scripts
+  4. [ ] JS/canvas doodads
+         Interactive graphics
+  5. Type something
+     Next
+──────────────────────────────────────────────────────────────
+  6. Chat about this
+";
+        let p = parse_interactive_prompt(Harness::Qwen, screen)
+            .expect("must parse checked multi-select");
+        assert!(p.multi_select);
+        assert!(
+            p.options[0].checked,
+            "must recognize Claude [×] (U+00D7) as checked"
+        );
+        assert!(!p.options[1].checked);
+        assert!(
+            p.options[2].checked,
+            "must recognize Claude ☒ (U+2612) as checked"
+        );
+        assert_eq!(p.options[4].label, "Type something");
+        assert!(
+            p.options[4].description.is_empty(),
+            "Next must NOT be swallowed as description of Type something"
+        );
+        assert_eq!(p.options[5].label, "Next");
+        assert!(p.options[5].is_submit);
+        assert_eq!(p.options[6].label, "Chat about this");
+        assert_eq!(p.submit_label, "Next");
+        // Pressing Submit moves cursor down 5 times from index 0 to index 5 (`Next`), then Enter!
+        assert_eq!(
+            keys_for_action(&p, InteractiveAction::Submit, false),
+            b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r"
+        );
     }
 
     #[test]

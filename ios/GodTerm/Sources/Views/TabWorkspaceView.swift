@@ -22,6 +22,7 @@ struct TabWorkspaceView: View {
     let tabId: String
 
     @State private var activeTabId: String
+    @State private var lastKnownTabMeta: (name: String, folder: String, harness: String)? = nil
     @State private var mode: WorkspaceMode = .chat
     @State private var draft: String = ""
     @State private var isLoadingTranscript = false
@@ -314,6 +315,17 @@ struct TabWorkspaceView: View {
                 client.activeWorkspaceTabId = nil
             }
             client.trimTranscriptMemory(keepingActive: client.activeWorkspaceTabId)
+        }
+        .onChange(of: client.tabs) { _, newTabs in
+            if let live = newTabs.first(where: { $0.id == activeTabId }) {
+                lastKnownTabMeta = (live.name, live.folder, live.harness)
+            } else if let meta = lastKnownTabMeta,
+                      let rebound = newTabs.first(where: { $0.name == meta.name && $0.folder == meta.folder && $0.harness == meta.harness })
+                        ?? newTabs.first(where: { $0.name == meta.name && $0.harness == meta.harness }) {
+                activeTabId = rebound.id
+                client.activeWorkspaceTabId = rebound.id
+                Task { await client.fetchTranscript(for: rebound) }
+            }
         }
         .onChange(of: draft) { _, newValue in
             UserDefaults.standard.set(newValue, forKey: "godterm.draft.\(activeTabId)")
@@ -2193,9 +2205,12 @@ private struct InteractivePromptCard: View {
                 .background(Color(red: 0.055, green: 0.06, blue: 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            // Tappable option cards
+            // Tappable option cards (hide standalone Next/Submit row when rendered in bottom bar)
+            let visibleOptions = prompt.canSubmit
+                ? prompt.options.filter { !($0.isSubmit && $0.number == nil) }
+                : prompt.options
             VStack(spacing: 8) {
-                ForEach(prompt.options) { opt in
+                ForEach(visibleOptions) { opt in
                     let isPending = pendingIndex == opt.index && client.interactivePromptBusy
                     let isActive = opt.checked || (!prompt.multiSelect && opt.selected)
                     VStack(alignment: .leading, spacing: 8) {
@@ -2352,7 +2367,9 @@ private struct InteractivePromptCard: View {
                 Spacer()
 
                 if prompt.canSubmit {
-                    let submitTitle = prompt.hasTabs ? "Next / Submit" : "Submit"
+                    let submitTitle = prompt.submitLabel.isEmpty
+                        ? (prompt.hasTabs ? "Next" : "Submit")
+                        : prompt.submitLabel
                     Button {
                         Haptics.medium()
                         Task { await client.answerInteractivePrompt(for: tab, action: "submit") }

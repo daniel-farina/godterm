@@ -5195,6 +5195,7 @@ impl App {
                                 can_cancel: true,
                                 can_submit: true,
                                 has_tabs: false,
+                                submit_label: String::new(),
                                 footer_hint: String::new(),
                             });
                         let keys =

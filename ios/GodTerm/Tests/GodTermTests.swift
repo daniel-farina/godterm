@@ -648,24 +648,30 @@ final class GodTermTests: XCTestCase {
         XCTAssertEqual(parsed?.options[0].recommended, true)
         XCTAssertEqual(parsed?.options[1].isFreeText, true)
 
-        // 2. Fallback screen_tail parser on Dan's exact multi-select screenshot
+        // 2. Fallback screen_tail parser on Dan's exact multi-select screenshot (including [×] checked & standalone Next)
         let rawTail = """
         ← □ Tool type  □ Language  ✓ Submit →
         What kind of hacking tools should I build in /Users/dan/hack?
-        > 1. [ ] Security / pentest kit
+        > 1. [×] Security / pentest kit
                  CLI tools for recon, port scanning
           2. [ ] Web hacking tools
                  A small web app or single-page tool
-          3. [ ] Type something.
+          3. Type something
+             Next
         """
         let fb = InteractivePromptData.fallbackParse(screenTail: rawTail)
         XCTAssertNotNil(fb)
         XCTAssertEqual(fb?.multiSelect, true)
         XCTAssertEqual(fb?.steps.count, 3)
-        XCTAssertEqual(fb?.options.count, 3)
+        XCTAssertEqual(fb?.options.count, 4)
         XCTAssertEqual(fb?.options[0].label, "Security / pentest kit")
+        XCTAssertEqual(fb?.options[0].checked, true)
         XCTAssertTrue(fb?.options[0].description.contains("port scanning") == true)
         XCTAssertEqual(fb?.options[2].isFreeText, true)
+        XCTAssertEqual(fb?.options[2].description, "")
+        XCTAssertEqual(fb?.options[3].label, "Next")
+        XCTAssertEqual(fb?.options[3].isSubmit, true)
+        XCTAssertEqual(fb?.submitLabel, "Next")
 
         // 3. Upgraded Markdown parser: task checkboxes, callouts, nested lists, tilde diff fences
         let md = """
