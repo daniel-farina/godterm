@@ -2101,3 +2101,287 @@ struct LocalModelsStatus: Equatable {
         downloadJob: nil
     )
 }
+
+// MARK: - Universal Interactive CLI Choice / Question Prompts
+
+struct InteractivePromptStep: Identifiable, Equatable {
+    var id: String { "\(index)-\(label)" }
+    let index: Int
+    let label: String
+    let checked: Bool
+    let isSubmit: Bool
+}
+
+struct InteractivePromptOption: Identifiable, Equatable {
+    var id: Int { index }
+    let index: Int
+    let number: Int?
+    let label: String
+    let description: String
+    let checked: Bool
+    let selected: Bool
+    let isFreeText: Bool
+    let isSubmit: Bool
+    let recommended: Bool
+    let hotkey: String?
+}
+
+struct InteractivePromptData: Equatable {
+    let kind: String
+    let title: String
+    let question: String
+    let detail: String
+    let multiSelect: Bool
+    let selected: Int
+    let steps: [InteractivePromptStep]
+    let options: [InteractivePromptOption]
+    let canCancel: Bool
+    let canSubmit: Bool
+    let hasTabs: Bool
+    let footerHint: String
+
+    var badgeLabel: String {
+        switch kind {
+        case "multi_select": return "Multi-Select"
+        case "permission": return "Permission"
+        case "plan": return "Plan Review"
+        case "trust": return "Workspace Trust"
+        case "bypass": return "Confirm Mode"
+        default: return "Question"
+        }
+    }
+
+    static func parse(_ raw: [String: Any]) -> InteractivePromptData? {
+        guard let rawOpts = raw["options"] as? [[String: Any]], rawOpts.count >= 2 else { return nil }
+        let options: [InteractivePromptOption] = rawOpts.enumerated().compactMap { i, o in
+            guard let lbl = o["label"] as? String, !lbl.isEmpty else { return nil }
+            return InteractivePromptOption(
+                index: (o["index"] as? NSNumber)?.intValue ?? i,
+                number: (o["number"] as? NSNumber)?.intValue,
+                label: lbl,
+                description: o["description"] as? String ?? "",
+                checked: o["checked"] as? Bool ?? false,
+                selected: o["selected"] as? Bool ?? false,
+                isFreeText: o["is_free_text"] as? Bool ?? false,
+                isSubmit: o["is_submit"] as? Bool ?? false,
+                recommended: o["recommended"] as? Bool ?? false,
+                hotkey: o["hotkey"] as? String
+            )
+        }
+        guard options.count >= 2 else { return nil }
+
+        let steps: [InteractivePromptStep] = (raw["steps"] as? [[String: Any]] ?? []).enumerated().compactMap { i, s in
+            guard let lbl = s["label"] as? String, !lbl.isEmpty else { return nil }
+            return InteractivePromptStep(
+                index: i,
+                label: lbl,
+                checked: s["checked"] as? Bool ?? false,
+                isSubmit: s["is_submit"] as? Bool ?? false
+            )
+        }
+
+        return InteractivePromptData(
+            kind: raw["kind"] as? String ?? "question",
+            title: raw["title"] as? String ?? "",
+            question: (raw["question"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Choose an option",
+            detail: raw["detail"] as? String ?? "",
+            multiSelect: raw["multi_select"] as? Bool ?? false,
+            selected: (raw["selected"] as? NSNumber)?.intValue ?? 0,
+            steps: steps,
+            options: options,
+            canCancel: raw["can_cancel"] as? Bool ?? true,
+            canSubmit: raw["can_submit"] as? Bool ?? false,
+            hasTabs: raw["has_tabs"] as? Bool ?? !steps.isEmpty,
+            footerHint: raw["footer_hint"] as? String ?? ""
+        )
+    }
+
+    /// Lightweight client-side fallback parser so older servers sending only `screen_tail`
+    /// still render tappable native multiple-choice / multi-select cards on iOS.
+    static func fallbackParse(screenTail: String) -> InteractivePromptData? {
+        let lines = screenTail
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "│")) }
+        guard lines.count >= 2 else { return nil }
+
+        let pointers: [Character] = ["❯", "›", ">", "▶", "→"]
+        func stripPointer(_ s: String) -> String? {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            guard let first = t.first, pointers.contains(first) else { return nil }
+            let rest = String(t.dropFirst())
+            guard rest.first?.isWhitespace == true else { return nil }
+            return rest.trimmingCharacters(in: .whitespaces)
+        }
+        func parseCheckbox(_ s: String) -> (Bool, String)? {
+            for (pat, chk) in [("[ ]", false), ("[x]", true), ("[X]", true), ("☐", false), ("□", false), ("☑", true)] {
+                if s.hasPrefix(pat) {
+                    let r = String(s.dropFirst(pat.count)).trimmingCharacters(in: .whitespaces)
+                    return (chk, r)
+                }
+            }
+            return nil
+        }
+        func parseNumber(_ s: String) -> (Int, String)? {
+            let digits = s.prefix { $0.isNumber }
+            guard !digits.isEmpty, digits.count <= 2, let n = Int(digits) else { return nil }
+            let after = s.dropFirst(digits.count)
+            guard after.hasPrefix(". ") || after.hasPrefix(") ") else { return nil }
+            return (n, String(after.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+        }
+
+        // Find last pointer line that begins a numbered or checkbox option
+        var selLineIdx: Int? = nil
+        for i in stride(from: lines.count - 1, through: 0, by: -1) {
+            if let rest = stripPointer(lines[i]) {
+                if parseNumber(rest) != nil || parseCheckbox(rest) != nil {
+                    selLineIdx = i
+                    break
+                }
+            }
+        }
+        guard let anchor = selLineIdx else { return nil }
+        let ptrCol = lines[anchor].prefix { $0 == " " }.count
+        let textCol = ptrCol + 2
+
+        struct RawItem {
+            var lineIdx: Int
+            var number: Int?
+            var label: String
+            var desc: String
+            var hasCheckbox: Bool
+            var checked: Bool
+            var selected: Bool
+        }
+
+        func parseOpt(_ line: String, lineIdx: Int) -> RawItem? {
+            let lead = line.prefix { $0 == " " }.count
+            let sel: Bool
+            var rest: String
+            if let r = stripPointer(line) {
+                guard abs(lead - ptrCol) <= 2 else { return nil }
+                sel = true
+                rest = r
+            } else {
+                guard abs(lead - textCol) <= 2 else { return nil }
+                sel = false
+                rest = line.trimmingCharacters(in: .whitespaces)
+            }
+            var num: Int? = nil
+            var hasChk = false
+            var chk = false
+            if let (c, r) = parseCheckbox(rest) {
+                hasChk = true; chk = c; rest = r
+            }
+            if let (n, r) = parseNumber(rest) {
+                num = n; rest = r
+                if !hasChk, let (c, r2) = parseCheckbox(rest) {
+                    hasChk = true; chk = c; rest = r2
+                }
+            }
+            guard !rest.isEmpty, num != nil || hasChk else { return nil }
+            return RawItem(lineIdx: lineIdx, number: num, label: rest, desc: "", hasCheckbox: hasChk, checked: chk, selected: sel)
+        }
+
+        guard let first = parseOpt(lines[anchor], lineIdx: anchor) else { return nil }
+        var items: [RawItem] = [first]
+
+        // Scan upwards
+        var idx = anchor - 1
+        var pendingDesc: [String] = []
+        while idx >= 0 {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.allSatisfy({ "─━╌-═".contains($0) }) { break }
+            if var opt = parseOpt(lines[idx], lineIdx: idx) {
+                if !pendingDesc.isEmpty {
+                    opt.desc = pendingDesc.reversed().joined(separator: " ")
+                    pendingDesc.removeAll()
+                }
+                items.insert(opt, at: 0)
+            } else if lines[idx].prefix(while: { $0 == " " }).count > textCol + 1 {
+                pendingDesc.append(trimmed)
+            } else {
+                break
+            }
+            idx -= 1
+        }
+
+        // Scan downwards
+        idx = anchor + 1
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { break }
+            if trimmed.lowercased().contains("enter to select") || trimmed.lowercased().contains("esc to cancel") { break }
+            if trimmed.allSatisfy({ "─━╌-═".contains($0) }) { idx += 1; continue }
+            if let opt = parseOpt(lines[idx], lineIdx: idx) {
+                items.append(opt)
+            } else if lines[idx].prefix(while: { $0 == " " }).count > textCol {
+                if !items.isEmpty {
+                    let prev = items[items.count - 1].desc
+                    items[items.count - 1].desc = prev.isEmpty ? trimmed : "\(prev) \(trimmed)"
+                }
+            } else {
+                break
+            }
+            idx += 1
+        }
+
+        guard items.count >= 2 else { return nil }
+        let firstLine = items[0].lineIdx
+        var steps: [InteractivePromptStep] = []
+        var qLines: [String] = []
+        for k in max(0, firstLine - 10)..<firstLine {
+            let t = lines[k].trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || t.allSatisfy({ "─━╌-═".contains($0) }) { continue }
+            if t.contains("←") || t.contains("→") {
+                let inner = t.trimmingCharacters(in: CharacterSet(charactersIn: "←→ "))
+                let parts = inner.components(separatedBy: "  ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                for (si, part) in parts.enumerated() {
+                    let checked = part.hasPrefix("✓") || part.hasPrefix("✔") || part.hasPrefix("☑")
+                    let clean = part.trimmingCharacters(in: CharacterSet(charactersIn: "□☐☑■✓✔ "))
+                    if !clean.isEmpty {
+                        steps.append(InteractivePromptStep(index: si, label: clean, checked: checked, isSubmit: clean.lowercased() == "submit"))
+                    }
+                }
+            } else {
+                qLines.append(t)
+            }
+        }
+
+        let multi = items.contains { $0.hasCheckbox }
+        let selIdx = items.firstIndex(where: { $0.selected }) ?? 0
+        let builtOpts: [InteractivePromptOption] = items.enumerated().map { i, it in
+            let low = it.label.lowercased()
+            let free = low.hasPrefix("type something") || low == "other" || low.hasPrefix("other ") || low.hasPrefix("chat about this")
+            let rec = low.contains("(recommended)")
+            let cleanLabel = it.label.replacingOccurrences(of: "(Recommended)", with: "").trimmingCharacters(in: .whitespaces)
+            return InteractivePromptOption(
+                index: i,
+                number: it.number,
+                label: cleanLabel.isEmpty ? it.label : cleanLabel,
+                description: it.desc,
+                checked: it.checked,
+                selected: it.selected,
+                isFreeText: free,
+                isSubmit: low == "submit",
+                recommended: rec,
+                hotkey: nil
+            )
+        }
+
+        return InteractivePromptData(
+            kind: multi ? "multi_select" : "question",
+            title: "",
+            question: qLines.last ?? "Choose an option",
+            detail: "",
+            multiSelect: multi,
+            selected: selIdx,
+            steps: steps,
+            options: builtOpts,
+            canCancel: true,
+            canSubmit: multi || !steps.isEmpty,
+            hasTabs: !steps.isEmpty,
+            footerHint: ""
+        )
+    }
+}

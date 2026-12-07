@@ -233,6 +233,7 @@ mod git_scan;
 mod glowline;
 #[cfg(test)]
 mod glowline_tests;
+mod interactive_prompt;
 #[cfg(test)]
 mod jobs_tests;
 #[cfg(test)]

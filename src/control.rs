@@ -378,6 +378,21 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "answer_interactive_prompt",
+        description: "Interact with an active CLI multiple-choice, multi-select checkbox, or multi-step question dialog on a tab (across Claude Code, Qwen4, Codex, Antigravity, Cursor, Grok, and OpenCode): select an option by 0-based index, toggle a checkbox, type a custom answer for 'Type something'/'Other', switch question tabs, submit, or cancel.",
+        schema: || {
+            props(
+                json!({
+                    "tab": tab_prop(),
+                    "action": {"type": "string", "enum": ["select", "toggle", "custom", "submit", "tab_next", "tab_prev", "cancel"]},
+                    "index": {"type": "integer", "description": "0-based option index for select, toggle, or custom"},
+                    "text": {"type": "string", "description": "Custom answer text when action is custom"}
+                }),
+                &["action"],
+            )
+        },
+    },
+    Tool {
         name: "close_tabs",
         description: "Close tabs: tab (one, a list or \"all\"), group (a tab group's name) and/or account (every tab of it). One idle tab the user names closes at once (with undo); a set needs one confirmation. Pinned tabs are left out of sets unless include_pinned.",
         schema: || {
@@ -4398,6 +4413,8 @@ impl App {
                         .collect();
                     let screen_tail = slines[slines.len().saturating_sub(35)..].join("\n");
                     let live_status = extract_live_status_line(&slines);
+                    let interactive_prompt =
+                        crate::interactive_prompt::parse_interactive_prompt(harness, &screen_raw);
                     let qwen_activity = if harness == crate::harness::Harness::Qwen {
                         crate::qwen4::live_activity().and_then(|a| serde_json::to_value(a).ok())
                     } else {
@@ -4427,6 +4444,7 @@ impl App {
                         "queue": queue,
                         "screen_tail": screen_tail,
                         "live_status": live_status,
+                        "interactive_prompt": interactive_prompt,
                         "qwen_activity": qwen_activity,
                     })))
                 } else {
@@ -5086,6 +5104,119 @@ impl App {
                 }
                 res["status"] = crate::local_models::status_json();
                 return Ok(ok(res));
+            }
+            "answer_interactive_prompt" => {
+                let (sl, t) = self.one_tab(args)?;
+                let action = s("action").ok_or("action is required")?;
+                let harness = self
+                    .pane_harness(sl)
+                    .unwrap_or(crate::harness::Harness::Claude);
+                let (screen_raw, app_cursor, uid) = {
+                    let tab = &self.panes[sl].tabs[t];
+                    let scr = tab
+                        .parser
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .screen()
+                        .contents();
+                    (scr, tab.app_cursor(), tab.uid)
+                };
+                let prompt =
+                    crate::interactive_prompt::parse_interactive_prompt(harness, &screen_raw);
+                let act_low = action.trim().to_ascii_lowercase();
+                let say = match act_low.as_str() {
+                    "select" | "toggle" => {
+                        let idx = args
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .ok_or("index is required for select/toggle")?
+                            as usize;
+                        let p = prompt.ok_or("no active interactive prompt on that tab")?;
+                        let act = if act_low == "toggle" {
+                            crate::interactive_prompt::InteractiveAction::Toggle(idx)
+                        } else {
+                            crate::interactive_prompt::InteractiveAction::Select(idx)
+                        };
+                        let keys = crate::interactive_prompt::keys_for_action(&p, act, app_cursor);
+                        let tab = &mut self.panes[sl].tabs[t];
+                        tab.reset_scroll();
+                        tab.write(&keys);
+                        let lbl = p
+                            .options
+                            .get(idx)
+                            .map(|o| o.label.as_str())
+                            .unwrap_or("option");
+                        if act_low == "toggle" || p.multi_select {
+                            format!("Toggled \"{lbl}\"")
+                        } else {
+                            format!("Selected \"{lbl}\"")
+                        }
+                    }
+                    "custom" => {
+                        let idx = args
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .ok_or("index is required for custom")?
+                            as usize;
+                        let text = s("text").ok_or("text is required for custom")?;
+                        let p = prompt.ok_or("no active interactive prompt on that tab")?;
+                        let (pre_keys, needs_pause) =
+                            crate::interactive_prompt::pre_keys_for_custom(&p, idx, app_cursor);
+                        {
+                            let tab = &mut self.panes[sl].tabs[t];
+                            tab.reset_scroll();
+                            if !pre_keys.is_empty() {
+                                tab.write(&pre_keys);
+                            }
+                        }
+                        if needs_pause {
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                        self.send_text(sl, t, &text);
+                        format!("Sent custom answer \"{text}\"")
+                    }
+                    "submit" | "tab_next" | "tab_prev" | "cancel" => {
+                        let act = match act_low.as_str() {
+                            "submit" => crate::interactive_prompt::InteractiveAction::Submit,
+                            "tab_next" => crate::interactive_prompt::InteractiveAction::TabNext,
+                            "tab_prev" => crate::interactive_prompt::InteractiveAction::TabPrev,
+                            _ => crate::interactive_prompt::InteractiveAction::Cancel,
+                        };
+                        let dummy =
+                            prompt.unwrap_or(crate::interactive_prompt::InteractivePrompt {
+                                kind: "choice".into(),
+                                title: String::new(),
+                                question: String::new(),
+                                detail: String::new(),
+                                multi_select: false,
+                                selected: 0,
+                                steps: vec![],
+                                options: vec![],
+                                can_cancel: true,
+                                can_submit: true,
+                                has_tabs: false,
+                                footer_hint: String::new(),
+                            });
+                        let keys =
+                            crate::interactive_prompt::keys_for_action(&dummy, act, app_cursor);
+                        let tab = &mut self.panes[sl].tabs[t];
+                        tab.reset_scroll();
+                        tab.write(&keys);
+                        match act_low.as_str() {
+                            "submit" => "Submitted selection".into(),
+                            "tab_next" => "Next question step".into(),
+                            "tab_prev" => "Previous question step".into(),
+                            _ => "Cancelled prompt".into(),
+                        }
+                    }
+                    _ => return Err(format!("unknown interactive prompt action: {action}")),
+                };
+                self.attention.retain(|a| !(a.slot == sl && a.tab == t));
+                return Ok(ok(json!({
+                    "tab": tab_id(uid),
+                    "action": act_low,
+                    "say": say,
+                })));
             }
             "local_models_download" => {
                 let repo_id = s("repo_id").ok_or("repo_id is required")?;

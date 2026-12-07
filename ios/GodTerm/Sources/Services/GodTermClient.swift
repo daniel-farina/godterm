@@ -34,6 +34,8 @@ final class GodTermClient: ObservableObject {
     @Published var loadingOlderTranscript: [String: Bool] = [:]
     @Published var screenTails: [String: String] = [:]
     @Published var liveStatuses: [String: String] = [:]
+    @Published var interactivePrompts: [String: InteractivePromptData] = [:]
+    @Published var interactivePromptBusy: Bool = false
     @Published var qwenActivities: [String: OmlxLiveActivity] = [:]
 
     /// Dynamic chat history buffer sizes (mobile-lean default, dynamically fetches older pages on demand).
@@ -1703,6 +1705,23 @@ final class GodTermClient: ObservableObject {
         if liveStatuses[tab.id] != nextLive {
             liveStatuses[tab.id] = nextLive
         }
+        let parsedPrompt: InteractivePromptData? = {
+            if let ipDict = response["interactive_prompt"] as? [String: Any],
+               let parsed = InteractivePromptData.parse(ipDict) {
+                return parsed
+            }
+            if let tail = screenTails[tab.id], !tail.isEmpty {
+                return InteractivePromptData.fallbackParse(screenTail: tail)
+            }
+            return nil
+        }()
+        if interactivePrompts[tab.id] != parsedPrompt {
+            if let parsedPrompt {
+                interactivePrompts[tab.id] = parsedPrompt
+            } else {
+                interactivePrompts.removeValue(forKey: tab.id)
+            }
+        }
         if let qActDict = response["qwen_activity"] as? [String: Any],
            let qAct = OmlxLiveActivity.parse(qActDict) {
             if qwenActivities[tab.id] != qAct {
@@ -1740,6 +1759,82 @@ final class GodTermClient: ObservableObject {
             transcriptHasMore[tab.id] = response["has_more"] as? Bool ?? false
         } else {
             transcriptHasMore[tab.id] = false
+        }
+    }
+
+    /// Interact with an active CLI multiple-choice, multi-select checkbox, or multi-step question dialog.
+    func answerInteractivePrompt(
+        for tab: GodTermTab,
+        action: String,
+        index: Int? = nil,
+        text: String? = nil
+    ) async {
+        if isDemo {
+            showToast("Answered prompt (\(action))")
+            interactivePrompts.removeValue(forKey: tab.id)
+            return
+        }
+        interactivePromptBusy = true
+        defer { interactivePromptBusy = false }
+
+        var args: [String: Any] = [
+            "tab": tab.id,
+            "action": action,
+        ]
+        if let index { args["index"] = index }
+        if let text { args["text"] = text }
+
+        let res = await callTool("answer_interactive_prompt", args: args, timeoutSeconds: 12)
+        if let err = res["error"] as? String, !err.isEmpty {
+            // Fallback for older servers that do not have `answer_interactive_prompt` yet:
+            // send raw keystrokes directly via PTY input so selection still works!
+            if err.lowercased().contains("unknown tool"), let prompt = interactivePrompts[tab.id] {
+                sendFallbackInteractiveKeys(to: tab, prompt: prompt, action: action, index: index, text: text)
+            } else {
+                showToast(err)
+                return
+            }
+        }
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        await fetchTranscript(for: tab)
+        await refreshState()
+    }
+
+    private func sendFallbackInteractiveKeys(
+        to tab: GodTermTab,
+        prompt: InteractivePromptData,
+        action: String,
+        index: Int?,
+        text: String?
+    ) {
+        func moveSeq(to target: Int) -> String {
+            let delta = target - prompt.selected
+            if delta > 0 { return String(repeating: "\u{1B}[B", count: delta) }
+            if delta < 0 { return String(repeating: "\u{1B}[A", count: -delta) }
+            return ""
+        }
+        switch action {
+        case "toggle":
+            if let idx = index { sendRawKey(to: tab, sequence: moveSeq(to: idx) + " ") }
+        case "select":
+            if let idx = index {
+                let suffix = prompt.multiSelect ? " " : "\r"
+                sendRawKey(to: tab, sequence: moveSeq(to: idx) + suffix)
+            }
+        case "custom":
+            if let idx = index, let txt = text {
+                sendRawKey(to: tab, sequence: moveSeq(to: idx) + txt + "\r")
+            }
+        case "submit":
+            sendRawKey(to: tab, sequence: "\r")
+        case "tab_next":
+            sendRawKey(to: tab, sequence: "\u{1B}[C")
+        case "tab_prev":
+            sendRawKey(to: tab, sequence: "\u{1B}[D")
+        case "cancel":
+            sendRawKey(to: tab, sequence: "\u{1B}")
+        default:
+            break
         }
     }
 

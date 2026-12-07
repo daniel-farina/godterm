@@ -293,10 +293,11 @@ struct TabWorkspaceView: View {
             }
             guard mode == .chat else { return }
             await reloadTranscript(showSpinner: turns.isEmpty)
-            // Live auto-refresh loop: 2.5s when working/approval, 6s when idle
+            // Live auto-refresh loop: 1.8s when waiting on interactive prompt, 2.5s when working/approval, 6s when idle
             while !Task.isCancelled {
+                let hasInteractive = client.interactivePrompts[activeTabId] != nil
                 let fast = (tab?.isWorking == true) || (tab?.needsAttention == true)
-                let delayNs: UInt64 = fast ? 2_500_000_000 : 6_000_000_000
+                let delayNs: UInt64 = hasInteractive ? 1_800_000_000 : (fast ? 2_500_000_000 : 6_000_000_000)
                 try? await Task.sleep(nanoseconds: delayNs)
                 guard !Task.isCancelled, mode == .chat else { break }
                 if client.status == .connected, let currentTab = tab {
@@ -817,7 +818,13 @@ struct TabWorkspaceView: View {
                             }
                         }
 
-                        if tab.isWorking {
+                        if let prompt = client.interactivePrompts[tab.id] {
+                            InteractivePromptCard(tab: tab, prompt: prompt) {
+                                dismissComposerKeyboard()
+                                Haptics.light()
+                                mode = .terminal
+                            }
+                        } else if tab.isWorking {
                             liveWorkingCard(tab: tab)
                         } else if tab.isQwen, let qAct = client.qwenActivities[tab.id], !qAct.summary.isEmpty {
                             HStack(spacing: 6) {
@@ -890,6 +897,13 @@ struct TabWorkspaceView: View {
                         }
                     } else {
                         hasUnreadOutput = true
+                    }
+                }
+                .onChange(of: client.interactivePrompts[tab.id] != nil) { _, hasPrompt in
+                    if hasPrompt && isNearBottom {
+                        withAnimation {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
                     }
                 }
                 .onChange(of: scrollBottomNonce) { _, _ in
@@ -1006,13 +1020,15 @@ struct TabWorkspaceView: View {
 
             if showLiveTerminalPeek && !tail.isEmpty {
                 Divider().overlay(GodTermTheme.borderSubtle)
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.vertical, showsIndicators: true) {
                     Text(tail)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(GodTermTheme.fg.opacity(0.88))
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 150)
+                .frame(maxHeight: 170)
             }
         }
         .padding(.horizontal, 12)
@@ -1254,8 +1270,8 @@ $ git status -sb
                 }
             }
 
-            // Subtle discoverability hint when tab is working & a prompt is ready
-            if tab.isWorking && canSend {
+            // Subtle discoverability hint when tab is working & a prompt is ready (hidden when answering an interactive choice card)
+            if tab.isWorking && canSend && client.interactivePrompts[tab.id] == nil {
                 HStack(spacing: 5) {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 9, weight: .bold))
@@ -1856,11 +1872,8 @@ private struct TurnView: View, Equatable {
 
                     if showThinking && hasThinking {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(turn.thinking)
-                                .font(.system(size: 13.5, weight: .regular))
-                                .lineSpacing(4)
+                            MarkdownMessageView(text: turn.thinking, fontSize: 13.5)
                                 .foregroundStyle(GodTermTheme.dim)
-                                .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(12)
@@ -2033,6 +2046,351 @@ private struct InlineApprovalBanner: View {
         .padding(14)
         .background(GodTermTheme.sand.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(GodTermTheme.sand.opacity(0.35), lineWidth: 1))
+    }
+}
+
+private struct InteractivePromptCard: View {
+    @EnvironmentObject private var client: GodTermClient
+    let tab: GodTermTab
+    let prompt: InteractivePromptData
+    let onOpenTerminal: () -> Void
+
+    @State private var customOptionIndex: Int? = nil
+    @State private var customDraft: String = ""
+    @State private var pendingIndex: Int? = nil
+    @State private var showRawScreen: Bool = false
+
+    private var accent: Color {
+        switch prompt.kind {
+        case "permission", "trust", "bypass": return GodTermTheme.sand
+        case "plan": return GodTermTheme.sage
+        default: return tab.isQwen ? GodTermTheme.mauve : GodTermTheme.sage
+        }
+    }
+
+    private var headerIcon: String {
+        switch prompt.kind {
+        case "multi_select": return "checklist"
+        case "permission", "trust", "bypass": return "shield.lefthalf.filled"
+        case "plan": return "doc.text.magnifyingglass"
+        default: return "questionmark.circle.fill"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Header row
+            HStack(spacing: 8) {
+                Image(systemName: headerIcon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text(prompt.title.isEmpty ? "\(GodTermTheme.harnessDisplayName(tab.harness)) is asking" : prompt.title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(GodTermTheme.fg)
+                    .lineLimit(1)
+                Text(prompt.badgeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accent.opacity(0.16), in: Capsule())
+                Spacer(minLength: 4)
+                if client.interactivePromptBusy {
+                    ProgressView().scaleEffect(0.75).tint(accent)
+                }
+                Button {
+                    Haptics.light()
+                    withAnimation(.easeInOut(duration: 0.16)) { showRawScreen.toggle() }
+                } label: {
+                    Image(systemName: showRawScreen ? "text.bubble" : "terminal")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.dim)
+                        .frame(width: 26, height: 24)
+                        .background(GodTermTheme.surfaceElevated, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Toggle Raw CLI Prompt")
+            }
+
+            // Multi-step wizard tabs (e.g. `← □ Tool type  □ Language  ✓ Submit →`)
+            if !prompt.steps.isEmpty {
+                HStack(spacing: 6) {
+                    Button {
+                        Haptics.light()
+                        Task { await client.answerInteractivePrompt(for: tab, action: "tab_prev") }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(GodTermTheme.dim)
+                            .frame(width: 24, height: 24)
+                            .background(GodTermTheme.surfaceElevated, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(client.interactivePromptBusy)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(prompt.steps) { step in
+                                HStack(spacing: 4) {
+                                    Image(systemName: step.checked || step.isSubmit ? "checkmark.circle.fill" : "square")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(step.checked ? GodTermTheme.sage : (step.isSubmit ? accent : GodTermTheme.dim))
+                                    Text(step.label)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(GodTermTheme.fg.opacity(0.92))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(GodTermTheme.surfaceElevated, in: Capsule())
+                                .overlay(Capsule().stroke(GodTermTheme.borderSubtle, lineWidth: 1))
+                            }
+                        }
+                    }
+
+                    Button {
+                        Haptics.light()
+                        Task { await client.answerInteractivePrompt(for: tab, action: "tab_next") }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(GodTermTheme.dim)
+                            .frame(width: 24, height: 24)
+                            .background(GodTermTheme.surfaceElevated, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(client.interactivePromptBusy)
+                }
+            }
+
+            // Optional command / context detail block
+            if !prompt.detail.isEmpty {
+                Text(prompt.detail)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(GodTermTheme.fg.opacity(0.92))
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(red: 0.055, green: 0.06, blue: 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(GodTermTheme.borderSubtle, lineWidth: 1))
+            }
+
+            // Question text (always fully wrapped, never clipped)
+            Text(prompt.question)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(GodTermTheme.fg)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if showRawScreen, let tail = client.screenTails[tab.id], !tail.isEmpty {
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(tail)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(GodTermTheme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 160)
+                .padding(8)
+                .background(Color(red: 0.055, green: 0.06, blue: 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            // Tappable option cards
+            VStack(spacing: 8) {
+                ForEach(prompt.options) { opt in
+                    let isPending = pendingIndex == opt.index && client.interactivePromptBusy
+                    let isActive = opt.checked || (!prompt.multiSelect && opt.selected)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            Haptics.light()
+                            if opt.isFreeText {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    customOptionIndex = (customOptionIndex == opt.index) ? nil : opt.index
+                                }
+                                return
+                            }
+                            pendingIndex = opt.index
+                            Task {
+                                let act = prompt.multiSelect ? "toggle" : "select"
+                                await client.answerInteractivePrompt(for: tab, action: act, index: opt.index)
+                                pendingIndex = nil
+                            }
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                // Leading radio / checkbox / number indicator
+                                Group {
+                                    if isPending {
+                                        ProgressView().scaleEffect(0.7).tint(accent)
+                                    } else if prompt.multiSelect && !opt.isFreeText && !opt.isSubmit {
+                                        Image(systemName: opt.checked ? "checkmark.square.fill" : "square")
+                                            .font(.system(size: 17, weight: .semibold))
+                                            .foregroundStyle(opt.checked ? accent : GodTermTheme.dim)
+                                    } else if opt.isFreeText {
+                                        Image(systemName: "pencil.line")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(accent)
+                                    } else if let n = opt.number {
+                                        Text("\(n)")
+                                            .font(.caption.weight(.bold).monospaced())
+                                            .foregroundStyle(opt.selected ? .white : GodTermTheme.fg)
+                                            .frame(width: 22, height: 22)
+                                            .background(opt.selected ? accent : GodTermTheme.surfaceElevated, in: Circle())
+                                    } else {
+                                        Image(systemName: opt.selected ? "largecircle.fill.circle" : "circle")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(opt.selected ? accent : GodTermTheme.dim)
+                                    }
+                                }
+                                .frame(width: 24, alignment: .center)
+                                .padding(.top, 1)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(opt.label)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.fg)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if opt.recommended {
+                                            Text("Recommended")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(GodTermTheme.sage)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(GodTermTheme.sage.opacity(0.16), in: Capsule())
+                                        }
+                                        Spacer(minLength: 0)
+                                        if let hk = opt.hotkey, !hk.isEmpty {
+                                            Text(hk)
+                                                .font(.caption2.weight(.semibold).monospaced())
+                                                .foregroundStyle(GodTermTheme.dim)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 5))
+                                        }
+                                    }
+                                    if !opt.description.isEmpty {
+                                        Text(opt.description)
+                                            .font(.caption)
+                                            .foregroundStyle(GodTermTheme.dim)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                isActive ? accent.opacity(0.14) : GodTermTheme.surface,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isActive ? accent.opacity(0.65) : GodTermTheme.border, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(client.interactivePromptBusy)
+                        .accessibilityIdentifier("interactiveOption_\(opt.index)")
+
+                        // Inline custom text input when tapping "Type something." / "Other"
+                        if customOptionIndex == opt.index {
+                            HStack(spacing: 8) {
+                                TextField("Type your answer…", text: $customDraft)
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 8)
+                                    .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(accent.opacity(0.5), lineWidth: 1))
+                                    .onSubmit { submitCustom(index: opt.index) }
+                                Button("Send") {
+                                    submitCustom(index: opt.index)
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(accent, in: Capsule())
+                                .buttonStyle(.plain)
+                                .disabled(customDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || client.interactivePromptBusy)
+                            }
+                            .padding(.horizontal, 4)
+                        }
+                    }
+                }
+            }
+
+            // Bottom action bar (Cancel / Open Terminal / Next or Submit)
+            HStack(spacing: 8) {
+                if prompt.canCancel {
+                    Button {
+                        Haptics.light()
+                        Task { await client.answerInteractivePrompt(for: tab, action: "cancel") }
+                    } label: {
+                        Text("Cancel")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(GodTermTheme.coral)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(client.interactivePromptBusy)
+                }
+
+                Button {
+                    onOpenTerminal()
+                } label: {
+                    Label("Terminal", systemImage: "terminal")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.dim)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(GodTermTheme.surfaceElevated, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if prompt.canSubmit {
+                    let submitTitle = prompt.hasTabs ? "Next / Submit" : "Submit"
+                    Button {
+                        Haptics.medium()
+                        Task { await client.answerInteractivePrompt(for: tab, action: "submit") }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(submitTitle)
+                            Image(systemName: "arrow.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(client.interactivePromptBusy)
+                    .accessibilityIdentifier("interactiveSubmitButton")
+                }
+            }
+        }
+        .padding(14)
+        .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(accent.opacity(0.38), lineWidth: 1))
+        .accessibilityIdentifier("interactivePromptCard")
+    }
+
+    private func submitCustom(index: Int) {
+        let trimmed = customDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Haptics.medium()
+        customDraft = ""
+        customOptionIndex = nil
+        pendingIndex = index
+        Task {
+            await client.answerInteractivePrompt(for: tab, action: "custom", index: index, text: trimmed)
+            pendingIndex = nil
+        }
     }
 }
 

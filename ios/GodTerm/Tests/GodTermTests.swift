@@ -46,15 +46,15 @@ final class GodTermTests: XCTestCase {
         }
 
         if case .bulletList(_, let items) = blocks[2] {
-            XCTAssertEqual(items, ["First bullet", "Second bullet"])
+            XCTAssertEqual(items.map(\.text), ["First bullet", "Second bullet"])
         } else {
             XCTFail("Expected bulletList block at index 2")
         }
 
         if case .orderedList(_, let items) = blocks[3] {
             XCTAssertEqual(items.count, 2)
-            XCTAssertEqual(items[0].0, 1)
-            XCTAssertEqual(items[1].1, "Run tests")
+            XCTAssertEqual(items[0].number, 1)
+            XCTAssertEqual(items[1].text, "Run tests")
         } else {
             XCTFail("Expected orderedList block at index 3")
         }
@@ -618,5 +618,89 @@ final class GodTermTests: XCTestCase {
         ])
         XCTAssertEqual(client.agentStatuses.first(where: { $0.id == "cursor" })?.installed, false)
         XCTAssertEqual(client.agentStatuses.first(where: { $0.id == "cursor" })?.how, "curl cursor.sh")
+    }
+
+    func testInteractivePromptParsingServerAndFallbackAndMarkdownUpgrades() {
+        // 1. Server structured payload parsing (multi-select wizard)
+        let payload: [String: Any] = [
+            "kind": "multi_select",
+            "question": "What kind of hacking tools should I build?",
+            "multi_select": true,
+            "selected": 0,
+            "has_tabs": true,
+            "can_submit": true,
+            "can_cancel": true,
+            "steps": [
+                ["label": "Tool type", "checked": false, "is_submit": false],
+                ["label": "Language", "checked": false, "is_submit": false],
+                ["label": "Submit", "checked": true, "is_submit": true],
+            ],
+            "options": [
+                ["index": 0, "number": 1, "label": "Security / pentest kit", "description": "CLI tools for recon", "checked": false, "selected": true, "is_free_text": false, "is_submit": false, "recommended": true],
+                ["index": 1, "number": 2, "label": "Type something.", "description": "", "checked": false, "selected": false, "is_free_text": true, "is_submit": false, "recommended": false],
+            ],
+        ]
+        let parsed = InteractivePromptData.parse(payload)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.multiSelect, true)
+        XCTAssertEqual(parsed?.steps.count, 3)
+        XCTAssertEqual(parsed?.options.count, 2)
+        XCTAssertEqual(parsed?.options[0].recommended, true)
+        XCTAssertEqual(parsed?.options[1].isFreeText, true)
+
+        // 2. Fallback screen_tail parser on Dan's exact multi-select screenshot
+        let rawTail = """
+        ← □ Tool type  □ Language  ✓ Submit →
+        What kind of hacking tools should I build in /Users/dan/hack?
+        > 1. [ ] Security / pentest kit
+                 CLI tools for recon, port scanning
+          2. [ ] Web hacking tools
+                 A small web app or single-page tool
+          3. [ ] Type something.
+        """
+        let fb = InteractivePromptData.fallbackParse(screenTail: rawTail)
+        XCTAssertNotNil(fb)
+        XCTAssertEqual(fb?.multiSelect, true)
+        XCTAssertEqual(fb?.steps.count, 3)
+        XCTAssertEqual(fb?.options.count, 3)
+        XCTAssertEqual(fb?.options[0].label, "Security / pentest kit")
+        XCTAssertTrue(fb?.options[0].description.contains("port scanning") == true)
+        XCTAssertEqual(fb?.options[2].isFreeText, true)
+
+        // 3. Upgraded Markdown parser: task checkboxes, callouts, nested lists, tilde diff fences
+        let md = """
+        > [!WARNING]
+        > Always verify target scope before scanning.
+
+        - [x] Parsed CLI options
+        - [ ] Run end-to-end tests
+          - Nested sub-item
+
+        ~~~diff
+        @@ -1,2 +1,2 @@
+        -oldLine()
+        +newLine()
+        ~~~
+        """
+        let blocks = MarkdownParser.parse(md)
+        XCTAssertTrue(blocks.contains(where: {
+            if case .callout(_, .warning, let text) = $0 { return text.contains("target scope") }
+            return false
+        }))
+        XCTAssertTrue(blocks.contains(where: {
+            if case .bulletList(_, let items) = $0 {
+                return items.count == 3
+                    && items[0].checked == true
+                    && items[1].checked == false
+                    && items[2].indent == 1
+            }
+            return false
+        }))
+        XCTAssertTrue(blocks.contains(where: {
+            if case .code(_, let lang, let code) = $0 {
+                return lang == "diff" && code.contains("+newLine()")
+            }
+            return false
+        }))
     }
 }

@@ -1,13 +1,60 @@
 import SwiftUI
 import UIKit
 
+enum MarkdownCalloutKind: String, Equatable {
+    case note, tip, important, warning, caution
+
+    var label: String {
+        switch self {
+        case .note: return "Note"
+        case .tip: return "Tip"
+        case .important: return "Important"
+        case .warning: return "Warning"
+        case .caution: return "Caution"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .note: return "info.circle.fill"
+        case .tip: return "lightbulb.fill"
+        case .important: return "exclamationmark.bubble.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .caution: return "octagon.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .note: return Color(red: 0.38, green: 0.65, blue: 0.98)
+        case .tip: return GodTermTheme.sage
+        case .important: return GodTermTheme.mauve
+        case .warning: return GodTermTheme.sand
+        case .caution: return GodTermTheme.coral
+        }
+    }
+}
+
+struct MarkdownListItem: Equatable {
+    let text: String
+    let indent: Int
+    let checked: Bool? // nil = normal bullet, false = [ ], true = [x]
+}
+
+struct MarkdownOrderedItem: Equatable {
+    let number: Int
+    let text: String
+    let indent: Int
+}
+
 enum MarkdownBlock: Equatable, Identifiable {
     case heading(id: String, level: Int, text: String)
     case paragraph(id: String, text: String)
     case code(id: String, language: String, code: String)
-    case bulletList(id: String, items: [String])
-    case orderedList(id: String, items: [(Int, String)])
+    case bulletList(id: String, items: [MarkdownListItem])
+    case orderedList(id: String, items: [MarkdownOrderedItem])
     case quote(id: String, text: String)
+    case callout(id: String, kind: MarkdownCalloutKind, text: String)
     case divider(id: String)
     case table(id: String, headers: [String], rows: [[String]])
 
@@ -19,32 +66,10 @@ enum MarkdownBlock: Equatable, Identifiable {
              .bulletList(let id, _),
              .orderedList(let id, _),
              .quote(let id, _),
+             .callout(let id, _, _),
              .divider(let id),
              .table(let id, _, _):
             return id
-        }
-    }
-
-    static func == (lhs: MarkdownBlock, rhs: MarkdownBlock) -> Bool {
-        switch (lhs, rhs) {
-        case (.heading(let a1, let a2, let a3), .heading(let b1, let b2, let b3)):
-            return a1 == b1 && a2 == b2 && a3 == b3
-        case (.paragraph(let a1, let a2), .paragraph(let b1, let b2)):
-            return a1 == b1 && a2 == b2
-        case (.code(let a1, let a2, let a3), .code(let b1, let b2, let b3)):
-            return a1 == b1 && a2 == b2 && a3 == b3
-        case (.bulletList(let a1, let a2), .bulletList(let b1, let b2)):
-            return a1 == b1 && a2 == b2
-        case (.orderedList(let a1, let a2), .orderedList(let b1, let b2)):
-            return a1 == b1 && a2.count == b2.count && zip(a2, b2).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
-        case (.quote(let a1, let a2), .quote(let b1, let b2)):
-            return a1 == b1 && a2 == b2
-        case (.divider(let a1), .divider(let b1)):
-            return a1 == b1
-        case (.table(let a1, let a2, let a3), .table(let b1, let b2, let b3)):
-            return a1 == b1 && a2 == b2 && a3 == b3
-        default:
-            return false
         }
     }
 }
@@ -97,11 +122,9 @@ enum MarkdownParser {
                 continue
             }
 
-            // Fenced code block (``` or ````)
-            if trimmed.hasPrefix("```") {
-                let fenceCount = trimmed.prefix { $0 == "`" }.count
-                let fence = String(repeating: "`", count: fenceCount)
-                let lang = String(trimmed.dropFirst(fenceCount)).trimmingCharacters(in: .whitespaces)
+            // Fenced code block (``` or ```` or ~~~)
+            if let (fenceChar, fenceCount, lang) = parseFenceStart(trimmed) {
+                let fence = String(repeating: fenceChar, count: fenceCount)
                 i += 1
                 var codeLines: [String] = []
                 while i < lines.count {
@@ -124,7 +147,7 @@ enum MarkdownParser {
                 continue
             }
 
-            // Heading (# .. ####)
+            // Heading (# .. ######)
             if let (level, text) = parseHeading(trimmed) {
                 blocks.append(.heading(id: nextId("h"), level: level, text: text))
                 i += 1
@@ -146,7 +169,7 @@ enum MarkdownParser {
                 continue
             }
 
-            // Blockquote
+            // Blockquote or GitHub/Obsidian Callout Alert (`> [!WARNING] ...`)
             if trimmed.hasPrefix(">") {
                 var qLines: [String] = []
                 while i < lines.count {
@@ -156,21 +179,35 @@ enum MarkdownParser {
                     qLines.append(stripped)
                     i += 1
                 }
-                blocks.append(.quote(id: nextId("q"), text: qLines.joined(separator: "\n")))
+                if let first = qLines.first, let (kind, restFirst) = parseCalloutPrefix(first) {
+                    var bodyLines: [String] = []
+                    if !restFirst.isEmpty { bodyLines.append(restFirst) }
+                    bodyLines.append(contentsOf: qLines.dropFirst())
+                    let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    blocks.append(.callout(id: nextId("call"), kind: kind, text: body))
+                } else {
+                    blocks.append(.quote(id: nextId("q"), text: qLines.joined(separator: "\n")))
+                }
                 continue
             }
 
-            // Bullet list
-            if let firstItem = parseBulletItem(trimmed) {
-                var items: [String] = [firstItem]
+            // Bullet / Task-checkbox list (with nested indent support)
+            if let firstItem = parseBulletItem(line) {
+                var items: [MarkdownListItem] = [firstItem]
                 i += 1
                 while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
-                    if let next = parseBulletItem(t) {
+                    let rawNext = lines[i]
+                    let t = rawNext.trimmingCharacters(in: .whitespaces)
+                    if let next = parseBulletItem(rawNext) {
                         items.append(next)
                         i += 1
-                    } else if !t.isEmpty && lines[i].hasPrefix("  ") && !isBlockBoundary(t) {
-                        items[items.count - 1] += " " + t
+                    } else if !t.isEmpty && rawNext.hasPrefix("  ") && !isBlockBoundary(rawNext) {
+                        let prev = items[items.count - 1]
+                        items[items.count - 1] = MarkdownListItem(
+                            text: prev.text + " " + t,
+                            indent: prev.indent,
+                            checked: prev.checked
+                        )
                         i += 1
                     } else {
                         break
@@ -180,17 +217,23 @@ enum MarkdownParser {
                 continue
             }
 
-            // Ordered list
-            if let firstOrdered = parseOrderedItem(trimmed) {
-                var items: [(Int, String)] = [firstOrdered]
+            // Ordered list (with nested indent support)
+            if let firstOrdered = parseOrderedItem(line) {
+                var items: [MarkdownOrderedItem] = [firstOrdered]
                 i += 1
                 while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
-                    if let next = parseOrderedItem(t) {
+                    let rawNext = lines[i]
+                    let t = rawNext.trimmingCharacters(in: .whitespaces)
+                    if let next = parseOrderedItem(rawNext) {
                         items.append(next)
                         i += 1
-                    } else if !t.isEmpty && lines[i].hasPrefix("  ") && !isBlockBoundary(t) {
-                        items[items.count - 1].1 += " " + t
+                    } else if !t.isEmpty && rawNext.hasPrefix("  ") && !isBlockBoundary(rawNext) {
+                        let prev = items[items.count - 1]
+                        items[items.count - 1] = MarkdownOrderedItem(
+                            number: prev.number,
+                            text: prev.text + " " + t,
+                            indent: prev.indent
+                        )
                         i += 1
                     } else {
                         break
@@ -206,7 +249,7 @@ enum MarkdownParser {
             while i < lines.count {
                 let nextLine = lines[i]
                 let t = nextLine.trimmingCharacters(in: .whitespaces)
-                if t.isEmpty || isBlockBoundary(t) { break }
+                if t.isEmpty || isBlockBoundary(nextLine) { break }
                 if t.contains("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) { break }
                 pLines.append(nextLine)
                 i += 1
@@ -217,13 +260,44 @@ enum MarkdownParser {
         return blocks
     }
 
-    private static func isBlockBoundary(_ trimmed: String) -> Bool {
-        trimmed.hasPrefix("```")
+    private static func parseFenceStart(_ trimmed: String) -> (Character, Int, String)? {
+        for ch in [Character("`"), Character("~")] {
+            let count = trimmed.prefix { $0 == ch }.count
+            if count >= 3 {
+                let lang = String(trimmed.dropFirst(count)).trimmingCharacters(in: .whitespaces)
+                return (ch, count, lang)
+            }
+        }
+        return nil
+    }
+
+    private static func parseCalloutPrefix(_ firstLine: String) -> (MarkdownCalloutKind, String)? {
+        let t = firstLine.trimmingCharacters(in: .whitespaces)
+        guard t.hasPrefix("[!"), let close = t.firstIndex(of: "]") else { return nil }
+        let tag = String(t[t.index(t.startIndex, offsetBy: 2)..<close]).lowercased()
+        guard let kind = MarkdownCalloutKind(rawValue: tag) else { return nil }
+        let rest = String(t[t.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+        return (kind, rest)
+    }
+
+    private static func indentLevel(_ rawLine: String) -> Int {
+        var spaces = 0
+        for ch in rawLine {
+            if ch == " " { spaces += 1 }
+            else if ch == "\t" { spaces += 2 }
+            else { break }
+        }
+        return min(3, spaces / 2)
+    }
+
+    private static func isBlockBoundary(_ rawLine: String) -> Bool {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        return parseFenceStart(trimmed) != nil
             || trimmed.hasPrefix(">")
             || isHorizontalRule(trimmed)
             || parseHeading(trimmed) != nil
-            || parseBulletItem(trimmed) != nil
-            || parseOrderedItem(trimmed) != nil
+            || parseBulletItem(rawLine) != nil
+            || parseOrderedItem(rawLine) != nil
     }
 
     private static func isHorizontalRule(_ s: String) -> Bool {
@@ -232,6 +306,7 @@ enum MarkdownParser {
         return stripped.allSatisfy { $0 == "-" }
             || stripped.allSatisfy { $0 == "*" }
             || stripped.allSatisfy { $0 == "_" }
+            || stripped.allSatisfy { $0 == "─" }
     }
 
     private static func parseHeading(_ s: String) -> (Int, String)? {
@@ -243,22 +318,35 @@ enum MarkdownParser {
         return title.isEmpty ? nil : (hashes.count, title)
     }
 
-    private static func parseBulletItem(_ s: String) -> String? {
-        for prefix in ["- ", "* ", "• "] {
+    private static func parseBulletItem(_ rawLine: String) -> MarkdownListItem? {
+        let indent = indentLevel(rawLine)
+        let s = rawLine.trimmingCharacters(in: .whitespaces)
+        for prefix in ["- ", "* ", "• ", "+ "] {
             if s.hasPrefix(prefix) {
-                return String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                var body = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                var checked: Bool? = nil
+                if body.hasPrefix("[ ] ") {
+                    checked = false
+                    body = String(body.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                } else if body.hasPrefix("[x] ") || body.hasPrefix("[X] ") {
+                    checked = true
+                    body = String(body.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                }
+                return MarkdownListItem(text: body, indent: indent, checked: checked)
             }
         }
         return nil
     }
 
-    private static func parseOrderedItem(_ s: String) -> (Int, String)? {
+    private static func parseOrderedItem(_ rawLine: String) -> MarkdownOrderedItem? {
+        let indent = indentLevel(rawLine)
+        let s = rawLine.trimmingCharacters(in: .whitespaces)
         let digits = s.prefix { $0.isNumber }
         guard !digits.isEmpty, let num = Int(digits) else { return nil }
         let after = s.dropFirst(digits.count)
         guard after.hasPrefix(". ") || after.hasPrefix(") ") else { return nil }
         let text = String(after.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-        return text.isEmpty ? nil : (num, text)
+        return text.isEmpty ? nil : MarkdownOrderedItem(number: num, text: text, indent: indent)
     }
 
     private static func isTableSeparator(_ line: String) -> Bool {
@@ -309,33 +397,43 @@ struct MarkdownMessageView: View, Equatable {
                 case .bulletList(_, let items):
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                            HStack(alignment: .top, spacing: 9) {
-                                Text("•")
-                                    .font(.system(size: fontSize, weight: .bold))
-                                    .foregroundStyle(GodTermTheme.dim)
-                                inlineText(item)
+                            HStack(alignment: .top, spacing: 8) {
+                                if let checked = item.checked {
+                                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: fontSize - 1, weight: .semibold))
+                                        .foregroundStyle(checked ? GodTermTheme.sage : GodTermTheme.dim)
+                                        .padding(.top, 2)
+                                } else {
+                                    Text(bulletGlyph(item.indent))
+                                        .font(.system(size: fontSize, weight: .bold))
+                                        .foregroundStyle(GodTermTheme.dim)
+                                }
+                                inlineText(item.text)
                                     .font(.system(size: fontSize, weight: .regular))
                                     .lineSpacing(4)
-                                    .foregroundStyle(GodTermTheme.fg)
+                                    .strikethrough(item.checked == true, color: GodTermTheme.dim)
+                                    .foregroundStyle(item.checked == true ? GodTermTheme.dim : GodTermTheme.fg)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .padding(.leading, CGFloat(item.indent) * 16)
                         }
                     }
 
                 case .orderedList(_, let items):
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+                        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                             HStack(alignment: .top, spacing: 8) {
-                                Text("\(pair.0).")
+                                Text("\(item.number).")
                                     .font(.system(size: fontSize - 1, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(GodTermTheme.dim)
                                     .frame(minWidth: 20, alignment: .trailing)
-                                inlineText(pair.1)
+                                inlineText(item.text)
                                     .font(.system(size: fontSize, weight: .regular))
                                     .lineSpacing(4)
                                     .foregroundStyle(GodTermTheme.fg)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .padding(.leading, CGFloat(item.indent) * 16)
                         }
                     }
 
@@ -351,6 +449,33 @@ struct MarkdownMessageView: View, Equatable {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.vertical, 2)
+
+                case .callout(_, let kind, let content):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(kind.color)
+                            .frame(width: 3)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Image(systemName: kind.icon)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(kind.color)
+                                Text(kind.label)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(kind.color)
+                            }
+                            if !content.isEmpty {
+                                inlineText(content)
+                                    .font(.system(size: fontSize - 1.5, weight: .regular))
+                                    .lineSpacing(4)
+                                    .foregroundStyle(GodTermTheme.fg.opacity(0.92))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(11)
+                    .background(kind.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(kind.color.opacity(0.32), lineWidth: 1))
 
                 case .divider:
                     Divider()
@@ -396,6 +521,14 @@ struct MarkdownMessageView: View, Equatable {
         .textSelection(.enabled)
     }
 
+    private func bulletGlyph(_ indent: Int) -> String {
+        switch indent {
+        case 0: return "•"
+        case 1: return "◦"
+        default: return "▪"
+        }
+    }
+
     private func headingSize(_ level: Int) -> CGFloat {
         switch level {
         case 1: return fontSize + 5
@@ -406,12 +539,23 @@ struct MarkdownMessageView: View, Equatable {
     }
 
     private func inlineText(_ raw: String) -> Text {
-        if let attr = try? AttributedString(
+        if var attr = try? AttributedString(
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
+            for run in attr.runs {
+                if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                    attr[run.range].font = .system(size: max(12.5, fontSize - 2), design: .monospaced)
+                    attr[run.range].foregroundColor = Color(red: 0.78, green: 0.68, blue: 0.99)
+                    attr[run.range].backgroundColor = Color.white.opacity(0.08)
+                }
+                if run.link != nil {
+                    attr[run.range].foregroundColor = Color(red: 0.45, green: 0.72, blue: 1.0)
+                    attr[run.range].underlineStyle = .single
+                }
+            }
             return Text(attr)
         }
         return Text(raw)
@@ -423,12 +567,20 @@ private struct MarkdownCodeBlockView: View {
     let code: String
     @State private var copied = false
 
+    private var isDiff: Bool {
+        let lang = language.lowercased()
+        if lang == "diff" || lang == "patch" { return true }
+        let lines = code.split(separator: "\n", maxSplits: 6, omittingEmptySubsequences: true)
+        return lines.contains { $0.hasPrefix("@@ ") }
+            || (lines.contains { $0.hasPrefix("+++ ") } && lines.contains { $0.hasPrefix("--- ") })
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language.isEmpty ? "code" : language.lowercased())
+                Text(language.isEmpty ? (isDiff ? "diff" : "code") : language.lowercased())
                     .font(.caption2.weight(.semibold).monospaced())
-                    .foregroundStyle(GodTermTheme.dim)
+                    .foregroundStyle(isDiff ? GodTermTheme.mauve : GodTermTheme.dim)
                 Spacer()
                 Button {
                     Haptics.light()
@@ -458,15 +610,46 @@ private struct MarkdownCodeBlockView: View {
             Divider().overlay(GodTermTheme.borderSubtle)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(code)
-                    .font(.system(size: 12.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(GodTermTheme.fg.opacity(0.95))
-                    .lineSpacing(3)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if isDiff {
+                    VStack(alignment: .leading, spacing: 1) {
+                        let lines = code.components(separatedBy: "\n")
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 12.5, weight: .regular, design: .monospaced))
+                                .foregroundStyle(diffTextColor(line))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(diffBgColor(line))
+                        }
+                    }
+                    .padding(.vertical, 8)
+                } else {
+                    Text(code)
+                        .font(.system(size: 12.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(GodTermTheme.fg.opacity(0.95))
+                        .lineSpacing(3)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .background(Color(red: 0.055, green: 0.06, blue: 0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+    }
+
+    private func diffTextColor(_ line: String) -> Color {
+        if line.hasPrefix("@@") { return Color(red: 0.52, green: 0.78, blue: 0.99) }
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return GodTermTheme.sage }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return GodTermTheme.coral }
+        if line.hasPrefix("+++") || line.hasPrefix("---") { return GodTermTheme.dim }
+        return GodTermTheme.fg.opacity(0.9)
+    }
+
+    private func diffBgColor(_ line: String) -> Color {
+        if line.hasPrefix("@@") { return Color(red: 0.35, green: 0.55, blue: 0.85).opacity(0.14) }
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return GodTermTheme.sage.opacity(0.12) }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return GodTermTheme.coral.opacity(0.12) }
+        return .clear
     }
 }
