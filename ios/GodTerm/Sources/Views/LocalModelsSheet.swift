@@ -205,9 +205,26 @@ struct LocalModelsSheet: View {
                     .tint(GodTermTheme.mauve)
             }
             if let err = job.error, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(GodTermTheme.coral)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(GodTermTheme.coral)
+                    if !job.repoId.isEmpty,
+                       err.lowercased().contains("gated") || err.lowercased().contains("accept the license"),
+                       let repoURL = URL(string: "https://huggingface.co/\(job.repoId)") {
+                        Link(destination: repoURL) {
+                            HStack(spacing: 4) {
+                                Text("Accept License on Hugging Face")
+                                Image(systemName: "arrow.up.right")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(GodTermTheme.mauve, in: Capsule())
+                        }
+                    }
+                }
             }
         }
         .padding(12)

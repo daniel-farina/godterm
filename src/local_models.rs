@@ -1590,6 +1590,7 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
                 });
 
                 let mut saw_auth_err = false;
+                let mut saw_gated_err = false;
                 let mut saw_missing_hf_hub = false;
                 if let Some(stderr) = child.stderr.take() {
                     let reader = BufReader::new(stderr);
@@ -1645,13 +1646,27 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
                         {
                             saw_missing_hf_hub = true;
                         }
-                        if low.contains("401")
-                            || low.contains("403")
+                        if low.contains("gatedrepo")
                             || low.contains("gated")
+                            || low.contains("authorized list")
+                            || low.contains("ask for access")
+                            || low.contains("access to model")
+                        {
+                            saw_gated_err = true;
+                        }
+                        if low.contains("401")
                             || low.contains("unauthorized")
+                            || low.contains("invalid credentials")
+                            || low.contains("invalid token")
                             || low.contains("repository not found")
                         {
                             saw_auth_err = true;
+                        } else if low.contains("403") {
+                            if token.is_some() {
+                                saw_gated_err = true;
+                            } else {
+                                saw_auth_err = true;
+                            }
                         }
                         let cur_pct = dl_state()
                             .lock()
@@ -1697,8 +1712,18 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
                     st.ok = false;
                     st.stage = "error".into();
                     st.eta_secs = None;
-                    st.needs_hf_token = saw_auth_err;
-                    st.error = Some(if saw_auth_err {
+                    let has_saved_tok = token.is_some();
+                    let gated_with_token = saw_gated_err && has_saved_tok && !saw_auth_err;
+                    st.needs_hf_token = !gated_with_token && (saw_auth_err || saw_gated_err);
+                    st.error = Some(if gated_with_token {
+                        format!(
+                            "Gated repository — your Hugging Face token is already saved, but you must accept the license at https://huggingface.co/{clean_repo} first, then retry."
+                        )
+                    } else if saw_auth_err && has_saved_tok {
+                        format!(
+                            "Hugging Face rejected the saved token (401) for {clean_repo}. Update your Read token or check repo access, then retry."
+                        )
+                    } else if saw_auth_err || saw_gated_err {
                         "This model requires a Hugging Face Read Token (401/403 or gated repo). Add your token and retry.".into()
                     } else if saw_missing_hf_hub {
                         if py.to_string_lossy().contains(".venv") {

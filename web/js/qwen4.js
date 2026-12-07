@@ -1076,6 +1076,11 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
         dlJob.running ? h('div.qw-jbar', {}, h('i', { style: `width:${Math.max(4, pct || 10)}%` })) : null,
         dlJob.error ? h('div.lm-err', {},
           h('span', {}, dlJob.error),
+          dlJob.repo_id && /gated|accept the license/i.test(dlJob.error) ? h('a.btn.sm.pri', {
+            href: `https://huggingface.co/${dlJob.repo_id}`,
+            target: '_blank',
+            rel: 'noopener',
+          }, 'Accept License on HF ↗') : null,
           dlJob.needs_hf_token ? h('button.btn.sm', {
             type: 'button',
             onclick: () => { needsTokenBanner = true; showTokenEditor = true; paint(); },
