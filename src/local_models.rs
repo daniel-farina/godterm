@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::qwen4;
 
@@ -21,6 +22,8 @@ pub struct InstalledLocalModel {
     pub active: bool,
     pub loaded_in_server: bool,
     pub is_chat_capable: bool,
+    #[serde(default)]
+    pub downloading: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +82,22 @@ pub struct DownloadJobSnapshot {
     pub local_id: String,
     pub stage: String,
     pub progress_pct: u8,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub speed_mb_s: f64,
+    #[serde(default)]
+    pub eta_secs: Option<u64>,
+    #[serde(default)]
+    pub files_done: u32,
+    #[serde(default)]
+    pub files_total: u32,
+    #[serde(default)]
+    pub resumed: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub needs_hf_token: bool,
     pub error: Option<String>,
     pub logs: Vec<String>,
@@ -94,11 +113,185 @@ impl Default for DownloadJobSnapshot {
             local_id: String::new(),
             stage: "idle".into(),
             progress_pct: 0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_mb_s: 0.0,
+            eta_secs: None,
+            files_done: 0,
+            files_total: 0,
+            resumed: false,
+            cancelled: false,
             needs_hf_token: false,
             error: None,
             logs: vec![],
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActiveDownloadRecord {
+    repo_id: String,
+    local_id: String,
+    dest: String,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    files_total: u32,
+    started_at: String,
+}
+
+static DL_CHILD_PID: AtomicU32 = AtomicU32::new(0);
+static DL_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DL_AUTO_RESUME_ONCE: Once = Once::new();
+
+fn active_download_path() -> PathBuf {
+    qwen4::qwen_root().join("active-download.json")
+}
+
+fn save_active_download(rec: &ActiveDownloadRecord) {
+    let dir = qwen4::qwen_root();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(s) = serde_json::to_string_pretty(rec) {
+        let _ = crate::config::write_private(&active_download_path(), s);
+    }
+}
+
+fn load_active_download() -> Option<ActiveDownloadRecord> {
+    std::fs::read_to_string(active_download_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn clear_active_download() {
+    let _ = std::fs::remove_file(active_download_path());
+}
+
+fn measure_download_progress(dest: &Path) -> (u64, u32) {
+    fn walk(dir: &Path, in_cache: bool, depth: u8, bytes: &mut u64, files: &mut u32) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let child_in_cache = in_cache || name_s == ".cache";
+                walk(&p, child_in_cache, depth + 1, bytes, files);
+            } else if meta.is_file() {
+                if in_cache {
+                    if name_s.ends_with(".incomplete") {
+                        *bytes = bytes.saturating_add(meta.len());
+                    }
+                } else if !name_s.starts_with('.') {
+                    *bytes = bytes.saturating_add(meta.len());
+                    *files = files.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u32;
+    walk(dest, false, 0, &mut bytes, &mut files);
+    (bytes, files)
+}
+
+/// Automatically resume an interrupted Hugging Face model download once after a GodTerm restart.
+pub fn maybe_resume_interrupted_download() {
+    if cfg!(test) {
+        return;
+    }
+    DL_AUTO_RESUME_ONCE.call_once(|| {
+        let already_running = dl_state().lock().unwrap_or_else(|e| e.into_inner()).running;
+        if already_running {
+            return;
+        }
+        if let Some(rec) = load_active_download() {
+            if !rec.repo_id.trim().is_empty() {
+                let _ = download_model_inner(
+                    &rec.repo_id,
+                    None,
+                    true,
+                    rec.total_bytes,
+                    rec.files_total,
+                );
+            }
+        }
+    });
+}
+
+fn terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        qwen4::hide_console_window(&mut c);
+        let _ = c.status();
+    }
+}
+
+pub fn cancel_download(delete_partial: bool) -> Result<Value, String> {
+    DL_CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    let pid = DL_CHILD_PID.swap(0, Ordering::SeqCst);
+    terminate_pid(pid);
+    let rec = load_active_download();
+    clear_active_download();
+
+    let (repo_id, local_id) = {
+        let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+        let repo = st.repo_id.clone();
+        let lid = st.local_id.clone();
+        st.running = false;
+        st.done = true;
+        st.ok = false;
+        st.cancelled = true;
+        st.stage = "cancelled".into();
+        st.speed_mb_s = 0.0;
+        st.eta_secs = None;
+        st.error = None;
+        st.logs.push(if delete_partial {
+            "Download cancelled and partial files removed.".into()
+        } else {
+            "Download paused/cancelled — partial files kept on disk so clicking Download resumes where you left off.".into()
+        });
+        (repo, lid)
+    };
+
+    if delete_partial {
+        if let Some(r) = rec {
+            let p = PathBuf::from(&r.dest);
+            if p.is_dir() && !r.local_id.is_empty() {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+
+    Ok(json!({
+        "cancelled": true,
+        "repo_id": repo_id,
+        "local_id": local_id,
+        "delete_partial": delete_partial,
+        "say": if delete_partial {
+            "Cancelled download and deleted partial files."
+        } else {
+            "Cancelled download (partial files kept for instant resume)."
+        }
+    }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -478,6 +671,14 @@ pub fn list_installed_models() -> (bool, Vec<InstalledLocalModel>) {
         }
     }
 
+    let active_dl_id = {
+        let st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.running && !st.local_id.is_empty() {
+            Some(st.local_id.clone())
+        } else {
+            None
+        }
+    };
     let mut by_id: BTreeMap<String, InstalledLocalModel> = BTreeMap::new();
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -519,6 +720,7 @@ pub fn list_installed_models() -> (bool, Vec<InstalledLocalModel>) {
                     active: name == active_id,
                     loaded_in_server,
                     is_chat_capable: chat_capable,
+                    downloading: active_dl_id.as_deref() == Some(name.as_str()),
                 },
             );
         }
@@ -541,6 +743,7 @@ pub fn list_installed_models() -> (bool, Vec<InstalledLocalModel>) {
                     active: id == &active_id,
                     loaded_in_server: true,
                     is_chat_capable: chat_capable,
+                    downloading: active_dl_id.as_deref() == Some(id.as_str()),
                 },
             );
         }
@@ -1169,7 +1372,39 @@ pub fn download_model(
     repo_id: &str,
     hf_token_override: Option<&str>,
 ) -> Result<DownloadJobSnapshot, String> {
+    download_model_inner(repo_id, hf_token_override, false, 0, 0)
+}
+
+fn download_model_inner(
+    repo_id: &str,
+    hf_token_override: Option<&str>,
+    resumed: bool,
+    prior_total_bytes: u64,
+    prior_files_total: u32,
+) -> Result<DownloadJobSnapshot, String> {
     let (clean_repo, local_id) = validate_repo_id(repo_id)?;
+    let home_now = qwen4::discovery_home();
+    let app_home_now = crate::config::app_home();
+    let model_base_dir = qwen4::omlx_model_dirs(&home_now)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            if qwen4::is_apple_silicon() {
+                home_now.join("models/omlx/models")
+            } else {
+                app_home_now.join("qwen4/models")
+            }
+        });
+    let dest_now = model_base_dir.join(&local_id);
+    let (existing_bytes, existing_files) = measure_download_progress(&dest_now);
+    let effective_resumed = resumed || existing_bytes > 10 * 1024 * 1024;
+    let init_pct = if prior_total_bytes > 0 {
+        ((existing_bytes.saturating_mul(100)) / prior_total_bytes).min(99) as u8
+    } else {
+        2
+    };
+
+    DL_CANCEL_REQUESTED.store(false, Ordering::SeqCst);
     {
         let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
         if st.running {
@@ -1181,11 +1416,30 @@ pub fn download_model(
             ok: false,
             repo_id: clean_repo.clone(),
             local_id: local_id.clone(),
-            stage: "starting".into(),
-            progress_pct: 5,
+            stage: if effective_resumed {
+                "resuming".into()
+            } else {
+                "starting".into()
+            },
+            progress_pct: init_pct,
+            downloaded_bytes: existing_bytes,
+            total_bytes: prior_total_bytes,
+            speed_mb_s: 0.0,
+            eta_secs: None,
+            files_done: existing_files,
+            files_total: prior_files_total,
+            resumed: effective_resumed,
+            cancelled: false,
             needs_hf_token: false,
             error: None,
-            logs: vec![format!("Starting Hugging Face download for {clean_repo}…")],
+            logs: vec![if effective_resumed {
+                format!(
+                    "Resuming Hugging Face download for {clean_repo} ({:.1} GB already on disk)…",
+                    existing_bytes as f64 / 1_073_741_824.0
+                )
+            } else {
+                format!("Starting Hugging Face download for {clean_repo}…")
+            }],
         };
     }
 
@@ -1194,29 +1448,29 @@ pub fn download_model(
     }
     let token = resolve_hf_token(hf_token_override);
 
+    save_active_download(&ActiveDownloadRecord {
+        repo_id: clean_repo.clone(),
+        local_id: local_id.clone(),
+        dest: dest_now.to_string_lossy().into_owned(),
+        total_bytes: prior_total_bytes,
+        files_total: prior_files_total,
+        started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+
     std::thread::spawn(move || {
         let home = qwen4::discovery_home();
         let app_home = crate::config::app_home();
-        let model_base_dir = qwen4::omlx_model_dirs(&home)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| {
-                if qwen4::is_apple_silicon() {
-                    home.join("models/omlx/models")
-                } else {
-                    app_home.join("qwen4/models")
-                }
-            });
         let _ = std::fs::create_dir_all(&model_base_dir);
-        let dest = model_base_dir.join(&local_id);
+        let dest = dest_now;
 
         log_dl(
             "downloading",
-            15,
+            init_pct.max(3),
             format!("Target directory: {}", dest.display()),
         );
 
         let Some(py) = find_download_python(&home, &app_home) else {
+            clear_active_download();
             let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
             st.running = false;
             st.done = true;
@@ -1232,13 +1486,21 @@ pub fn download_model(
         let script = r#"
 import os, sys
 try:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import HfApi, snapshot_download
 except ImportError:
     print("MISSING_HUGGINGFACE_HUB", file=sys.stderr, flush=True)
     sys.exit(42)
 repo = sys.argv[1]
 dest = sys.argv[2]
 tok = os.environ.get("HF_TOKEN") or None
+try:
+    info = HfApi(token=tok).model_info(repo, files_metadata=True)
+    siblings = getattr(info, "siblings", None) or []
+    total_bytes = sum(int(getattr(s, "size", 0) or 0) for s in siblings)
+    files_total = len(siblings)
+    print(f"GODTERM_META total_bytes={total_bytes} files_total={files_total}", file=sys.stderr, flush=True)
+except Exception as e:
+    print(f"Metadata check note: {e}", file=sys.stderr, flush=True)
 print(f"Fetching {repo} -> {dest}", file=sys.stderr, flush=True)
 snapshot_download(repo_id=repo, local_dir=dest, token=tok)
 print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
@@ -1248,6 +1510,7 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
         cmd.args(["-c", script, &clean_repo])
             .arg(&dest)
             .env("HF_HUB_ENABLE_HF_TRANSFER", "0")
+            .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(ref tok) = token {
@@ -1257,6 +1520,55 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
 
         match cmd.spawn() {
             Ok(mut child) => {
+                DL_CHILD_PID.store(child.id(), Ordering::SeqCst);
+                let monitor_stop = Arc::new(AtomicBool::new(false));
+                let monitor_stop_bg = Arc::clone(&monitor_stop);
+                let monitor_dest = dest.clone();
+                let monitor_handle = std::thread::spawn(move || {
+                    let mut prev_bytes = measure_download_progress(&monitor_dest).0;
+                    let mut prev_at = Instant::now();
+                    let mut ema_mb_s: f64 = 0.0;
+                    while !monitor_stop_bg.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(900));
+                        if monitor_stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let (cur_bytes, cur_files) = measure_download_progress(&monitor_dest);
+                        let now = Instant::now();
+                        let dt = now.duration_since(prev_at).as_secs_f64().max(0.2);
+                        let delta = cur_bytes.saturating_sub(prev_bytes);
+                        let inst_mb_s = (delta as f64 / 1_048_576.0) / dt;
+                        ema_mb_s = if ema_mb_s <= 0.01 {
+                            inst_mb_s
+                        } else {
+                            ema_mb_s * 0.65 + inst_mb_s * 0.35
+                        };
+                        prev_bytes = cur_bytes;
+                        prev_at = now;
+
+                        let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.running {
+                            break;
+                        }
+                        st.downloaded_bytes = cur_bytes;
+                        st.files_done = cur_files;
+                        st.speed_mb_s = (ema_mb_s * 10.0).round() / 10.0;
+                        if st.total_bytes > 0 {
+                            let pct =
+                                ((cur_bytes.saturating_mul(100)) / st.total_bytes).min(99) as u8;
+                            st.progress_pct = pct.max(2);
+                            if ema_mb_s > 0.1 && st.total_bytes > cur_bytes {
+                                let rem_mb = (st.total_bytes - cur_bytes) as f64 / 1_048_576.0;
+                                st.eta_secs = Some((rem_mb / ema_mb_s).ceil() as u64);
+                            } else {
+                                st.eta_secs = None;
+                            }
+                        } else if cur_bytes > 0 {
+                            st.progress_pct = st.progress_pct.max(10).min(95);
+                        }
+                    }
+                });
+
                 let mut saw_auth_err = false;
                 let mut saw_missing_hf_hub = false;
                 if let Some(stderr) = child.stderr.take() {
@@ -1264,6 +1576,43 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
                     for line in reader.lines().map_while(Result::ok) {
                         let l = line.trim().to_string();
                         if l.is_empty() {
+                            continue;
+                        }
+                        if let Some(meta) = l.strip_prefix("GODTERM_META ") {
+                            let mut tb: u64 = 0;
+                            let mut ft: u32 = 0;
+                            for part in meta.split_whitespace() {
+                                if let Some(v) = part.strip_prefix("total_bytes=") {
+                                    tb = v.parse().unwrap_or(0);
+                                } else if let Some(v) = part.strip_prefix("files_total=") {
+                                    ft = v.parse().unwrap_or(0);
+                                }
+                            }
+                            if tb > 0 || ft > 0 {
+                                let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                                if tb > 0 {
+                                    st.total_bytes = tb;
+                                }
+                                if ft > 0 {
+                                    st.files_total = ft;
+                                }
+                                if tb > 0 {
+                                    st.logs.push(format!(
+                                        "Total model size: {:.2} GB ({ft} files)",
+                                        tb as f64 / 1_073_741_824.0
+                                    ));
+                                }
+                                drop(st);
+                                save_active_download(&ActiveDownloadRecord {
+                                    repo_id: clean_repo.clone(),
+                                    local_id: local_id.clone(),
+                                    dest: dest.to_string_lossy().into_owned(),
+                                    total_bytes: tb,
+                                    files_total: ft,
+                                    started_at: chrono::Utc::now()
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                });
+                            }
                             continue;
                         }
                         if l.contains("MISSING_HUGGINGFACE_HUB") {
@@ -1284,24 +1633,50 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
                         {
                             saw_auth_err = true;
                         }
-                        log_dl("downloading", 55, l);
+                        let cur_pct = dl_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .progress_pct
+                            .max(5);
+                        log_dl("downloading", cur_pct, l);
                     }
                 }
                 let status = child.wait();
+                DL_CHILD_PID.store(0, Ordering::SeqCst);
+                monitor_stop.store(true, Ordering::Relaxed);
+                let _ = monitor_handle.join();
+
+                let was_cancelled = DL_CANCEL_REQUESTED.swap(false, Ordering::SeqCst);
+                if was_cancelled {
+                    clear_active_download();
+                    return;
+                }
+
+                let (final_bytes, final_files) = measure_download_progress(&dest);
                 let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
                 st.running = false;
                 st.done = true;
+                st.speed_mb_s = 0.0;
+                st.downloaded_bytes = final_bytes;
+                st.files_done = final_files;
                 if status.map(|s| s.success()).unwrap_or(false) {
+                    clear_active_download();
                     st.ok = true;
                     st.stage = "complete".into();
                     st.progress_pct = 100;
+                    st.eta_secs = Some(0);
+                    if st.total_bytes < final_bytes {
+                        st.total_bytes = final_bytes;
+                    }
                     st.logs
                         .push(format!("Installed {local_id} in {}", dest.display()));
                     drop(st);
                     append_history(&local_id, "downloaded");
                 } else {
+                    clear_active_download();
                     st.ok = false;
                     st.stage = "error".into();
+                    st.eta_secs = None;
                     st.needs_hf_token = saw_auth_err;
                     st.error = Some(if saw_auth_err {
                         "This model requires a Hugging Face Read Token (401/403 or gated repo). Add your token and retry.".into()
@@ -1321,6 +1696,7 @@ print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
                 }
             }
             Err(e) => {
+                clear_active_download();
                 let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
                 st.running = false;
                 st.done = true;
@@ -1640,6 +2016,7 @@ pub fn compute_model_stats(installed_ids: &HashSet<String>, active_id: &str) -> 
 }
 
 pub fn status_json() -> Value {
+    maybe_resume_interrupted_download();
     let platform = qwen4::current_platform();
     let apple_silicon = qwen4::is_apple_silicon();
     let ram_gb = qwen4::detect_ram_gb(platform);
@@ -1859,6 +2236,57 @@ mod tests {
 
         let cleared = set_hf_token("").unwrap();
         assert_eq!(cleared["hf_token_configured"], false);
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn measures_download_progress_and_cancel_clears_active_record() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = std::env::temp_dir().join(format!(
+            "godterm-lm-dl-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&h);
+        let dest = h.join("models/Test-Model");
+        std::fs::create_dir_all(dest.join(".cache/huggingface/download")).unwrap();
+        std::fs::write(dest.join("config.json"), vec![b'a'; 100]).unwrap();
+        std::fs::write(
+            dest.join(".cache/huggingface/download/shard.incomplete"),
+            vec![b'b'; 500],
+        )
+        .unwrap();
+        std::fs::write(
+            dest.join(".cache/huggingface/download/shard.metadata"),
+            vec![b'c'; 999],
+        )
+        .unwrap();
+        crate::config::testing::set_home(&h);
+
+        let (bytes, files) = measure_download_progress(&dest);
+        assert_eq!(bytes, 600);
+        assert_eq!(files, 1);
+
+        save_active_download(&ActiveDownloadRecord {
+            repo_id: "owner/Test-Model".into(),
+            local_id: "Test-Model".into(),
+            dest: dest.to_string_lossy().into_owned(),
+            total_bytes: 1000,
+            files_total: 2,
+            started_at: "2026-12-07T00:00:00Z".into(),
+        });
+        assert!(load_active_download().is_some());
+
+        let res = cancel_download(false).unwrap();
+        assert_eq!(res["cancelled"], true);
+        assert!(load_active_download().is_none());
+        assert!(dest.is_dir(), "partial files kept by default for resume");
+        let snap = download_job_snapshot();
+        assert!(snap.cancelled);
+        assert!(!snap.running);
 
         let _ = std::fs::remove_dir_all(&h);
     }

@@ -1923,6 +1923,7 @@ struct InstalledLocalModel: Identifiable, Equatable {
     var active: Bool
     let loadedInServer: Bool
     let isChatCapable: Bool
+    var downloading: Bool = false
 
     static func parse(_ d: [String: Any]) -> InstalledLocalModel? {
         guard let id = d["id"] as? String, !id.isEmpty else { return nil }
@@ -1936,7 +1937,8 @@ struct InstalledLocalModel: Identifiable, Equatable {
             quant: d["quant"] as? String ?? "MLX",
             active: d["active"] as? Bool ?? false,
             loadedInServer: d["loaded_in_server"] as? Bool ?? false,
-            isChatCapable: d["is_chat_capable"] as? Bool ?? true
+            isChatCapable: d["is_chat_capable"] as? Bool ?? true,
+            downloading: d["downloading"] as? Bool ?? false
         )
     }
 }
@@ -2030,6 +2032,14 @@ struct LocalModelDownloadJob: Equatable {
     let localId: String
     let stage: String
     let progressPct: Int
+    let downloadedBytes: Int64
+    let totalBytes: Int64
+    let speedMbS: Double
+    let etaSecs: Int?
+    let filesDone: Int
+    let filesTotal: Int
+    let resumed: Bool
+    let cancelled: Bool
     let needsHfToken: Bool
     let error: String?
     let logs: [String]
@@ -2043,6 +2053,14 @@ struct LocalModelDownloadJob: Equatable {
             localId: d["local_id"] as? String ?? "",
             stage: d["stage"] as? String ?? "idle",
             progressPct: d["progress_pct"] as? Int ?? 0,
+            downloadedBytes: (d["downloaded_bytes"] as? NSNumber)?.int64Value ?? 0,
+            totalBytes: (d["total_bytes"] as? NSNumber)?.int64Value ?? 0,
+            speedMbS: d["speed_mb_s"] as? Double ?? 0,
+            etaSecs: (d["eta_secs"] as? NSNumber)?.intValue,
+            filesDone: d["files_done"] as? Int ?? 0,
+            filesTotal: d["files_total"] as? Int ?? 0,
+            resumed: d["resumed"] as? Bool ?? false,
+            cancelled: d["cancelled"] as? Bool ?? false,
             needsHfToken: d["needs_hf_token"] as? Bool ?? false,
             error: d["error"] as? String,
             logs: d["logs"] as? [String] ?? []

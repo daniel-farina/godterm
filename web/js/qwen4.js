@@ -473,6 +473,35 @@ export function renderQwen4Panel({
   let pollTimer = null;
   let showXplat = false;
 
+  const fmtBytes = (b) => {
+    const n = Number(b || 0);
+    if (n <= 0) return '0 MB';
+    if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+    return `${(n / 1048576).toFixed(0)} MB`;
+  };
+  const fmtEta = (secs) => {
+    if (secs == null || !Number.isFinite(secs) || secs <= 0) return '';
+    const s = Math.round(secs);
+    if (s < 60) return `~${s}s left`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return `~${m}m ${rem}s left`;
+    const hr = Math.floor(m / 60);
+    return `~${hr}h ${m % 60}m left`;
+  };
+  const cancelDownload = async (deletePartial = false) => {
+    const r = await tool('local_models_cancel_download', { delete_partial: deletePartial }, 15000);
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Could not cancel download', 'error');
+      return;
+    }
+    const data = r.result || r;
+    if (data.status) st = data.status;
+    stopPoll();
+    toast(data.say || 'Download cancelled', 'info');
+    if (body.isConnected) paint();
+  };
+
   const stopPoll = () => {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   };
@@ -824,6 +853,35 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
     return `${parts[0]}/${parts[1]}`;
   };
 
+  const fmtBytes = (b) => {
+    const n = Number(b || 0);
+    if (n <= 0) return '0 MB';
+    if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+    return `${(n / 1048576).toFixed(0)} MB`;
+  };
+  const fmtEta = (secs) => {
+    if (secs == null || !Number.isFinite(secs) || secs <= 0) return '';
+    const s = Math.round(secs);
+    if (s < 60) return `~${s}s left`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return `~${m}m ${rem}s left`;
+    const hr = Math.floor(m / 60);
+    return `~${hr}h ${m % 60}m left`;
+  };
+  const cancelDownload = async (deletePartial = false) => {
+    const r = await tool('local_models_cancel_download', { delete_partial: deletePartial }, 15000);
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Could not cancel download', 'error');
+      return;
+    }
+    const data = r.result || r;
+    if (data.status) st = data.status;
+    stopPoll();
+    toast(data.say || 'Download cancelled', 'info');
+    if (body.isConnected) paint();
+  };
+
   const stopPoll = () => {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   };
@@ -967,20 +1025,46 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       }, 'Discover & Search Hugging Face'),
       h('span.lm-ram-pill', {}, `${ramGb ? `${ramGb} GB RAM` : (isAppleSi ? 'Local MLX' : 'Local Models')} · ${runtimeLabel} ${st.omlx_running ? 'Online' : 'Stopped'}`));
 
-    // Live download progress card (dismissible once finished/failed, with 1-click Retry)
-    const dlKey = `${dlJob.repo_id || ''}:${dlJob.stage || ''}:${dlJob.error || ''}:${dlJob.ok ? 1 : 0}`;
+    // Live download progress card (real GB/total, %, MB/s, ETA, file count, Cancel & Resume!)
+    const dlKey = `${dlJob.repo_id || ''}:${dlJob.stage || ''}:${dlJob.error || ''}:${dlJob.ok ? 1 : 0}:${dlJob.cancelled ? 1 : 0}`;
     let dlCard = null;
-    if (dlJob.running || (dlJob.done && (dlJob.error || dlJob.ok) && dismissedDlKey !== dlKey)) {
-      const logBox = h('pre.qw-log', {}, (dlJob.logs || []).slice(-10).join('\n'));
+    if (dlJob.running || (dlJob.done && (dlJob.error || dlJob.ok || dlJob.cancelled) && dismissedDlKey !== dlKey)) {
+      const dlBytes = Number(dlJob.downloaded_bytes || 0);
+      const totBytes = Number(dlJob.total_bytes || 0);
+      const pct = Number(dlJob.progress_pct || 0);
+      const speed = Number(dlJob.speed_mb_s || 0);
+      const eta = fmtEta(dlJob.eta_secs);
+      const filesDone = Number(dlJob.files_done || 0);
+      const filesTotal = Number(dlJob.files_total || 0);
+      const metricBits = [];
+      if (totBytes > 0) metricBits.push(`${fmtBytes(dlBytes)} / ${fmtBytes(totBytes)} (${pct}%)`);
+      else if (dlBytes > 0) metricBits.push(`${fmtBytes(dlBytes)} downloaded`);
+      if (dlJob.running && speed > 0.05) metricBits.push(`${speed.toFixed(1)} MB/s`);
+      if (dlJob.running && eta) metricBits.push(eta);
+      if (filesTotal > 0) metricBits.push(`${filesDone}/${filesTotal} files`);
+      const logBox = h('pre.qw-log', {}, (dlJob.logs || []).slice(-8).join('\n'));
       dlCard = h('div.lm-dl' + (dlJob.error ? '.err' : dlJob.ok ? '.ok' : ''), {},
         h('div.lm-dl-h', {},
-          h('b', {}, dlJob.running ? `Downloading ${dlJob.repo_id}…` : dlJob.ok ? `Installed ${dlJob.local_id}` : `Download failed: ${dlJob.repo_id}`),
-          h('div', { style: 'display:inline-flex;align-items:center;gap:6px' },
-            h('span.qb-pill' + (dlJob.ok ? '.on' : dlJob.error ? '.warn' : '.info'), {}, dlJob.stage || 'working'),
-            !dlJob.running && dlJob.error && dlJob.repo_id ? h('button.btn.sm.pri', {
+          h('b', {},
+            dlJob.running
+              ? `${dlJob.resumed ? 'Resuming' : 'Downloading'} ${dlJob.repo_id}…`
+              : dlJob.ok
+                ? `Installed ${dlJob.local_id}`
+                : dlJob.cancelled
+                  ? `Paused / Cancelled: ${dlJob.repo_id}`
+                  : `Download failed: ${dlJob.repo_id}`),
+          h('div', { style: 'display:inline-flex;align-items:center;gap:6px;flex:none' },
+            dlJob.running && dlJob.resumed ? h('span.qb-pill.on', {}, 'Auto-resumed') : null,
+            h('span.qb-pill' + (dlJob.ok ? '.on' : dlJob.error ? '.warn' : '.info'), {}, dlJob.running && totBytes > 0 ? `${pct}%` : (dlJob.stage || 'working')),
+            dlJob.running ? h('button.btn.sm.err', {
+              type: 'button',
+              title: 'Cancel download (partial files stay on disk so you can resume anytime)',
+              onclick: () => cancelDownload(false),
+            }, 'Cancel') : null,
+            !dlJob.running && (dlJob.error || dlJob.cancelled) && dlJob.repo_id ? h('button.btn.sm.pri', {
               type: 'button',
               onclick: () => startDownload(dlJob.repo_id),
-            }, 'Retry') : null,
+            }, dlJob.cancelled ? 'Resume' : 'Retry') : null,
             !dlJob.running ? h('button.ib.sm', {
               type: 'button',
               title: 'Dismiss',
@@ -988,7 +1072,8 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
               html: icon('x'),
               onclick: () => { dismissedDlKey = dlKey; paint(); },
             }) : null)),
-        dlJob.running ? h('div.qw-jbar', {}, h('i', { style: `width:${Math.max(8, dlJob.progress_pct || 25)}%` })) : null,
+        metricBits.length ? h('div.lm-dl-metrics', {}, metricBits.join(' · ')) : null,
+        dlJob.running ? h('div.qw-jbar', {}, h('i', { style: `width:${Math.max(4, pct || 10)}%` })) : null,
         dlJob.error ? h('div.lm-err', {},
           h('span', {}, dlJob.error),
           dlJob.needs_hf_token ? h('button.btn.sm', {
@@ -1082,15 +1167,16 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
             h('div.lm-ctitle', {},
               h('b', {}, m.id),
               m.active ? h('span.qw-obadge.on', {}, 'Active') : null,
+              m.downloading ? h('span.qb-pill.info', {}, `Downloading ${dlJob.progress_pct ? `${dlJob.progress_pct}%` : '…'}`) : null,
               h('span.qb-pill', {}, m.quant || (isAppleSi ? 'MLX' : 'Local')),
               !m.is_chat_capable ? h('span.qb-pill', {}, m.model_type) : null),
             h('div.lm-cmeta', {},
               m.size_gb ? `${m.size_gb.toFixed(1)} GB` : 'Server model',
               m.max_model_len ? ` · ${fmtK(m.max_model_len)} max ctx` : '',
-              m.loaded_in_server ? ` · Loaded in ${runtimeLabel}` : ' · On disk',
+              m.downloading ? ' · Download in progress' : (m.loaded_in_server ? ` · Loaded in ${runtimeLabel}` : ' · On disk'),
               m.is_symlink ? ' · Symlink' : '')),
           h('div.lm-cacts', {},
-            !m.active && m.is_chat_capable ? h('button.btn.sm.pri', {
+            !m.active && m.is_chat_capable && !m.downloading ? h('button.btn.sm.pri', {
               type: 'button',
               onclick: async () => {
                 const fTab = focusedQwenTab();
@@ -1104,7 +1190,7 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
                 }
               },
             }, 'Use Model') : null,
-            !m.active ? h('button.btn.sm' + (isArmed ? '.err' : ''), {
+            !m.active && !m.downloading ? h('button.btn.sm' + (isArmed ? '.err' : ''), {
               type: 'button',
               onclick: async () => {
                 if (!isArmed) {

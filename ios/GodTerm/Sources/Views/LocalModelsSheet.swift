@@ -39,7 +39,7 @@ struct LocalModelsSheet: View {
 
                     if let st = client.localModels {
                         if let job = st.downloadJob,
-                           job.running || (job.done && (job.error != nil || job.ok) && dismissedDlKey != "\(job.repoId):\(job.stage):\(job.error ?? "")") {
+                           job.running || (job.done && (job.error != nil || job.ok || job.cancelled) && dismissedDlKey != "\(job.repoId):\(job.stage):\(job.error ?? ""):\(job.cancelled)") {
                             downloadBanner(job)
                         }
                         if segment == 0 {
@@ -107,18 +107,31 @@ struct LocalModelsSheet: View {
 
     private func downloadBanner(_ job: LocalModelDownloadJob) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(job.running ? "Downloading \(job.repoId)…" : (job.ok ? "Installed \(job.localId)" : "Download Failed"))
+            HStack(spacing: 6) {
+                Text(job.running
+                     ? "\(job.resumed ? "Resuming" : "Downloading") \(job.repoId)…"
+                     : (job.ok ? "Installed \(job.localId)" : (job.cancelled ? "Paused \(job.repoId)" : "Download Failed")))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(job.error != nil ? GodTermTheme.coral : (job.ok ? GodTermTheme.sage : GodTermTheme.fg))
                     .lineLimit(1)
                 Spacer()
-                Text(job.stage)
+                Text(job.running && job.totalBytes > 0 ? "\(job.progressPct)%" : job.stage)
                     .font(.caption2.monospaced())
                     .foregroundStyle(GodTermTheme.dim)
-                if !job.running {
-                    if job.error != nil, !job.repoId.isEmpty {
-                        Button("Retry") {
+                if job.running {
+                    Button("Cancel") {
+                        Haptics.medium()
+                        Task { await client.cancelLocalModelDownload(deletePartial: false) }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(GodTermTheme.coral)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(GodTermTheme.coral.opacity(0.16), in: Capsule())
+                    .buttonStyle(.plain)
+                } else {
+                    if (job.error != nil || job.cancelled), !job.repoId.isEmpty {
+                        Button(job.cancelled ? "Resume" : "Retry") {
                             Haptics.light()
                             dismissedDlKey = ""
                             Task { await client.downloadLocalModel(repoId: job.repoId) }
@@ -131,7 +144,7 @@ struct LocalModelsSheet: View {
                         .buttonStyle(.plain)
                     }
                     Button {
-                        dismissedDlKey = "\(job.repoId):\(job.stage):\(job.error ?? "")"
+                        dismissedDlKey = "\(job.repoId):\(job.stage):\(job.error ?? ""):\(job.cancelled)"
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.bold))
@@ -141,8 +154,19 @@ struct LocalModelsSheet: View {
                     .buttonStyle(.plain)
                 }
             }
+            if job.downloadedBytes > 0 || job.totalBytes > 0 {
+                let sizeStr = job.totalBytes > 0
+                    ? "\(fmtBytes(job.downloadedBytes)) / \(fmtBytes(job.totalBytes))"
+                    : "\(fmtBytes(job.downloadedBytes)) downloaded"
+                let speedStr = job.running && job.speedMbS > 0.05 ? String(format: " · %.1f MB/s", job.speedMbS) : ""
+                let etaStr = job.running ? fmtEta(job.etaSecs) : ""
+                let filesStr = job.filesTotal > 0 ? " · \(job.filesDone)/\(job.filesTotal) files" : ""
+                Text("\(sizeStr)\(speedStr)\(etaStr)\(filesStr)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(GodTermTheme.dim)
+            }
             if job.running {
-                ProgressView(value: Double(max(5, job.progressPct)) / 100.0)
+                ProgressView(value: Double(max(3, job.progressPct)) / 100.0)
                     .tint(GodTermTheme.mauve)
             }
             if let err = job.error, !err.isEmpty {
@@ -183,6 +207,13 @@ struct LocalModelsSheet: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(GodTermTheme.mauve.opacity(0.18), in: Capsule())
+                            } else if m.downloading {
+                                Text("Downloading")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(GodTermTheme.sand)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(GodTermTheme.sand.opacity(0.18), in: Capsule())
                             }
                         }
                         HStack(spacing: 6) {
@@ -198,7 +229,7 @@ struct LocalModelsSheet: View {
                         .foregroundStyle(GodTermTheme.dim)
                     }
                     Spacer()
-                    if !m.active && m.isChatCapable {
+                    if !m.active && m.isChatCapable && !m.downloading {
                         Button("Use") {
                             Haptics.light()
                             Task { await client.selectLocalModel(m.id, tab: activeQwenTab) }
@@ -211,7 +242,7 @@ struct LocalModelsSheet: View {
                         .buttonStyle(.plain)
                         .disabled(client.localModelsBusy)
                     }
-                    if !m.active {
+                    if !m.active && !m.downloading {
                         Button {
                             confirmDeleteModel = m
                         } label: {
@@ -572,6 +603,19 @@ struct LocalModelsSheet: View {
             }
             searchError = res.error
         }
+    }
+
+    private func fmtBytes(_ b: Int64) -> String {
+        if b >= 1_073_741_824 { return String(format: "%.2f GB", Double(b) / 1_073_741_824.0) }
+        return String(format: "%.0f MB", Double(b) / 1_048_576.0)
+    }
+
+    private func fmtEta(_ secs: Int?) -> String {
+        guard let s = secs, s > 0 else { return "" }
+        if s < 60 { return " · ~\(s)s left" }
+        let m = s / 60
+        if m < 60 { return " · ~\(m)m \(s % 60)s left" }
+        return " · ~\(m / 60)h \(m % 60)m left"
     }
 
     private func fmtK(_ n: Int) -> String {

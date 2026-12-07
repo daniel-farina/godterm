@@ -1556,6 +1556,22 @@ final class GodTermClient: ObservableObject {
         showToast("Downloading \(repoId) on your Mac…")
     }
 
+    func cancelLocalModelDownload(deletePartial: Bool = false) async {
+        if isDemo {
+            showToast("Download cancelled (Demo)")
+            return
+        }
+        let res = await callTool("local_models_cancel_download", args: ["delete_partial": deletePartial], timeoutSeconds: 15)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        if let st = res["status"] as? [String: Any] {
+            parseLocalModelsStatus(st)
+        }
+        showToast((res["say"] as? String) ?? "Download cancelled")
+    }
+
     func deleteLocalModel(_ modelId: String, deleteFiles: Bool = false) async {
         if isDemo {
             var cur = localModels ?? .demo

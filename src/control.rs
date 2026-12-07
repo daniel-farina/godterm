@@ -524,6 +524,13 @@ pub const TOOLS: &[Tool] = &[
         }), &["repo_id"]),
     },
     Tool {
+        name: "local_models_cancel_download",
+        description: "Cancel an in-progress Hugging Face local model download (keeps partial files on disk by default so resuming continues where it left off; set delete_partial: true to remove them).",
+        schema: || props(json!({
+            "delete_partial": {"type": "boolean"}
+        }), &[]),
+    },
+    Tool {
         name: "local_models_delete",
         description: "Delete an installed local MLX model (refuses to delete the currently active model).",
         schema: || props(json!({
@@ -5043,6 +5050,15 @@ impl App {
                     "download_job": job,
                     "status": crate::local_models::status_json(),
                 })));
+            }
+            "local_models_cancel_download" => {
+                let delete_partial = args
+                    .get("delete_partial")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut res = crate::local_models::cancel_download(delete_partial)?;
+                res["status"] = crate::local_models::status_json();
+                return Ok(ok(res));
             }
             "local_models_delete" => {
                 let model_id = s("model_id").ok_or("model_id is required")?;

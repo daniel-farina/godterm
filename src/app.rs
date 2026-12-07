@@ -725,6 +725,7 @@ impl App {
     pub fn new(cfg: Config, tx: Sender<AppEvent>) -> App {
         if !cfg!(test) {
             crate::theme::set_usage_colors(&cfg.usage_colors);
+            crate::local_models::maybe_resume_interrupted_download();
         }
         let accounts = cfg
             .accounts
