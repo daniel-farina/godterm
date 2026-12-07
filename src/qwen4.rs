@@ -2650,6 +2650,7 @@ pub fn download_loop_adapter(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn port_from_url(url: &str) -> u16 {
     let trimmed = url
         .trim()
@@ -2733,9 +2734,9 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
         }
     }
     let base = resolve_base_url_for(home);
-    let port = port_from_url(&base);
     #[cfg(unix)]
     {
+        let port = port_from_url(&base);
         let tcp_arg = format!("-tiTCP:{port}");
         if let Ok(out) = Command::new("lsof")
             .args([tcp_arg.as_str(), "-sTCP:LISTEN"])
@@ -2796,7 +2797,7 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
         }
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (&home, &pids, &base, port);
+    let _ = (&home, &pids, &base);
 }
 
 pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Status, String> {
