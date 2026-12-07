@@ -1754,7 +1754,11 @@ pub fn run(ctx: &Ctx, args: &Value) -> Value {
                 (st.seq, st.live_cwd.clone())
             };
             record_event(ctx.uid, s.shell_id, "agent", "run", cmd, &cwd);
-            let line = format!("{cmd}\r");
+            let line = if cfg!(windows) {
+                format!("{cmd}\r\n")
+            } else {
+                format!("{cmd}\r")
+            };
             if let Err(e) = s.write_bytes(line.as_bytes(), "agent", false) {
                 return json!({"ok": false, "error": e});
             }
@@ -2037,6 +2041,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn tab_terminal_run_read_history_and_multi_shell_work_end_to_end() {
         let _guard = crate::config::testing::LOCK
             .lock()
