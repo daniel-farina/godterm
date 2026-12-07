@@ -40,6 +40,7 @@ struct TabWorkspaceView: View {
     @State private var showForceArchiveAlert = false
     @State private var forceArchiveReason = ""
     @State private var didApplyLaunchMode = false
+    @State private var didInitialBottomScroll = false
     @State private var scrollBottomNonce: Int = 0
     @State private var toggleShellNonce: Int = 0
 
@@ -124,8 +125,14 @@ struct TabWorkspaceView: View {
         .onAppear {
             client.activeWorkspaceTabId = activeTabId
         }
+        .onChange(of: client.status) { _, newStatus in
+            if newStatus == .connected, mode == .chat {
+                Task { await reloadTranscript(showSpinner: turns.isEmpty) }
+            }
+        }
         .task(id: "\(activeTabId)-\(mode.rawValue)") {
             client.activeWorkspaceTabId = activeTabId
+            didInitialBottomScroll = false
             if !didApplyLaunchMode {
                 didApplyLaunchMode = true
                 if ProcessInfo.processInfo.arguments.contains("-terminal") || client.pendingOpenMode == "terminal" {
@@ -444,7 +451,10 @@ struct TabWorkspaceView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    // Use eager VStack instead of LazyVStack: dynamic pagination already caps active turns
+                    // leanly (8 initial + 12/page), and VStack computes exact intrinsic heights immediately,
+                    // avoiding iOS SwiftUI's LazyVStack + .defaultScrollAnchor(.bottom) blank-viewport bug.
+                    VStack(alignment: .leading, spacing: 14) {
                         if !tabApprovals.isEmpty {
                             ForEach(tabApprovals) { approval in
                                 InlineApprovalBanner(approval: approval)
@@ -572,17 +582,30 @@ struct TabWorkspaceView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .onAppear {
+                    if !turns.isEmpty {
+                        didInitialBottomScroll = true
+                        isNearBottom = true
+                        hasUnreadOutput = false
+                    }
                     proxy.scrollTo("bottom", anchor: .bottom)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
-                .onChange(of: turns.count) { _, _ in
-                    if isNearBottom {
+                .onChange(of: turns.count) { oldCount, newCount in
+                    if newCount > 0 && (oldCount == 0 || !didInitialBottomScroll) {
+                        didInitialBottomScroll = true
+                        isNearBottom = true
+                        hasUnreadOutput = false
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } else if isNearBottom {
                         withAnimation {
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
-                    } else {
+                    } else if newCount > oldCount {
                         hasUnreadOutput = true
                     }
                 }
@@ -596,6 +619,7 @@ struct TabWorkspaceView: View {
                     }
                 }
                 .onChange(of: scrollBottomNonce) { _, _ in
+                    isNearBottom = true
                     hasUnreadOutput = false
                     withAnimation(.easeOut(duration: 0.22)) {
                         proxy.scrollTo("bottom", anchor: .bottom)
