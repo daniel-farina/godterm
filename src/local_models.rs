@@ -174,24 +174,90 @@ pub fn mask_token(tok: &str) -> String {
     format!("{head}…{tail}")
 }
 
+fn verify_hf_token_live(token: &str) -> Result<Option<String>, String> {
+    if cfg!(test) {
+        return Ok(None);
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    match agent
+        .get("https://huggingface.co/api/whoami-v2")
+        .header("User-Agent", "GodTerm/0.5")
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            if code == 401 || code == 403 {
+                return Err(
+                    "Hugging Face rejected that token (401/403). Create a Read token at huggingface.co/settings/tokens and try again."
+                        .into(),
+                );
+            }
+            if code == 200 {
+                let user = resp.body_mut().read_json::<Value>().ok().and_then(|v| {
+                    v.get("name")
+                        .or_else(|| v.get("fullname"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                return Ok(user);
+            }
+            Ok(None)
+        }
+        Err(_) => Ok(None), // offline or transient network error: still allow saving
+    }
+}
+
+pub fn clear_stale_auth_error() {
+    let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.running && (st.needs_hf_token || st.error.is_some()) {
+        st.needs_hf_token = false;
+        if st.done && !st.ok {
+            st.done = false;
+            st.error = None;
+            st.stage = "idle".into();
+        }
+    }
+}
+
 pub fn set_hf_token(token: &str) -> Result<Value, String> {
-    let mut prefs = qwen4::load_prefs();
     let trimmed = token.trim();
+    if !trimmed.is_empty() && trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("Token cannot contain spaces or line breaks.".into());
+    }
+    let verified_user = if trimmed.is_empty() {
+        None
+    } else {
+        verify_hf_token_live(trimmed)?
+    };
+    let mut prefs = qwen4::load_prefs();
     if trimmed.is_empty() {
         prefs.hf_token = None;
     } else {
         prefs.hf_token = Some(trimmed.to_string());
     }
     qwen4::save_prefs(&prefs).map_err(|e| format!("saving HF token: {e:#}"))?;
+    if !trimmed.is_empty() {
+        clear_stale_auth_error();
+    }
     let eff = resolve_hf_token(None);
+    let say = if trimmed.is_empty() {
+        "Cleared saved Hugging Face token.".to_string()
+    } else if let Some(ref u) = verified_user {
+        format!("Verified & saved Hugging Face token for @{u}.")
+    } else {
+        "Saved Hugging Face read token privately (0600).".to_string()
+    };
     Ok(json!({
         "hf_token_configured": eff.is_some(),
         "hf_token_masked": eff.as_deref().map(mask_token),
-        "say": if trimmed.is_empty() {
-            "Cleared saved Hugging Face token."
-        } else {
-            "Saved Hugging Face read token privately (0600)."
-        }
+        "hf_user": verified_user,
+        "say": say
     }))
 }
 
@@ -1754,6 +1820,45 @@ mod tests {
         let win = std::fs::read_to_string(qwen4::qwen_root().join("start-windows.ps1")).unwrap();
         assert!(lin.contains("HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"));
         assert!(win.contains("HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"));
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn set_hf_token_clears_stale_auth_error_and_rejects_whitespace() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = std::env::temp_dir().join(format!(
+            "godterm-lm-tok-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&h);
+        std::fs::create_dir_all(&h).unwrap();
+        crate::config::testing::set_home(&h);
+
+        assert!(set_hf_token("hf_bad token with spaces").is_err());
+
+        {
+            let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.done = true;
+            st.ok = false;
+            st.needs_hf_token = true;
+            st.error = Some("401 Unauthorized".into());
+            st.stage = "failed".into();
+        }
+
+        let res = set_hf_token("hf_testvalid123456").unwrap();
+        assert_eq!(res["hf_token_configured"], true);
+        let snap = download_job_snapshot();
+        assert!(!snap.needs_hf_token);
+        assert!(snap.error.is_none());
+        assert!(!snap.done);
+
+        let cleared = set_hf_token("").unwrap();
+        assert_eq!(cleared["hf_token_configured"], false);
 
         let _ = std::fs::remove_dir_all(&h);
     }

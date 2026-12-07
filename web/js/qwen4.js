@@ -804,12 +804,25 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
   let searchBusy = false;
   let searchResults = null; // null = showing curated catalog
   let searchErr = '';
+  let searchErrWasAuth = false;
   let needsTokenBanner = false;
-  let customRepo = '';
+  let showTokenEditor = false;
+  let tokenBusy = false;
+  let tokenErr = '';
   let tokenDraft = '';
+  let lastFailedRepo = '';
+  let dismissedDlKey = '';
   let pollTimer = null;
   let armedDelete = null;
   let armedDeleteTimer = null;
+
+  const parseDirectRepo = (raw) => {
+    const t = (raw || '').trim().replace(/^https?:\/\/huggingface\.co\//i, '').replace(/^\/+|\/+$/g, '');
+    if (!t || /\s/.test(t) || t.includes('..')) return '';
+    const parts = t.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return '';
+    return `${parts[0]}/${parts[1]}`;
+  };
 
   const stopPoll = () => {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -826,8 +839,15 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       mlxOnly = st.default_mlx_only;
       mlxOnlyInitialized = true;
     }
-    if (st?.download_job?.needs_hf_token) needsTokenBanner = true;
-    if (st?.download_job?.running) {
+    const dl = st?.download_job;
+    if (dl?.needs_hf_token && dl?.done && !dl?.ok) {
+      needsTokenBanner = true;
+      showTokenEditor = true;
+      if (dl.repo_id) lastFailedRepo = dl.repo_id;
+    } else if (dl?.running || dl?.ok) {
+      needsTokenBanner = false;
+    }
+    if (dl?.running) {
       if (!pollTimer) pollTimer = setInterval(refresh, 2500);
     } else {
       stopPoll();
@@ -838,6 +858,7 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
   const runSearch = async () => {
     searchBusy = true;
     searchErr = '';
+    searchErrWasAuth = false;
     paint();
     const r = await tool('local_models_search', {
       query: searchQuery,
@@ -850,7 +871,13 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       searchErr = r.error || r.result?.error || 'Hugging Face search failed';
     } else {
       const data = r.result || r;
-      if (data.needs_hf_token) needsTokenBanner = true;
+      if (data.needs_hf_token) {
+        needsTokenBanner = true;
+        showTokenEditor = true;
+        searchErrWasAuth = true;
+      } else {
+        needsTokenBanner = false;
+      }
       if (data.error) searchErr = data.error;
       searchResults = Array.isArray(data.results) ? data.results : [];
     }
@@ -858,34 +885,58 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
   };
 
   const startDownload = async (repoId) => {
-    const clean = (repoId || '').trim();
+    const clean = parseDirectRepo(repoId) || (repoId || '').trim();
     if (!clean) { toast('Enter a Hugging Face repo (owner/name)', 'error'); return; }
+    needsTokenBanner = false;
+    tokenErr = '';
+    dismissedDlKey = '';
     const payload = { repo_id: clean };
     if (tokenDraft.trim()) payload.hf_token = tokenDraft.trim();
     const r = await tool('local_models_download', payload, 25000);
     if (r.ok === false || r.error) {
-      toast(r.error || r.result?.error || 'Download could not start', 'error');
+      const msg = r.error || r.result?.error || 'Download could not start';
+      toast(msg, 'error');
       return;
     }
     const data = r.result || r;
     if (data.status) st = data.status;
+    lastFailedRepo = '';
     toast(st?.default_mlx_only === false ? `Downloading ${clean}…` : `Downloading ${clean} into oMLX…`, 'info');
     if (!pollTimer) pollTimer = setInterval(refresh, 2500);
     paint();
   };
 
   const saveToken = async (val) => {
-    const r = await tool('local_models_set_token', { hf_token: val }, 15000);
+    const trimmed = (val || '').trim();
+    tokenBusy = true;
+    tokenErr = '';
+    paint();
+    const r = await tool('local_models_set_token', { hf_token: trimmed }, 15000);
+    tokenBusy = false;
     if (r.ok === false || r.error) {
-      toast(r.error || r.result?.error || 'Could not save HF token', 'error');
+      tokenErr = r.error || r.result?.error || 'Could not save HF token';
+      toast(tokenErr, 'error');
+      if (body.isConnected) paint();
       return;
     }
     const data = r.result || r;
     if (data.status) st = data.status;
     tokenDraft = '';
-    if (val.trim()) needsTokenBanner = false;
+    tokenErr = '';
+    const hadAuthSearchErr = searchErrWasAuth;
+    if (trimmed) {
+      needsTokenBanner = false;
+      showTokenEditor = false;
+      searchErr = '';
+      searchErrWasAuth = false;
+    } else {
+      showTokenEditor = false;
+    }
     toast(data.say || 'Hugging Face token updated', 'ok');
-    paint();
+    if (body.isConnected) paint();
+    if (trimmed && hadAuthSearchErr) {
+      runSearch();
+    }
   };
 
   const paint = () => {
@@ -916,40 +967,108 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       }, 'Discover & Search Hugging Face'),
       h('span.lm-ram-pill', {}, `${ramGb ? `${ramGb} GB RAM` : (isAppleSi ? 'Local MLX' : 'Local Models')} · ${runtimeLabel} ${st.omlx_running ? 'Online' : 'Stopped'}`));
 
-    // Live download progress card
+    // Live download progress card (dismissible once finished/failed, with 1-click Retry)
+    const dlKey = `${dlJob.repo_id || ''}:${dlJob.stage || ''}:${dlJob.error || ''}:${dlJob.ok ? 1 : 0}`;
     let dlCard = null;
-    if (dlJob.running || (dlJob.done && (dlJob.error || dlJob.ok))) {
-      const logBox = h('pre.qw-log', {}, (dlJob.logs || []).slice(-14).join('\n'));
+    if (dlJob.running || (dlJob.done && (dlJob.error || dlJob.ok) && dismissedDlKey !== dlKey)) {
+      const logBox = h('pre.qw-log', {}, (dlJob.logs || []).slice(-10).join('\n'));
       dlCard = h('div.lm-dl' + (dlJob.error ? '.err' : dlJob.ok ? '.ok' : ''), {},
         h('div.lm-dl-h', {},
           h('b', {}, dlJob.running ? `Downloading ${dlJob.repo_id}…` : dlJob.ok ? `Installed ${dlJob.local_id}` : `Download failed: ${dlJob.repo_id}`),
-          h('span.qb-pill' + (dlJob.ok ? '.on' : dlJob.error ? '.warn' : '.info'), {}, dlJob.stage || 'working')),
+          h('div', { style: 'display:inline-flex;align-items:center;gap:6px' },
+            h('span.qb-pill' + (dlJob.ok ? '.on' : dlJob.error ? '.warn' : '.info'), {}, dlJob.stage || 'working'),
+            !dlJob.running && dlJob.error && dlJob.repo_id ? h('button.btn.sm.pri', {
+              type: 'button',
+              onclick: () => startDownload(dlJob.repo_id),
+            }, 'Retry') : null,
+            !dlJob.running ? h('button.ib.sm', {
+              type: 'button',
+              title: 'Dismiss',
+              'aria-label': 'Dismiss download status',
+              html: icon('x'),
+              onclick: () => { dismissedDlKey = dlKey; paint(); },
+            }) : null)),
         dlJob.running ? h('div.qw-jbar', {}, h('i', { style: `width:${Math.max(8, dlJob.progress_pct || 25)}%` })) : null,
-        dlJob.error ? h('div.lm-err', {}, dlJob.error) : null,
+        dlJob.error ? h('div.lm-err', {},
+          h('span', {}, dlJob.error),
+          dlJob.needs_hf_token ? h('button.btn.sm', {
+            type: 'button',
+            onclick: () => { needsTokenBanner = true; showTokenEditor = true; paint(); },
+          }, st.hf_token_configured ? 'Update HF Token' : 'Add HF Token') : null) : null,
         (dlJob.logs && dlJob.logs.length) ? logBox : null);
     }
 
-    // HF Token bar (highlighted when gated/401/403 requires a token)
-    const tokInput = h('input', {
-      type: 'password',
-      value: tokenDraft,
-      placeholder: st.hf_token_configured ? `Saved (${st.hf_token_masked}) — paste new hf_… to replace` : 'Optional Hugging Face Read Token (hf_…) for gated models',
-      oninput: (e) => { tokenDraft = e.target.value; },
-    });
-    const tokBar = h('div.lm-tok' + (needsTokenBanner ? '.warn' : ''), {},
-      h('div.lm-tok-h', {},
-        h('b', {}, needsTokenBanner ? 'Hugging Face Read Token Required' : 'Hugging Face Token'),
-        h('div', { style: 'display:inline-flex;align-items:center;gap:8px' },
-          h('span', {}, st.hf_token_configured ? `Configured (${st.hf_token_masked})` : 'Optional — needed for gated models'),
-          h('a.lm-tok-link', {
-            href: 'https://huggingface.co/settings/tokens',
-            target: '_blank',
-            rel: 'noopener noreferrer',
-          }, 'Create Read Token ↗'))),
-      h('div.lm-tok-row', {},
-        tokInput,
-        h('button.btn.sm.pri', { type: 'button', onclick: () => saveToken(tokInput.value) }, 'Save Token'),
-        st.hf_token_configured ? h('button.btn.sm', { type: 'button', onclick: () => saveToken('') }, 'Clear') : null));
+    // Compact HF Token pill OR expandable Token editor (only expanded on demand or auth error!)
+    const tokChip = st.hf_token_configured
+      ? h('button.lm-tok-chip.ok', {
+        type: 'button',
+        title: `Hugging Face Read Token saved (${st.hf_token_masked}). Click to replace or clear.`,
+        onclick: () => { showTokenEditor = !showTokenEditor; tokenErr = ''; paint(); },
+      }, `HF Token ✓ ${st.hf_token_masked || ''}`)
+      : h('button.lm-tok-chip', {
+        type: 'button',
+        title: 'Add a Hugging Face Read Token for gated models & higher API limits',
+        onclick: () => { showTokenEditor = !showTokenEditor; tokenErr = ''; paint(); },
+      }, 'HF Token');
+
+    let tokPanel = null;
+    if (showTokenEditor || needsTokenBanner) {
+      const tokInput = h('input', {
+        type: 'password',
+        value: tokenDraft,
+        disabled: tokenBusy,
+        placeholder: st.hf_token_configured
+          ? `Saved (${st.hf_token_masked}) — paste a new hf_… token to replace`
+          : 'Paste Hugging Face Read Token (hf_…)',
+        oninput: (e) => { tokenDraft = e.target.value; if (tokenErr) { tokenErr = ''; } },
+        onkeydown: (e) => { if (e.key === 'Enter' && tokInput.value.trim()) { e.preventDefault(); saveToken(tokInput.value); } },
+      });
+      tokPanel = h('div.lm-tok' + (needsTokenBanner ? '.warn' : ''), {},
+        h('div.lm-tok-h', {},
+          h('b', {}, needsTokenBanner
+            ? (st.hf_token_configured ? 'Hugging Face Token Rejected or Gated Access Needed' : 'Hugging Face Read Token Required')
+            : (st.hf_token_configured ? `Hugging Face Token (${st.hf_token_masked})` : 'Add Hugging Face Read Token')),
+          h('div', { style: 'display:inline-flex;align-items:center;gap:8px' },
+            h('a.lm-tok-link', {
+              href: 'https://huggingface.co/settings/tokens',
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            }, 'Create Read Token ↗'),
+            h('button.ib.sm', {
+              type: 'button',
+              title: 'Close token settings',
+              'aria-label': 'Close token settings',
+              html: icon('x'),
+              onclick: () => { showTokenEditor = false; needsTokenBanner = false; tokenErr = ''; paint(); },
+            }))),
+        needsTokenBanner ? h('div.lm-tok-hint', {},
+          st.hf_token_configured
+            ? 'Your current token returned 401/403 for this request. If the repo is gated, accept its license on Hugging Face or paste an updated Read token below.'
+            : 'This repo or API request requires a free Hugging Face Read token (stored privately with 0600 permissions).') : null,
+        h('div.lm-tok-row', {},
+          tokInput,
+          h('button.btn.sm.pri', {
+            type: 'button',
+            disabled: tokenBusy,
+            onclick: () => {
+              if (!tokInput.value.trim()) { tokenErr = 'Paste a Hugging Face Read token (hf_…) first.'; paint(); return; }
+              saveToken(tokInput.value);
+            },
+          }, tokenBusy ? 'Verifying…' : 'Save Token'),
+          st.hf_token_configured ? h('button.btn.sm', {
+            type: 'button',
+            disabled: tokenBusy,
+            onclick: () => saveToken(''),
+          }, 'Clear') : null),
+        tokenErr ? h('div.lm-err', {},
+          h('span', {}, tokenErr),
+          h('button.ib.sm', {
+            type: 'button',
+            title: 'Dismiss',
+            html: icon('x'),
+            onclick: () => { tokenErr = ''; paint(); },
+          })) : null);
+    }
 
     const contentKids = [tabBar];
     if (dlCard) contentKids.push(dlCard);
@@ -1053,13 +1172,31 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
         contentKids.push(h('div.qb-loading', {}, isAppleSi ? 'No completed local oMLX turns logged yet.' : 'No completed local model turns logged yet.'));
       }
     } else {
-      // Discover & Live Hugging Face Search tab
+      // Discover & Live Hugging Face Search tab (unified search + direct owner/repo paste!)
+      const directRepo = parseDirectRepo(searchQuery);
       const qIn = h('input', {
         type: 'text',
         value: searchQuery,
-        placeholder: 'Search Hugging Face (e.g. Qwen4, Uncensored, Qwen3.8, Gemma, DeepSeek)…',
-        oninput: (e) => { searchQuery = e.target.value; },
-        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); runSearch(); } },
+        placeholder: isAppleSi
+          ? 'Search Hugging Face or paste owner/repo (e.g. Qwen4, dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp)…'
+          : 'Search Hugging Face or paste owner/repo (e.g. Qwen4, unsloth/Qwen4-35B-A3B-GGUF)…',
+        oninput: (e) => {
+          const prevDirect = !!parseDirectRepo(searchQuery);
+          searchQuery = e.target.value;
+          const nowDirect = !!parseDirectRepo(searchQuery);
+          if (prevDirect !== nowDirect) {
+            const pos = e.target.selectionStart;
+            paint();
+            const inp = body.querySelector('.lm-srow input');
+            if (inp) { inp.focus(); if (pos != null) inp.setSelectionRange(pos, pos); }
+          }
+        },
+        onkeydown: (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            runSearch();
+          }
+        },
       });
 
       const sortSeg = h('div.qw-seg', {}, [
@@ -1083,34 +1220,44 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
         h('div.lm-search', {},
           h('div.lm-srow', {},
             qIn,
-            h('button.btn.sm.pri', { type: 'button', disabled: searchBusy, onclick: runSearch }, searchBusy ? 'Searching…' : 'Search HF')),
+            directRepo ? h('button.btn.sm.pri', {
+              type: 'button',
+              disabled: !!dlJob.running,
+              title: `Download ${directRepo} directly`,
+              onclick: () => startDownload(directRepo),
+            }, 'Download Repo') : null,
+            h('button.btn.sm' + (directRepo ? '' : '.pri'), { type: 'button', disabled: searchBusy, onclick: runSearch }, searchBusy ? 'Searching…' : 'Search HF')),
           h('div.lm-sbar', {},
             h('span.lm-slbl', {}, 'Rank by:'),
             sortSeg,
             mlxBtn,
             searchResults !== null ? h('button.btn.sm', {
               type: 'button',
-              onclick: () => { searchResults = null; searchQuery = ''; searchErr = ''; paint(); },
-            }, 'Show Curated') : null)));
+              onclick: () => { searchResults = null; searchQuery = ''; searchErr = ''; searchErrWasAuth = false; paint(); },
+            }, 'Show Curated') : null,
+            h('span', { style: 'flex:1' }),
+            tokChip)));
 
-      // Direct repo quick-download bar
-      const repoIn = h('input', {
-        type: 'text',
-        value: customRepo,
-        placeholder: isAppleSi
-          ? 'Direct HF repo or URL (e.g. dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp)'
-          : 'Direct HF repo or URL (e.g. unsloth/Qwen4-35B-A3B-GGUF or HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive)',
-        oninput: (e) => { customRepo = e.target.value; },
-        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); startDownload(customRepo); } },
-      });
-      contentKids.push(h('div.lm-custom', {},
-        repoIn,
-        h('button.btn.sm', { type: 'button', disabled: !!dlJob.running, onclick: () => startDownload(repoIn.value) }, 'Download Repo')));
+      if (tokPanel) contentKids.push(tokPanel);
 
-      contentKids.push(tokBar);
+      if (lastFailedRepo && !dlJob.running && !dlJob.error && st.hf_token_configured) {
+        contentKids.push(h('div.lm-retry-bar', {},
+          h('span', {}, `Token updated — ready to retry ${lastFailedRepo}`),
+          h('button.btn.sm.pri', { type: 'button', onclick: () => startDownload(lastFailedRepo) }, 'Retry Download'),
+          h('button.ib.sm', { type: 'button', title: 'Dismiss', html: icon('x'), onclick: () => { lastFailedRepo = ''; paint(); } })));
+      }
 
       if (searchErr) {
-        contentKids.push(h('div.lm-err', {}, searchErr));
+        contentKids.push(h('div.lm-err', {},
+          h('span', {}, searchErr),
+          h('div', { style: 'display:inline-flex;align-items:center;gap:6px;flex:none' },
+            h('button.btn.sm', { type: 'button', onclick: runSearch }, 'Retry'),
+            h('button.ib.sm', {
+              type: 'button',
+              title: 'Dismiss',
+              html: icon('x'),
+              onclick: () => { searchErr = ''; searchErrWasAuth = false; paint(); },
+            }))));
       }
 
       const items = searchResults !== null ? searchResults : curated;

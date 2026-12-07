@@ -11,9 +11,12 @@ struct LocalModelsSheet: View {
     @State private var searchBusy = false
     @State private var searchResults: [CatalogLocalModel]? = nil
     @State private var searchError: String? = nil
+    @State private var searchErrorWasAuth = false
     @State private var needsTokenBanner = false
-    @State private var customRepo = ""
+    @State private var showTokenEditor = false
     @State private var tokenDraft = ""
+    @State private var tokenError: String? = nil
+    @State private var dismissedDlKey = ""
     @State private var confirmDeleteModel: InstalledLocalModel? = nil
 
     private var activeQwenTab: GodTermTab? {
@@ -35,7 +38,8 @@ struct LocalModelsSheet: View {
                     .pickerStyle(.segmented)
 
                     if let st = client.localModels {
-                        if let job = st.downloadJob, job.running || (job.done && (job.error != nil || job.ok)) {
+                        if let job = st.downloadJob,
+                           job.running || (job.done && (job.error != nil || job.ok) && dismissedDlKey != "\(job.repoId):\(job.stage):\(job.error ?? "")") {
                             downloadBanner(job)
                         }
                         if segment == 0 {
@@ -112,6 +116,30 @@ struct LocalModelsSheet: View {
                 Text(job.stage)
                     .font(.caption2.monospaced())
                     .foregroundStyle(GodTermTheme.dim)
+                if !job.running {
+                    if job.error != nil, !job.repoId.isEmpty {
+                        Button("Retry") {
+                            Haptics.light()
+                            dismissedDlKey = ""
+                            Task { await client.downloadLocalModel(repoId: job.repoId) }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(GodTermTheme.mauve, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        dismissedDlKey = "\(job.repoId):\(job.stage):\(job.error ?? "")"
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(GodTermTheme.dim)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             if job.running {
                 ProgressView(value: Double(max(5, job.progressPct)) / 100.0)
@@ -319,54 +347,131 @@ struct LocalModelsSheet: View {
                 .padding(.vertical, 6)
                 .background(GodTermTheme.surface, in: Capsule())
                 .buttonStyle(.plain)
+
+                Button {
+                    showTokenEditor.toggle()
+                    tokenError = nil
+                } label: {
+                    Text(st.hfTokenConfigured ? "HF ✓" : "HF Token")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(st.hfTokenConfigured ? GodTermTheme.sage : GodTermTheme.dim)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(
+                            (st.hfTokenConfigured ? GodTermTheme.sage.opacity(0.14) : GodTermTheme.surface),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
             }
 
-            // HF Token Card
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(needsTokenBanner ? "Hugging Face Read Token Required" : "Hugging Face Token")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(needsTokenBanner ? GodTermTheme.sand : GodTermTheme.fg)
-                    Spacer()
-                    if let tokURL = URL(string: "https://huggingface.co/settings/tokens") {
-                        Link("Create Token ↗", destination: tokURL)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(GodTermTheme.mauve)
+            // Expandable HF Token Card (only shown when requested or on actual 401/403 error)
+            if showTokenEditor || needsTokenBanner {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(needsTokenBanner ? "Hugging Face Read Token Required" : (st.hfTokenConfigured ? "HF Token (\(st.hfTokenMasked ?? "Saved"))" : "Hugging Face Token"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(needsTokenBanner ? GodTermTheme.sand : GodTermTheme.fg)
+                        Spacer()
+                        if let tokURL = URL(string: "https://huggingface.co/settings/tokens") {
+                            Link("Create Token ↗", destination: tokURL)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(GodTermTheme.mauve)
+                        }
+                        Button {
+                            showTokenEditor = false
+                            needsTokenBanner = false
+                            tokenError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Text(st.hfTokenConfigured ? "· \(st.hfTokenMasked ?? "Saved")" : "")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(GodTermTheme.dim)
-                }
-                HStack(spacing: 6) {
-                    SecureField("hf_… (for gated repos)", text: $tokenDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.caption.monospaced())
+                    HStack(spacing: 6) {
+                        SecureField(st.hfTokenConfigured ? "Paste new hf_… to replace" : "hf_… (for gated repos)", text: $tokenDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        Button("Save") {
+                            let t = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !t.isEmpty else {
+                                tokenError = "Paste a Hugging Face Read token (hf_…) first."
+                                return
+                            }
+                            let retrySearch = searchErrorWasAuth
+                            tokenDraft = ""
+                            tokenError = nil
+                            needsTokenBanner = false
+                            showTokenEditor = false
+                            searchError = nil
+                            searchErrorWasAuth = false
+                            Task {
+                                await client.setHuggingFaceToken(t)
+                                if retrySearch { runSearch() }
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
-                        .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    Button("Save") {
-                        let t = tokenDraft
-                        tokenDraft = ""
-                        needsTokenBanner = false
-                        Task { await client.setHuggingFaceToken(t) }
+                        .background(GodTermTheme.mauve.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .buttonStyle(.plain)
+                        if st.hfTokenConfigured {
+                            Button("Clear") {
+                                tokenDraft = ""
+                                tokenError = nil
+                                showTokenEditor = false
+                                Task { await client.setHuggingFaceToken("") }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(GodTermTheme.coral)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 7)
+                            .background(GodTermTheme.coral.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(GodTermTheme.mauve.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .buttonStyle(.plain)
+                    if let tokErr = tokenError, !tokErr.isEmpty {
+                        Text(tokErr)
+                            .font(.caption2)
+                            .foregroundStyle(GodTermTheme.coral)
+                    }
                 }
+                .padding(11)
+                .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(needsTokenBanner ? GodTermTheme.sand : GodTermTheme.border, lineWidth: 1))
             }
-            .padding(11)
-            .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(needsTokenBanner ? GodTermTheme.sand : GodTermTheme.border, lineWidth: 1))
 
             if let err = searchError, !err.isEmpty {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(GodTermTheme.coral)
+                HStack(spacing: 8) {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(GodTermTheme.coral)
+                    Spacer()
+                    Button("Retry") { runSearch() }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(GodTermTheme.mauve, in: Capsule())
+                        .buttonStyle(.plain)
+                    Button {
+                        searchError = nil
+                        searchErrorWasAuth = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(GodTermTheme.dim)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(GodTermTheme.coral.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             let items = searchResults ?? st.curated
@@ -453,11 +558,18 @@ struct LocalModelsSheet: View {
     private func runSearch() {
         searchBusy = true
         searchError = nil
+        searchErrorWasAuth = false
         Task {
             let res = await client.searchHuggingFaceModels(query: searchQuery, sort: searchSort, mlxOnly: mlxOnly)
             searchBusy = false
             searchResults = res.results
-            if res.needsToken { needsTokenBanner = true }
+            if res.needsToken {
+                needsTokenBanner = true
+                showTokenEditor = true
+                searchErrorWasAuth = true
+            } else {
+                needsTokenBanner = false
+            }
             searchError = res.error
         }
     }
