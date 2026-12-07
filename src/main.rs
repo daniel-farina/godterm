@@ -21,7 +21,6 @@ mod app_claude_desktop_tests;
 mod app_continue;
 mod app_direct;
 mod app_embedded;
-mod app_shell;
 mod app_events;
 mod app_failover;
 mod app_followup;
@@ -54,6 +53,7 @@ mod app_selfswitch;
 mod app_sessions;
 mod app_settings;
 mod app_setup;
+mod app_shell;
 mod app_speaker;
 mod app_startup;
 mod app_sync;
@@ -133,7 +133,6 @@ mod grok_logins;
 mod guard;
 mod handoff;
 mod harness;
-mod local_models;
 #[cfg(test)]
 mod harness_tests;
 #[cfg(test)]
@@ -154,6 +153,7 @@ mod learned;
 #[cfg(test)]
 mod live_tests;
 mod livemap;
+mod local_models;
 #[cfg(test)]
 mod local_voice_tests;
 mod log;
@@ -318,7 +318,6 @@ mod tab_conv_tests;
 mod tab_groups;
 mod tab_history;
 mod tab_jobs;
-mod tab_shell;
 #[cfg(test)]
 mod tab_jobs_tests;
 mod tab_labels;
@@ -327,6 +326,7 @@ mod tab_labels_tests;
 mod tab_names;
 #[cfg(test)]
 mod tab_names_tests;
+mod tab_shell;
 #[cfg(test)]
 mod tabgroup_tests;
 #[cfg(test)]

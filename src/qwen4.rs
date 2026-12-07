@@ -727,12 +727,7 @@ pub fn probe_server(url: &str) -> ServerStatus {
     let active_model = pref_model
         .as_ref()
         .and_then(|pm| models.iter().find(|m| *m == pm).cloned())
-        .or_else(|| {
-            models
-                .iter()
-                .find(|m| *m == DEFAULT_MODEL_ID)
-                .cloned()
-        })
+        .or_else(|| models.iter().find(|m| *m == DEFAULT_MODEL_ID).cloned())
         .or_else(|| {
             models
                 .iter()
@@ -1211,8 +1206,18 @@ pub fn parse_omlx_log_activity(tail: &str) -> Option<OmlxLiveActivity> {
                 let rest = &line[idx + "Prefill interrupted at ".len()..];
                 let mut parts = rest.split('/');
                 if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
-                    let done: u64 = a.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
-                    let target: u64 = b.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                    let done: u64 = a
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0);
+                    let target: u64 = b
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0);
                     if target > 0 {
                         act.prefill_done = done.max(act.cached_tokens);
                         act.prefill_target = target.max(act.total_tokens);
@@ -2408,7 +2413,11 @@ fn detect_omlx_loop_patch(runtime: &RuntimeStatus, home: &Path, app_home: &Path)
     false
 }
 
-pub fn write_loop_runtime(app_home: &Path, loop_depth: u8, loop_cd_omega: f32) -> anyhow::Result<()> {
+pub fn write_loop_runtime(
+    app_home: &Path,
+    loop_depth: u8,
+    loop_cd_omega: f32,
+) -> anyhow::Result<()> {
     let dir = app_home.join("qwen4");
     std::fs::create_dir_all(&dir)?;
     let adapter_dir = loop_adapter_dir_for(app_home);
@@ -2524,7 +2533,11 @@ pub fn read_options(
         }
     }
 
-    let mut active_loop_depth = if prefs.pending_restart { 1u8 } else { loop_depth };
+    let mut active_loop_depth = if prefs.pending_restart {
+        1u8
+    } else {
+        loop_depth
+    };
     if server.running {
         if let Ok(txt) = std::fs::read_to_string(loop_active_path_for(app_home)) {
             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -2572,7 +2585,8 @@ pub fn read_options(
         }
     }
 
-    let restart_needed = server.running && (loop_depth != active_loop_depth || prefs.pending_restart);
+    let restart_needed =
+        server.running && (loop_depth != active_loop_depth || prefs.pending_restart);
     let (recommended_auto_compact_pct, recommended_auto_compact_reason) =
         recommended_auto_compact(ram_gb, loop_depth, turboquant_kv_enabled, ple_ssd_offload);
     let (auto_compact_mode, auto_compact_pct) = match prefs.auto_compact_pct {
@@ -2604,8 +2618,7 @@ pub fn download_loop_adapter(dest: &Path) -> Result<(), String> {
     let base = format!("https://huggingface.co/{LOOP_ADAPTER_HF_REPO}/resolve/main");
     for variant in ["default_t2", "default_t3"] {
         let dir = dest.join("mlx").join(variant);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         for fname in ["loop_adapter_mlx.json", "loop_adapter_mlx.safetensors"] {
             let target = dir.join(fname);
             if target.is_file()
@@ -2655,10 +2668,7 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
     #[cfg(unix)]
     {
         if let Ok(out) = Command::new("lsof")
-            .args([
-                "-tiTCP:8092",
-                "-sTCP:LISTEN",
-            ])
+            .args(["-tiTCP:8092", "-sTCP:LISTEN"])
             .output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {

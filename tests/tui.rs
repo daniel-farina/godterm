@@ -671,7 +671,7 @@ fn a_tab_gets_a_job_server_limited_to_itself() {
         .unwrap()
         .len();
 
-    assert_eq!(tools, 9);
+    assert_eq!(tools, 13);
 
     let jobs = std::fs::read_to_string(home.join("jobs.json")).unwrap_or_default();
     assert!(!jobs.contains("\"prompt\""), "{jobs}");

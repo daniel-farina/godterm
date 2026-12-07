@@ -20,7 +20,10 @@ fn windows_app_path() -> Option<std::path::PathBuf> {
 
 pub fn installed() -> bool {
     if cfg!(target_os = "macos") {
-        Path::new(APP).exists() || crate::config::home_dir().join("Applications/Claude.app").exists()
+        Path::new(APP).exists()
+            || crate::config::home_dir()
+                .join("Applications/Claude.app")
+                .exists()
     } else if cfg!(target_os = "windows") {
         windows_app_path().is_some()
     } else {

@@ -117,10 +117,7 @@ fn dl_state() -> &'static Mutex<DownloadJobSnapshot> {
 }
 
 pub fn download_job_snapshot() -> DownloadJobSnapshot {
-    dl_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    dl_state().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn log_dl(stage: &str, pct: u8, line: impl Into<String>) {
@@ -705,7 +702,8 @@ pub fn curated_catalog_for(
             est_gb: 24.0,
             min_ram_gb: 32,
             tag: "Recommended GGUF",
-            summary: "llama.cpp / llama-server GGUF · fast CUDA, ROCm & CPU hybrid on Linux & Windows",
+            summary:
+                "llama.cpp / llama-server GGUF · fast CUDA, ROCm & CPU hybrid on Linux & Windows",
             downloads: 185_000,
             likes: 420,
         },
@@ -729,7 +727,8 @@ pub fn curated_catalog_for(
             est_gb: 24.0,
             min_ram_gb: 32,
             tag: "Abliterated",
-            summary: "Uncensored Qwen4 35B-A3B community release · compatible with llama-server & vLLM",
+            summary:
+                "Uncensored Qwen4 35B-A3B community release · compatible with llama-server & vLLM",
             downloads: 64_000,
             likes: 310,
         },
@@ -753,7 +752,8 @@ pub fn curated_catalog_for(
             est_gb: 5.5,
             min_ram_gb: 12,
             tag: "Ultra Fast",
-            summary: "Compact multimodal helper GGUF · fast even on 12–16 GB RAM or CPU-only setups",
+            summary:
+                "Compact multimodal helper GGUF · fast even on 12–16 GB RAM or CPU-only setups",
             downloads: 780_000,
             likes: 245,
         },
@@ -941,12 +941,7 @@ pub fn parse_hf_search_items(
     out
 }
 
-pub fn search_hf_models(
-    query: &str,
-    sort: &str,
-    mlx_only: bool,
-    limit: usize,
-) -> HfSearchResponse {
+pub fn search_hf_models(query: &str, sort: &str, mlx_only: bool, limit: usize) -> HfSearchResponse {
     let q = query.trim();
     let sort_key = match sort.trim().to_ascii_lowercase().as_str() {
         "likes" => "likes",
@@ -958,9 +953,8 @@ pub fn search_hf_models(
     let (_, installed) = list_installed_models();
     let installed_ids: HashSet<String> = installed.iter().map(|m| m.id.clone()).collect();
 
-    let mut url = format!(
-        "https://huggingface.co/api/models?sort={sort_key}&direction=-1&limit={lim}"
-    );
+    let mut url =
+        format!("https://huggingface.co/api/models?sort={sort_key}&direction=-1&limit={lim}");
     if mlx_only {
         url.push_str("&filter=mlx");
     }
@@ -1056,7 +1050,10 @@ pub fn validate_repo_id(repo_id: &str) -> Result<(String, String), String> {
         || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_whitespace())
     {
-        return Err("repo_id must look like 'owner/model-name' (e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp)".into());
+        return Err(
+            "repo_id must look like 'owner/model-name' (e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp)"
+                .into(),
+        );
     }
     Ok((trimmed.to_string(), parts[1].to_string()))
 }
@@ -1102,7 +1099,10 @@ fn find_download_python(home: &Path, app_home: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn download_model(repo_id: &str, hf_token_override: Option<&str>) -> Result<DownloadJobSnapshot, String> {
+pub fn download_model(
+    repo_id: &str,
+    hf_token_override: Option<&str>,
+) -> Result<DownloadJobSnapshot, String> {
     let (clean_repo, local_id) = validate_repo_id(repo_id)?;
     {
         let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1375,14 +1375,12 @@ pub fn parse_omlx_logs_to_stats(
 
     for text in logs {
         for line in text.lines() {
-            let ts = if line.len() >= 19
-                && line.as_bytes()[4] == b'-'
-                && line.as_bytes()[10] == b' '
-            {
-                &line[..19]
-            } else {
-                ""
-            };
+            let ts =
+                if line.len() >= 19 && line.as_bytes()[4] == b'-' && line.as_bytes()[10] == b' ' {
+                    &line[..19]
+                } else {
+                    ""
+                };
 
             if line.contains("Prefix cache restore for ") {
                 let c = parse_u64_key(line, "cached=").unwrap_or(0);
@@ -1667,7 +1665,9 @@ mod tests {
     #[test]
     fn validates_repo_ids_safely() {
         assert!(validate_repo_id("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").is_ok());
-        assert!(validate_repo_id("https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp").is_ok());
+        assert!(
+            validate_repo_id("https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp").is_ok()
+        );
         assert!(validate_repo_id("../etc/passwd").is_err());
         assert!(validate_repo_id("single-part").is_err());
     }

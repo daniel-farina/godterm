@@ -1236,10 +1236,7 @@ impl Delivery {
     pub fn in_flight(&self) -> bool {
         matches!(
             self.stage,
-            Stage::Interrupting(_)
-                | Stage::Pasted(_)
-                | Stage::AltM(_)
-                | Stage::Submitted { .. }
+            Stage::Interrupting(_) | Stage::Pasted(_) | Stage::AltM(_) | Stage::Submitted { .. }
         )
     }
     pub fn done(&self) -> bool {
@@ -4395,8 +4392,7 @@ impl App {
                     let screen_tail = slines[slines.len().saturating_sub(35)..].join("\n");
                     let live_status = extract_live_status_line(&slines);
                     let qwen_activity = if harness == crate::harness::Harness::Qwen {
-                        crate::qwen4::live_activity()
-                            .and_then(|a| serde_json::to_value(a).ok())
+                        crate::qwen4::live_activity().and_then(|a| serde_json::to_value(a).ok())
                     } else {
                         None
                     };
@@ -4652,7 +4648,11 @@ impl App {
                 ok(json!({"opened": opened, "refused": refused, "say": say}))
             }
             "open_folder" => {
-                let base = match args.get("tab").or_else(|| args.get("id")).filter(|v| !v.is_null()) {
+                let base = match args
+                    .get("tab")
+                    .or_else(|| args.get("id"))
+                    .filter(|v| !v.is_null())
+                {
                     Some(_) => {
                         let a = crate::app_claude_desktop::tab_args(args)
                             .unwrap_or_else(|| args.clone());
@@ -4683,10 +4683,7 @@ impl App {
                     ));
                 }
                 if !target.is_dir() {
-                    return Err(format!(
-                        "not a folder: {}",
-                        crate::config::tilde(&target)
-                    ));
+                    return Err(format!("not a folder: {}", crate::config::tilde(&target)));
                 }
                 let canonical = target
                     .canonicalize()
@@ -5018,10 +5015,7 @@ impl App {
                     .get("mlx_only")
                     .and_then(Value::as_bool)
                     .unwrap_or_else(crate::qwen4::is_apple_silicon);
-                let limit = args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(18) as usize;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(18) as usize;
                 let res = crate::local_models::search_hf_models(&q, &sort, mlx_only, limit);
                 return Ok(ok(serde_json::to_value(res).unwrap_or_else(|_| json!({}))));
             }
@@ -5391,9 +5385,7 @@ impl App {
                         })
                     });
                     if let Some((sl, t, full_id)) = open_match {
-                        let src_acct = self.panes[sl]
-                            .account
-                            .ok_or("that tab has no account")?;
+                        let src_acct = self.panes[sl].account.ok_or("that tab has no account")?;
                         let from_h = self.cfg.accounts[src_acct].harness();
                         if self.cfg.accounts[target].harness() != from_h {
                             return Err(format!(
@@ -5461,8 +5453,8 @@ impl App {
                 }
             }
             "duplicate_tab" => {
-                let tab_args = crate::app_claude_desktop::tab_args(args)
-                    .unwrap_or_else(|| args.clone());
+                let tab_args =
+                    crate::app_claude_desktop::tab_args(args).unwrap_or_else(|| args.clone());
                 let (sl, t) = self.one_tab(&tab_args)?;
                 let src_acct = self.panes[sl].account.ok_or("this tab has no account")?;
                 let target = match args
@@ -7353,7 +7345,10 @@ fn handle(conn: UnixStream, events: Sender<AppEvent>, token: &str, ro_token: &st
                         let first = rx
                             .recv_timeout(reply_wait(&tool))
                             .unwrap_or_else(|_| err("godterm did not answer in time"));
-                        match (first.pointer("/_embedded").cloned(), first.pointer("/_shell").cloned()) {
+                        match (
+                            first.pointer("/_embedded").cloned(),
+                            first.pointer("/_shell").cloned(),
+                        ) {
                             (Some(c), _) if tool == "embedded_browser" => {
                                 let ctx = crate::embedded::Ctx {
                                     uid: c["uid"].as_u64().unwrap_or(uid),
@@ -7368,9 +7363,7 @@ fn handle(conn: UnixStream, events: Sender<AppEvent>, token: &str, ro_token: &st
                             (_, Some(c)) if tool == "tab_terminal" => {
                                 let ctx = crate::tab_shell::Ctx {
                                     uid: c["uid"].as_u64().unwrap_or(uid),
-                                    cwd: std::path::PathBuf::from(
-                                        c["cwd"].as_str().unwrap_or(""),
-                                    ),
+                                    cwd: std::path::PathBuf::from(c["cwd"].as_str().unwrap_or("")),
                                 };
                                 let mut a = given;
                                 if let Some(o) = a.as_object_mut() {
@@ -7759,8 +7752,28 @@ fn extract_live_status_line(lines: &[&str]) -> Option<String> {
         let first = s.chars().next().unwrap_or(' ');
         matches!(
             first,
-            '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
-                | '✶' | '✳' | '✻' | '✽' | '✢' | '·' | '●' | '⏺' | '◐' | '◓' | '◑' | '◒' | '◌'
+            '⠋' | '⠙'
+                | '⠹'
+                | '⠸'
+                | '⠼'
+                | '⠴'
+                | '⠦'
+                | '⠧'
+                | '⠇'
+                | '⠏'
+                | '✶'
+                | '✳'
+                | '✻'
+                | '✽'
+                | '✢'
+                | '·'
+                | '●'
+                | '⏺'
+                | '◐'
+                | '◓'
+                | '◑'
+                | '◒'
+                | '◌'
         ) || s.contains("…")
             || s.contains("...")
     };
@@ -7771,9 +7784,7 @@ fn extract_live_status_line(lines: &[&str]) -> Option<String> {
         }
         if is_spinner_or_tool(trimmed) {
             let clean = trimmed
-                .trim_start_matches(|c: char| {
-                    "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✳✻✽✢·●⏺◐◓◑◒◌ ".contains(c)
-                })
+                .trim_start_matches(|c: char| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✳✻✽✢·●⏺◐◓◑◒◌ ".contains(c))
                 .split("· esc to interrupt")
                 .next()
                 .unwrap_or(trimmed)

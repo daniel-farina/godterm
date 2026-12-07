@@ -245,8 +245,7 @@ impl App {
         let tabs = state["tabs"].as_array().cloned().unwrap_or_default();
         let all = self.all_tabs();
         crate::chat_images::register_tab_roots(
-            all.iter()
-                .map(|&(s, t)| self.panes[s].tabs[t].cwd.clone()),
+            all.iter().map(|&(s, t)| self.panes[s].tabs[t].cwd.clone()),
         );
         let out: Vec<Value> = tabs
             .into_iter()

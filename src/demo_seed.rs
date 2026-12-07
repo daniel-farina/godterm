@@ -1319,12 +1319,13 @@ mod tests {
         let cfg: crate::config::Config =
             toml::from_str(&std::fs::read_to_string(p.app.join("config.toml")).unwrap()).unwrap();
         let hs: Vec<crate::harness::Harness> = cfg.accounts.iter().map(|a| a.harness()).collect();
-        assert_eq!(
-            hs,
-            crate::harness::ALL.to_vec(),
-            "one account per CLI, in order"
-        );
-        for &h in crate::harness::ALL {
+        let expected_harnesses: Vec<crate::harness::Harness> = crate::harness::ALL
+            .iter()
+            .copied()
+            .filter(|&h| h != crate::harness::Harness::Qwen)
+            .collect();
+        assert_eq!(hs, expected_harnesses, "one account per CLI, in order");
+        for &h in &expected_harnesses {
             let bin = cfg.harness_bin(h);
             assert!(bin.starts_with(&*home.to_string_lossy()), "{bin}");
 

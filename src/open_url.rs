@@ -339,7 +339,13 @@ mod tests {
                 assert!(
                     !matches!(
                         cmd.program,
-                        "sh" | "/bin/sh" | "bash" | "zsh" | "cmd" | "cmd.exe" | "powershell" | "powershell.exe"
+                        "sh" | "/bin/sh"
+                            | "bash"
+                            | "zsh"
+                            | "cmd"
+                            | "cmd.exe"
+                            | "powershell"
+                            | "powershell.exe"
                     ),
                     "must never launch a shell: {:?}",
                     cmd

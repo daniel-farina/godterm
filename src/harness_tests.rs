@@ -75,7 +75,7 @@ fn native_login_is_startable_without_claiming_authentication() {
         assert!(snap.login.cli_managed && snap.login.can_start());
         assert!(!snap.login.logged_in());
         assert!(snap.usage.is_none());
-        assert!(crate::providers::for_harness(h).is_none());
+        assert!(!h.integrated());
         let source = crate::admin::Source::Command(vec!["server".into()]);
         assert!(crate::admin::install_steps(h, "example", &source, false, false, &[]).is_err());
         assert!(crate::admin::remove_steps(h, "example").is_empty());
@@ -175,6 +175,8 @@ fn native_pty_launch_resume_login_and_autostart() {
                     vec!["--settings".into(), crate::antigravity::settings_arg()],
                 ]
                 .concat()
+            } else if h == Harness::Cursor && !matches!(kind, LaunchKind::Login) {
+                [expected, vec!["--trust".into(), "--approve-mcps".into()]].concat()
             } else {
                 expected
             };

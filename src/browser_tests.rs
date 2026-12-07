@@ -666,7 +666,10 @@ fn the_browser_tools_are_declared_and_the_reads_are_read_only() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    assert!(props("list_browsers").is_empty() && props("browser_status").is_empty());
+    let mut lb = props("list_browsers");
+    lb.sort();
+    assert_eq!(lb, ["launch", "profile"]);
+    assert!(props("browser_status").is_empty());
     let p = props("install_browser_skill");
     for k in [
         "account",

@@ -139,6 +139,13 @@ fn bar_uses_the_cache_then_the_override_wins() {
     let reg = models_for(Harness::Claude, &cfg);
     assert_eq!(reg[0].arg, "haiku");
     assert!(bar(Harness::Claude, &cfg).is_none());
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            testing::clear();
+        }
+    }
+    let _clear = ClearGuard;
     testing::set("claude", parse_anthropic(ANTHROPIC));
     let live = models_for(Harness::Claude, &cfg);
     assert_eq!(live[2].label, "Opus 5.5");

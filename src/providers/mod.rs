@@ -124,6 +124,9 @@ pub struct TabModel {
 }
 
 pub fn tab_models(h: Harness) -> &'static [TabModel] {
+    if !h.has_model_picker() {
+        return &[];
+    }
     for_harness(h).map(|p| p.tab_models).unwrap_or(&[])
 }
 

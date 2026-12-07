@@ -178,7 +178,8 @@ fn redact_line(line: &str) -> String {
             let mut end = 7;
             while end < rest.len() {
                 let b = rest.as_bytes()[end];
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=') {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                {
                     end += 1;
                 } else {
                     break;
@@ -221,7 +222,11 @@ fn redact_line(line: &str) -> String {
                         v_start += 1;
                     }
                     // Preserve auth scheme ("Bearer ", "Basic ", "Token ") and redact the credential after it.
-                    for scheme in [b"bearer ".as_slice(), b"basic ".as_slice(), b"token ".as_slice()] {
+                    for scheme in [
+                        b"bearer ".as_slice(),
+                        b"basic ".as_slice(),
+                        b"token ".as_slice(),
+                    ] {
                         if v_start + scheme.len() <= bytes.len()
                             && bytes[v_start..v_start + scheme.len()].eq_ignore_ascii_case(scheme)
                         {
@@ -247,7 +252,10 @@ fn redact_line(line: &str) -> String {
                     } else {
                         while v_end < bytes.len()
                             && !bytes[v_end].is_ascii_whitespace()
-                            && !matches!(bytes[v_end], b';' | b',' | b')' | b']' | b'}' | b'\'' | b'"')
+                            && !matches!(
+                                bytes[v_end],
+                                b';' | b',' | b')' | b']' | b'}' | b'\'' | b'"'
+                            )
                         {
                             v_end += 1;
                         }
@@ -292,16 +300,25 @@ pub fn destructive_reason(cmd: &str) -> Option<&'static str> {
     {
         return Some("recursive force-delete of root, home, or current directory");
     }
-    if low.contains("git push") && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f")) {
+    if low.contains("git push")
+        && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f"))
+    {
         return Some("force-pushing git history");
     }
-    if low.contains("git reset --hard") || low.contains("git clean -fdx") || low.contains("git clean -dfx") {
+    if low.contains("git reset --hard")
+        || low.contains("git clean -fdx")
+        || low.contains("git clean -dfx")
+    {
         return Some("permanently discarding uncommitted git files");
     }
-    if low.contains("drop table") || low.contains("drop database") || low.contains("truncate table") {
+    if low.contains("drop table") || low.contains("drop database") || low.contains("truncate table")
+    {
         return Some("destructive SQL schema/data drop");
     }
-    if low.contains("mkfs.") || low.contains("diskutil erase") || low.contains("dd if=") && low.contains("of=/dev/") {
+    if low.contains("mkfs.")
+        || low.contains("diskutil erase")
+        || low.contains("dd if=") && low.contains("of=/dev/")
+    {
         return Some("raw disk write or format");
     }
     if low.contains("chmod -r 777 /") || low.contains("chown -r ") && low.contains(" /") {
@@ -339,9 +356,28 @@ fn percent_decode(s: &str) -> String {
 fn parse_osc(st: &mut ShellState, osc: &str) -> bool {
     let mut meta_changed = false;
     if let Some(rest) = osc.strip_prefix("7;") {
-        // OSC 7: file://hostname/path/to/dir
+        // OSC 7: file://hostname/path/to/dir (and file://hostname/C:/... on Windows)
         let path_part = if let Some(after) = rest.strip_prefix("file://") {
-            after.find('/').map(|idx| &after[idx..]).unwrap_or("")
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut slice = after
+                .find('/')
+                .map(|idx| &after[idx..])
+                .or_else(|| {
+                    #[cfg(windows)]
+                    {
+                        after.find(':').filter(|&i| i >= 1).map(|i| &after[i - 1..])
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        None
+                    }
+                })
+                .unwrap_or("");
+            #[cfg(windows)]
+            if slice.starts_with('/') && slice.as_bytes().get(2) == Some(&b':') {
+                slice = &slice[1..];
+            }
+            slice
         } else {
             rest
         };
@@ -702,7 +738,11 @@ impl ShellSession {
                     let text_lossy = String::from_utf8_lossy(chunk);
                     let clean = redact_secrets(&strip_ansi(&text_lossy));
                     if !clean.is_empty() {
-                        append_capped(&log_path(self.uid, self.shell_id), clean.as_bytes(), MAX_LOG_BYTES);
+                        append_capped(
+                            &log_path(self.uid, self.shell_id),
+                            clean.as_bytes(),
+                            MAX_LOG_BYTES,
+                        );
                     }
                     let meta_changed = {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -770,7 +810,9 @@ impl ShellSession {
             self.shell_id,
             "system",
             "exit",
-            &code.map(|c| format!("exit {c}")).unwrap_or_else(|| "exited".into()),
+            &code
+                .map(|c| format!("exit {c}"))
+                .unwrap_or_else(|| "exited".into()),
             &cwd,
         );
 
@@ -863,7 +905,12 @@ impl ShellSession {
     fn resize(&self, cols: u16, rows: u16) {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 200);
-        if let Some(m) = self.master.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(m) = self
+            .master
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = m.resize(PtySize {
                 rows,
                 cols,
@@ -903,7 +950,12 @@ impl ShellSession {
                 text = lines[lines.len() - limit..].join("\n");
             }
         }
-        (text, screen.cursor_position(), st.running, st.live_cwd.clone())
+        (
+            text,
+            screen.cursor_position(),
+            st.running,
+            st.live_cwd.clone(),
+        )
     }
 
     fn wait_for_settle(&self, start_seq: u64, wait_ms: u64) -> String {
@@ -957,7 +1009,10 @@ impl ShellSession {
         }
         self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         self.cv.notify_all();
@@ -973,7 +1028,10 @@ fn tab_shells_summary(uid: u64) -> Vec<Value> {
             .collect()
     };
     sessions.sort_by_key(|(sid, _)| *sid);
-    sessions.into_iter().map(|(_, s)| s.summary_json()).collect()
+    sessions
+        .into_iter()
+        .map(|(_, s)| s.summary_json())
+        .collect()
 }
 
 fn pick_default_shell_id(uid: u64) -> u32 {
@@ -1064,7 +1122,10 @@ pub fn live_uids() -> Vec<u64> {
 }
 
 pub fn meta_map() -> serde_json::Map<String, Value> {
-    let (by_tab, unread): (HashMap<u64, Vec<(u32, Arc<ShellSession>)>>, HashMap<u64, Vec<String>>) = {
+    let (by_tab, unread): (
+        HashMap<u64, Vec<(u32, Arc<ShellSession>)>>,
+        HashMap<u64, Vec<String>>,
+    ) = {
         let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         let mut m: HashMap<u64, Vec<(u32, Arc<ShellSession>)>> = HashMap::new();
         for (&(uid, sid), s) in &reg.sessions {
@@ -1206,7 +1267,12 @@ fn read_history_entries(uid: u64, shell_id: u32, limit: usize, search: Option<&s
     items
 }
 
-fn read_history_log_tail(uid: u64, shell_id: u32, max_chars: usize, search: Option<&str>) -> String {
+fn read_history_log_tail(
+    uid: u64,
+    shell_id: u32,
+    max_chars: usize,
+    search: Option<&str>,
+) -> String {
     let Ok(raw) = std::fs::read_to_string(log_path(uid, shell_id)) else {
         return String::new();
     };
@@ -1337,7 +1403,9 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
                     reg.changed = true;
                 }
                 s.broadcast_meta();
-                reply(json!({"ok": true, "shell_id": req_sid, "shells": tab_shells_summary(ctx.uid)}));
+                reply(
+                    json!({"ok": true, "shell_id": req_sid, "shells": tab_shells_summary(ctx.uid)}),
+                );
             } else {
                 reply(json!({"ok": false, "error": "shell not found"}));
             }
@@ -1354,7 +1422,12 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
             let old_name = {
                 let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
                 reg.sessions.remove(&(ctx.uid, req_sid)).map(|old| {
-                    let n = old.state.lock().unwrap_or_else(|e| e.into_inner()).name.clone();
+                    let n = old
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .name
+                        .clone();
                     old.kill();
                     n
                 })
@@ -1398,7 +1471,11 @@ pub fn handle_web(ctx: &Ctx, client: u64, out: &Arc<Outbox>, v: &Value) {
             let removed: Vec<Arc<ShellSession>> = {
                 let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
                 let keys: Vec<(u64, u32)> = if kill_all {
-                    reg.sessions.keys().copied().filter(|&(u, _)| u == ctx.uid).collect()
+                    reg.sessions
+                        .keys()
+                        .copied()
+                        .filter(|&(u, _)| u == ctx.uid)
+                        .collect()
                 } else {
                     vec![(ctx.uid, req_sid)]
                 };
@@ -1637,7 +1714,10 @@ pub fn run(ctx: &Ctx, args: &Value) -> Value {
             }
         }
         "run" => {
-            let cmd = args["command"].as_str().unwrap_or("").trim_end_matches(['\r', '\n']);
+            let cmd = args["command"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches(['\r', '\n']);
             if cmd.is_empty() {
                 return json!({"ok": false, "error": "command is required for action=run"});
             }
@@ -1655,7 +1735,15 @@ pub fn run(ctx: &Ctx, args: &Value) -> Value {
                 }
             }
             let wait_ms = args["wait_ms"].as_u64().unwrap_or(2500).clamp(150, 30_000);
-            let s = match get_or_spawn(&eff_ctx, shell_id, args["name"].as_str(), DEFAULT_COLS, DEFAULT_ROWS, "agent", true) {
+            let s = match get_or_spawn(
+                &eff_ctx,
+                shell_id,
+                args["name"].as_str(),
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                "agent",
+                true,
+            ) {
                 Ok(s) => s,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
@@ -1692,7 +1780,15 @@ pub fn run(ctx: &Ctx, args: &Value) -> Value {
                 return json!({"ok": false, "error": "text or key is required for action=send"});
             }
             let wait_ms = args["wait_ms"].as_u64().unwrap_or(600).clamp(100, 15_000);
-            let s = match get_or_spawn(&eff_ctx, shell_id, None, DEFAULT_COLS, DEFAULT_ROWS, "agent", true) {
+            let s = match get_or_spawn(
+                &eff_ctx,
+                shell_id,
+                None,
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                "agent",
+                true,
+            ) {
                 Ok(s) => s,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
@@ -1800,7 +1896,10 @@ pub fn run(ctx: &Ctx, args: &Value) -> Value {
         }
         "history" => {
             let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-            let max_chars = args["max_chars"].as_u64().unwrap_or(16_000).clamp(500, 64_000) as usize;
+            let max_chars = args["max_chars"]
+                .as_u64()
+                .unwrap_or(16_000)
+                .clamp(500, 64_000) as usize;
             let search = args["search"].as_str().filter(|s| !s.trim().is_empty());
             json!({
                 "ok": true,
@@ -1921,9 +2020,18 @@ mod tests {
             in_osc: false,
             esc_seen: false,
         };
-        let osc = format!("\x1b]7;file://localhost{}\x07\x1b]0;vite dev\x07\x1b]133;D;1\x07", tmp.to_string_lossy());
+        let uri_path = if cfg!(windows) {
+            format!("/{}", tmp.to_string_lossy().replace('\\', "/"))
+        } else {
+            tmp.to_string_lossy().into_owned()
+        };
+        let osc =
+            format!("\x1b]7;file://localhost{uri_path}\x07\x1b]0;vite dev\x07\x1b]133;D;1\x07");
         assert!(scan_osc_chunk(&mut st, osc.as_bytes()));
-        assert_eq!(st.live_cwd, tmp);
+        assert_eq!(
+            std::fs::canonicalize(&st.live_cwd).unwrap_or(st.live_cwd.clone()),
+            std::fs::canonicalize(&tmp).unwrap_or(tmp.clone())
+        );
         assert_eq!(st.title, "vite dev");
         assert!(st.last_cmd_failed);
     }
@@ -1948,10 +2056,12 @@ mod tests {
         // 1. Open shell 1 and run a command
         let open_res = run(&ctx, &json!({"action": "open"}));
         assert_eq!(open_res["ok"], true, "open failed: {open_res}");
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(800));
 
         let run_res = run(
             &ctx,
-            &json!({"action": "run", "command": "echo GODTERM_SHELL_OK_123", "wait_ms": 2500}),
+            &json!({"action": "run", "command": "echo GODTERM_SHELL_OK_123", "wait_ms": if cfg!(windows) { 5000 } else { 2500 }}),
         );
         assert_eq!(run_res["ok"], true, "run failed: {run_res}");
         let combined = format!(
@@ -1965,7 +2075,10 @@ mod tests {
         );
 
         // 2. High-risk command is blocked without confirm: true
-        let blocked = run(&ctx, &json!({"action": "run", "command": "git push --force origin main"}));
+        let blocked = run(
+            &ctx,
+            &json!({"action": "run", "command": "git push --force origin main"}),
+        );
         assert_eq!(blocked["ok"], false);
         assert_eq!(blocked["needs_confirmation"], true);
 
@@ -1974,14 +2087,20 @@ mod tests {
         assert_eq!(s2["ok"], true, "new_shell failed: {s2}");
         assert_eq!(s2["result"]["shell_id"], 2);
         let listed = run(&ctx, &json!({"action": "list_shells"}));
-        assert_eq!(listed["result"]["shells"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(
+            listed["result"]["shells"].as_array().map(|a| a.len()),
+            Some(2)
+        );
 
         // 4. Read + history work and persist after close
         let read_res = run(&ctx, &json!({"action": "read", "shell_id": 1}));
         assert_eq!(read_res["ok"], true);
         assert_eq!(read_res["result"]["open"], true);
 
-        let hist_res = run(&ctx, &json!({"action": "history", "shell_id": 1, "search": "GODTERM_SHELL_OK_123"}));
+        let hist_res = run(
+            &ctx,
+            &json!({"action": "history", "shell_id": 1, "search": "GODTERM_SHELL_OK_123"}),
+        );
         assert_eq!(hist_res["ok"], true);
         assert!(hist_res["result"]["events"]
             .as_array()

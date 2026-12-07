@@ -813,17 +813,37 @@ fn summarize_tool_input(input: Option<&Value>) -> Option<String> {
         "SearchPath",
         "DirectoryPath",
     ] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             return Some(compact_path_detail(s));
         }
     }
-    for key in ["command", "CommandLine", "cmd", "toolSummary", "description"] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    for key in [
+        "command",
+        "CommandLine",
+        "cmd",
+        "toolSummary",
+        "description",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             return Some(truncate_inline(s, 72));
         }
     }
-    for key in ["pattern", "query", "Query", "glob", "url", "Url", "target", "tab"] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    for key in [
+        "pattern", "query", "Query", "glob", "url", "Url", "target", "tab",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             return Some(truncate_inline(s, 64));
         }
     }
@@ -1109,14 +1129,22 @@ fn parse_codex_rich(lines: &[String]) -> Vec<RichTurn> {
         let pty = payload.get("type").and_then(Value::as_str).unwrap_or("");
         match (ty, pty) {
             ("event_msg", "user_message") => {
-                if let Some(msg) = payload.get("message").and_then(Value::as_str).map(str::trim) {
+                if let Some(msg) = payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
                     if !msg.is_empty() {
                         turns.push(RichTurn::new(msg.to_string(), None));
                     }
                 }
             }
             ("event_msg", "agent_message") => {
-                if let Some(msg) = payload.get("message").and_then(Value::as_str).map(str::trim) {
+                if let Some(msg) = payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
                     if !msg.is_empty() {
                         let last = ensure_turn_mut(&mut turns);
                         match &mut last.assistant {
@@ -1252,25 +1280,26 @@ pub fn read_opencode_rich(
     if !db_path.is_file() {
         return vec![];
     }
-    let resolved_sid: Option<String> = if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-        Some(sid.trim().to_string())
-    } else if let Some(dir) = cwd {
-        let dir_str = dir.to_string_lossy();
-        let q = format!(
-            "SELECT id FROM session WHERE directory = {} ORDER BY time_updated DESC LIMIT 1;",
-            sql_quote(&dir_str)
-        );
-        std::process::Command::new("sqlite3")
-            .args(["-readonly", &db_path.to_string_lossy(), &q])
-            .output()
-            .ok()
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                (!s.is_empty()).then_some(s)
-            })
-    } else {
-        None
-    };
+    let resolved_sid: Option<String> =
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            Some(sid.trim().to_string())
+        } else if let Some(dir) = cwd {
+            let dir_str = dir.to_string_lossy();
+            let q = format!(
+                "SELECT id FROM session WHERE directory = {} ORDER BY time_updated DESC LIMIT 1;",
+                sql_quote(&dir_str)
+            );
+            std::process::Command::new("sqlite3")
+                .args(["-readonly", &db_path.to_string_lossy(), &q])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                })
+        } else {
+            None
+        };
 
     let Some(sid) = resolved_sid else {
         return vec![];
@@ -1285,7 +1314,13 @@ pub fn read_opencode_rich(
         sql_quote(&sid)
     );
     let Ok(out) = std::process::Command::new("sqlite3")
-        .args(["-readonly", "-separator", "\t", &db_path.to_string_lossy(), &sql])
+        .args([
+            "-readonly",
+            "-separator",
+            "\t",
+            &db_path.to_string_lossy(),
+            &sql,
+        ])
         .output()
     else {
         return vec![];
@@ -1300,8 +1335,12 @@ pub fn read_opencode_rich(
         let Some(msg_id) = cols.next() else { continue };
         let Some(msg_hex) = cols.next() else { continue };
         let part_hex = cols.next().unwrap_or("");
-        let Some(msg_bytes) = hex_decode(msg_hex.trim()) else { continue };
-        let Ok(msg_v) = serde_json::from_slice::<Value>(&msg_bytes) else { continue };
+        let Some(msg_bytes) = hex_decode(msg_hex.trim()) else {
+            continue;
+        };
+        let Ok(msg_v) = serde_json::from_slice::<Value>(&msg_bytes) else {
+            continue;
+        };
         let role = msg_v.get("role").and_then(Value::as_str).unwrap_or("");
 
         let part_v: Option<Value> = (!part_hex.trim().is_empty())
@@ -1438,7 +1477,10 @@ pub fn read_rich_turns_page(
 
     let cached_all = cache.lock().ok().and_then(|guard| {
         let (clen, cmtime, cwindow, cfull, turns) = guard.get(path)?;
-        if *clen == file_len && *cmtime == mtime && (*cfull || turns.len() >= need || *cwindow >= 6 * 1024 * 1024) {
+        if *clen == file_len
+            && *cmtime == mtime
+            && (*cfull || turns.len() >= need || *cwindow >= 6 * 1024 * 1024)
+        {
             Some((turns.clone(), *cfull))
         } else {
             None
@@ -1453,9 +1495,18 @@ pub fn read_rich_turns_page(
         let mut used_window = 0usize;
         let mut full = false;
         let parsed = match harness {
-            Harness::Claude | Harness::Qwen | Harness::Antigravity | Harness::Grok | Harness::Codex => {
+            Harness::Claude
+            | Harness::Qwen
+            | Harness::Antigravity
+            | Harness::Grok
+            | Harness::Codex => {
                 let mut acc = Vec::new();
-                for window in [256 * 1024usize, 1024 * 1024, 3 * 1024 * 1024, 6 * 1024 * 1024] {
+                for window in [
+                    256 * 1024usize,
+                    1024 * 1024,
+                    3 * 1024 * 1024,
+                    6 * 1024 * 1024,
+                ] {
                     used_window = window;
                     let lines = read_tail_lines(path, window);
                     acc = match harness {
@@ -1761,7 +1812,10 @@ mod tests {
         );
         assert_eq!(rich[0].tool_calls.len(), 2);
         assert_eq!(rich[0].tool_calls[0].name, "Read");
-        assert_eq!(rich[0].tool_calls[0].detail.as_deref(), Some("src/scene.ts"));
+        assert_eq!(
+            rich[0].tool_calls[0].detail.as_deref(),
+            Some("src/scene.ts")
+        );
         assert_eq!(rich[0].tool_calls[1].name, "Bash");
         assert_eq!(
             rich[0].tool_calls[1].detail.as_deref(),
@@ -1782,7 +1836,10 @@ mod tests {
         assert_eq!(arich.len(), 1);
         assert_eq!(arich[0].thinking.as_deref(), Some("Inspecting test suite"));
         assert_eq!(arich[0].tool_calls[0].name, "read_file");
-        assert_eq!(arich[0].tool_calls[0].detail.as_deref(), Some("tests/main.rs"));
+        assert_eq!(
+            arich[0].tool_calls[0].detail.as_deref(),
+            Some("tests/main.rs")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1816,7 +1873,11 @@ mod tests {
         );
         assert_eq!(crich[0].tool_calls.len(), 3);
         assert_eq!(crich[0].tool_calls[0].name, "exec_command");
-        assert!(crich[0].tool_calls[0].detail.as_deref().unwrap().contains("sqlite3"));
+        assert!(crich[0].tool_calls[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("sqlite3"));
         assert_eq!(crich[0].tool_calls[1].name, "apply_patch");
         assert_eq!(crich[0].tool_calls[1].detail.as_deref(), Some("src/db.rs"));
         assert_eq!(crich[0].tool_calls[2].name, "web_search");
@@ -1839,11 +1900,18 @@ mod tests {
             INSERT INTO part VALUES ('p3', 'm2', 'ses_1', 22, '{"type":"tool","tool":"bash","state":{"input":{"command":"npm run dev"}}}');
             INSERT INTO part VALUES ('p4', 'm2', 'ses_1', 23, '{"type":"text","text":"Shader preview is live on localhost:5173."}');
         "#;
-        let st = std::process::Command::new("sqlite3")
+        let st = match std::process::Command::new("sqlite3")
             .arg(&db)
             .arg(init_sql)
             .status()
-            .unwrap();
+        {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("sqlite3 failed to start: {e}"),
+        };
         assert!(st.success());
 
         let oc = read_opencode_rich_page(&db, None, Some(Path::new("/Users/dan/demo")), 0, 8);
@@ -1855,7 +1923,10 @@ mod tests {
         );
         assert_eq!(oc.turns[0].tool_calls.len(), 1);
         assert_eq!(oc.turns[0].tool_calls[0].name, "bash");
-        assert_eq!(oc.turns[0].tool_calls[0].detail.as_deref(), Some("npm run dev"));
+        assert_eq!(
+            oc.turns[0].tool_calls[0].detail.as_deref(),
+            Some("npm run dev")
+        );
         assert_eq!(
             oc.turns[0].assistant.as_deref(),
             Some("Shader preview is live on localhost:5173.")

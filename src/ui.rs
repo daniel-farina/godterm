@@ -12072,6 +12072,9 @@ mod tests {
         );
 
         app.cfg.assistant.account = app.cfg.accounts[2].name.clone();
+        assert_ne!(app.assistant_account(), Some(2));
+        app.accounts[0].login.source = None;
+        app.accounts[1].login.source = None;
         assert_eq!(app.assistant_account(), None);
         let _ = std::fs::remove_dir_all(&home);
     }

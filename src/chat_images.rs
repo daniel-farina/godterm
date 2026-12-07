@@ -829,7 +829,9 @@ fn scan_claude_full(path: &Path) -> Vec<RawHit> {
                 }
                 let content = &v["message"]["content"];
                 match content {
-                    Value::String(s) => collect_hits_from_text(&mut hits, s, ImageSender::User, &ts),
+                    Value::String(s) => {
+                        collect_hits_from_text(&mut hits, s, ImageSender::User, &ts)
+                    }
                     Value::Array(arr) => {
                         for b in arr {
                             match b.get("type").and_then(Value::as_str) {
@@ -837,12 +839,22 @@ fn scan_claude_full(path: &Path) -> Vec<RawHit> {
                                     let mut strs = Vec::new();
                                     collect_strings_in_value(&b["content"], &mut strs);
                                     for s in strs {
-                                        collect_hits_from_text(&mut hits, &s, ImageSender::Agent, &ts);
+                                        collect_hits_from_text(
+                                            &mut hits,
+                                            &s,
+                                            ImageSender::Agent,
+                                            &ts,
+                                        );
                                     }
                                 }
                                 Some("text") => {
                                     if let Some(s) = b.get("text").and_then(Value::as_str) {
-                                        collect_hits_from_text(&mut hits, s, ImageSender::User, &ts);
+                                        collect_hits_from_text(
+                                            &mut hits,
+                                            s,
+                                            ImageSender::User,
+                                            &ts,
+                                        );
                                     }
                                 }
                                 _ => {}
@@ -863,14 +875,24 @@ fn scan_claude_full(path: &Path) -> Vec<RawHit> {
                             match b.get("type").and_then(Value::as_str) {
                                 Some("text") => {
                                     if let Some(s) = b.get("text").and_then(Value::as_str) {
-                                        collect_hits_from_text(&mut hits, s, ImageSender::Agent, &ts);
+                                        collect_hits_from_text(
+                                            &mut hits,
+                                            s,
+                                            ImageSender::Agent,
+                                            &ts,
+                                        );
                                     }
                                 }
                                 Some("tool_use") => {
                                     let mut strs = Vec::new();
                                     collect_strings_in_value(&b["input"], &mut strs);
                                     for s in strs {
-                                        collect_hits_from_text(&mut hits, &s, ImageSender::Agent, &ts);
+                                        collect_hits_from_text(
+                                            &mut hits,
+                                            &s,
+                                            ImageSender::Agent,
+                                            &ts,
+                                        );
                                     }
                                 }
                                 _ => {}
@@ -964,8 +986,8 @@ fn scan_antigravity_full(path: &Path) -> Vec<RawHit> {
         match v.get("type").and_then(Value::as_str) {
             Some("USER_INPUT") => {
                 if let Some(raw) = v["content"].as_str() {
-                    let clean = crate::antigravity::user_text(raw)
-                        .unwrap_or_else(|| raw.to_string());
+                    let clean =
+                        crate::antigravity::user_text(raw).unwrap_or_else(|| raw.to_string());
                     collect_hits_from_text(&mut hits, &clean, ImageSender::User, &ts);
                 }
             }
@@ -1012,7 +1034,9 @@ fn scan_codex_full(path: &Path) -> Vec<RawHit> {
                     collect_hits_from_text(&mut hits, msg, ImageSender::User, &ts);
                 }
             }
-            ("response_item", "message") if p.get("role").and_then(Value::as_str) == Some("user") => {
+            ("response_item", "message")
+                if p.get("role").and_then(Value::as_str) == Some("user") =>
+            {
                 let mut strs = Vec::new();
                 collect_strings_in_value(&p["content"], &mut strs);
                 for s in strs {
@@ -1329,11 +1353,10 @@ mod tests {
 
         // Rejects empty file & nonexistent file
         assert!(validate_image_path(&empty_png.to_string_lossy(), &roots).is_err());
-        assert!(validate_image_path(
-            &allowed_dir.join("missing.png").to_string_lossy(),
-            &roots
-        )
-        .is_err());
+        assert!(
+            validate_image_path(&allowed_dir.join("missing.png").to_string_lossy(), &roots)
+                .is_err()
+        );
 
         // Rejects path traversal escaping allowed root
         let traversal = format!("{}/../outside/secret.png", allowed_dir.to_string_lossy());
@@ -1486,7 +1509,10 @@ mod tests {
         let txt = root.join("secret.txt");
         fs::write(&txt, b"nope").unwrap();
         let txt_enc = percent_encode_query(&txt.to_string_lossy());
-        assert!(matches!(read_for_web(&txt_enc), Err(ServeError::Forbidden(_))));
+        assert!(matches!(
+            read_for_web(&txt_enc),
+            Err(ServeError::Forbidden(_))
+        ));
 
         // Remote URL -> Forbidden
         assert!(matches!(

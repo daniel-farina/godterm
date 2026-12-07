@@ -243,10 +243,8 @@ impl App {
         let same_account = src_acct == target || sdir == tdir;
         let claude_like = from_h == crate::harness::Harness::Claude
             || (from_h == crate::harness::Harness::Qwen
-                && self.cfg.accounts[src_acct].qwen_harness()
-                    == crate::qwen4::QwenHarness::Claude
-                && self.cfg.accounts[target].qwen_harness()
-                    == crate::qwen4::QwenHarness::Claude);
+                && self.cfg.accounts[src_acct].qwen_harness() == crate::qwen4::QwenHarness::Claude
+                && self.cfg.accounts[target].qwen_harness() == crate::qwen4::QwenHarness::Claude);
         if claude_like {
             let Some((jsonl, id)) = self.transcript_of(slot, tab) else {
                 return Ok(None);
@@ -315,11 +313,7 @@ impl App {
         let taken = |cand: &str| {
             self.panes
                 .get(pane)
-                .map(|p| {
-                    p.tabs
-                        .iter()
-                        .any(|t| t.name().eq_ignore_ascii_case(cand))
-                })
+                .map(|p| p.tabs.iter().any(|t| t.name().eq_ignore_ascii_case(cand)))
                 .unwrap_or(false)
         };
         let first = format!("{base} (copy)");
@@ -953,7 +947,11 @@ mod tests {
         assert_eq!(res["id"], res["tab"], "{v}");
         assert_eq!(res["id"], res["new_tab"], "{v}");
         assert_ne!(res["id"].as_str(), Some(orig_tid.as_str()), "{v}");
-        assert_eq!(app.panes[0].tabs.len(), 2, "must add a new tab, not overwrite");
+        assert_eq!(
+            app.panes[0].tabs.len(),
+            2,
+            "must add a new tab, not overwrite"
+        );
         assert_eq!(app.panes[0].tabs[0].uid, orig_uid);
         assert_eq!(app.panes[0].tabs[0].name(), "Alpha");
         assert_eq!(app.panes[0].tabs[0].session_id.as_deref(), Some(orig_sid));
@@ -1007,10 +1005,7 @@ mod tests {
         assert_eq!(v3["result"]["name"], json!("Scratch on Two"), "{v3}");
 
         // Missing target account returns error cleanly
-        let bad = app.control_call(
-            "duplicate_tab",
-            &json!({"tab": orig_tid, "to_account": 99}),
-        );
+        let bad = app.control_call("duplicate_tab", &json!({"tab": orig_tid, "to_account": 99}));
         assert_eq!(bad["ok"], json!(false), "{bad}");
 
         // move_tab with copy=true on same account also works
@@ -1029,10 +1024,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (mut app, home) = crate::confirm_click_tests::test_app("open-folder");
-        let base = std::env::temp_dir().join(format!(
-            "godterm-openfolder-proj-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("godterm-openfolder-proj-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let work = base.join("proj-a");
         let file = work.join("README.md");
@@ -1059,7 +1052,10 @@ mod tests {
         );
         assert_eq!(missing["ok"], json!(false), "{missing}");
         assert!(
-            missing["error"].as_str().unwrap_or("").contains("does not exist"),
+            missing["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not exist"),
             "{missing}"
         );
 
@@ -1067,7 +1063,10 @@ mod tests {
         let not_dir = app.control_call("open_folder", &json!({"tab": tid, "path": file}));
         assert_eq!(not_dir["ok"], json!(false), "{not_dir}");
         assert!(
-            not_dir["error"].as_str().unwrap_or("").contains("not a folder"),
+            not_dir["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not a folder"),
             "{not_dir}"
         );
 

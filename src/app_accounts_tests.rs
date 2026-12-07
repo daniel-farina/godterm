@@ -404,9 +404,14 @@ fn detect_auth_expired_text_matches_cli_errors_and_avoids_false_positives() {
         detect_auth_expired_text("Login reached its time limit · Please run /login"),
         Some("Login reached its time limit · Please run /login")
     );
-    assert!(detect_auth_expired_text("Error: OAuth token has expired. Please run /login").is_some());
+    assert!(
+        detect_auth_expired_text("Error: OAuth token has expired. Please run /login").is_some()
+    );
     assert!(detect_auth_expired_text("API Error: 401 Invalid bearer token").is_some());
-    assert!(detect_auth_expired_text("{\"type\":\"authentication_error\",\"message\":\"Invalid\"}").is_some());
+    assert!(detect_auth_expired_text(
+        "{\"type\":\"authentication_error\",\"message\":\"Invalid\"}"
+    )
+    .is_some());
     assert!(detect_auth_expired_text("Invalid authentication credentials").is_some());
     assert!(detect_auth_expired_text("Please run /login to continue").is_some());
     assert!(detect_auth_expired_text("Not logged in · Please run /login").is_some());
@@ -417,7 +422,9 @@ fn detect_auth_expired_text_matches_cli_errors_and_avoids_false_positives() {
     assert_eq!(detect_auth_expired_text(""), None);
     assert_eq!(detect_auth_expired_text("All 42 unit tests passed!"), None);
     assert_eq!(
-        detect_auth_expired_text("Added a login button to the navbar for users who are not logged in"),
+        detect_auth_expired_text(
+            "Added a login button to the navbar for users who are not logged in"
+        ),
         None
     );
     assert_eq!(
@@ -461,7 +468,10 @@ fn is_default_label_distinguishes_auto_defaults_from_custom_nicknames() {
         "dan@example.com",
         "Production",
     ] {
-        assert!(!is_default_label(custom), "expected custom label: {custom:?}");
+        assert!(
+            !is_default_label(custom),
+            "expected custom label: {custom:?}"
+        );
     }
 }
 
