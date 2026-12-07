@@ -1772,7 +1772,7 @@ pub fn start_server(cfg: &crate::config::Config) -> Result<Qwen4Status, String> 
     }
 
     let url = base_url();
-    for _ in 0..20 {
+    for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(500));
         let probe = probe_server(&url);
         if probe.running {
@@ -2650,6 +2650,73 @@ pub fn download_loop_adapter(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn port_from_url(url: &str) -> u16 {
+    let trimmed = url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_port = trimmed.split('/').next().unwrap_or("");
+    host_port
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+fn read_omlx_api_key(home: &Path) -> Option<String> {
+    let spath = omlx_settings_path(home);
+    let txt = std::fs::read_to_string(spath).ok()?;
+    let doc: Value = serde_json::from_str(&txt).ok()?;
+    doc.pointer("/auth/api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Try oMLX's fast in-process `/admin/api/reload` endpoint so newly downloaded models
+/// are registered without killing the server process. Returns true only if the server
+/// accepted the reload and (when `expected_model` is non-empty) now advertises it.
+fn try_omlx_admin_reload(home: &Path, expected_model: &str) -> bool {
+    let base = resolve_base_url_for(home);
+    let url = format!("{}/admin/api/reload", base.trim_end_matches('/'));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(2)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut req = agent.post(&url);
+    if let Some(key) = read_omlx_api_key(home) {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let ok = match req.send_empty() {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    };
+    if !ok {
+        return false;
+    }
+    if expected_model.trim().is_empty() {
+        return true;
+    }
+    let probe = probe_server(&base);
+    probe.running && probe.models.iter().any(|m| m == expected_model)
+}
+
+/// Reload the running local inference server so newly downloaded models and updated
+/// per-model settings take effect. Tries oMLX's live `/admin/api/reload` first, then
+/// falls back to a clean stop + start.
+pub fn reload_models_or_restart(
+    cfg: &crate::config::Config,
+    expected_model: &str,
+) -> Result<Qwen4Status, String> {
+    let home = discovery_home();
+    if !cfg!(test) && try_omlx_admin_reload(&home, expected_model) {
+        return Ok(status(cfg));
+    }
+    set_options(cfg, &json!({"restart_server": true}))
+}
+
 fn stop_local_omlx_server(home: &Path, app_home: &Path) {
     let _ = std::fs::remove_file(loop_active_path_for(app_home));
     let mut pids: Vec<u32> = vec![];
@@ -2665,10 +2732,13 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
             }
         }
     }
+    let base = resolve_base_url_for(home);
+    let port = port_from_url(&base);
     #[cfg(unix)]
     {
+        let tcp_arg = format!("-tiTCP:{port}");
         if let Ok(out) = Command::new("lsof")
-            .args(["-tiTCP:8092", "-sTCP:LISTEN"])
+            .args([tcp_arg.as_str(), "-sTCP:LISTEN"])
             .output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -2684,12 +2754,27 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
                 .args(["-TERM", &pid.to_string()])
                 .status();
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            if !probe_server(&resolve_base_url_for(home)).running {
-                break;
+            if !probe_server(&base).running {
+                return;
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+        // Fallback SIGKILL if the process did not release the port after SIGTERM.
+        if probe_server(&base).running {
+            for pid in &pids {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+            let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < kill_deadline {
+                if !probe_server(&base).running {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
     }
     #[cfg(windows)]
@@ -2704,14 +2789,14 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         while std::time::Instant::now() < deadline {
-            if !probe_server(&resolve_base_url_for(home)).running {
+            if !probe_server(&base).running {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (&home, &pids);
+    let _ = (&home, &pids, &base, port);
 }
 
 pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Status, String> {
@@ -3324,5 +3409,13 @@ mod tests {
         assert!(st.installed);
         assert_eq!(st.id, "Qwen4-35B-A3B-GGUF");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parses_port_from_local_server_url() {
+        assert_eq!(port_from_url("http://127.0.0.1:8092"), 8092);
+        assert_eq!(port_from_url("http://localhost:9001/v1"), 9001);
+        assert_eq!(port_from_url("https://127.0.0.1/v1"), DEFAULT_PORT);
+        assert_eq!(port_from_url(""), DEFAULT_PORT);
     }
 }

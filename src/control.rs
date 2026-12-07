@@ -5029,15 +5029,60 @@ impl App {
             "local_models_select" => {
                 let model_id = s("model_id").ok_or("model_id is required")?;
                 let mut res = crate::local_models::select_active_model(&model_id)?;
-                if args.get("tab").is_some() {
-                    if let Ok((sl, ti)) = self.one_tab(args) {
-                        let uid = self.panes[sl].tabs[ti].uid;
-                        self.deliver(uid, &format!("/model {model_id}"));
-                        res["applied_to_tab"] = json!(tab_id(uid));
+                let want_restart = args.get("restart_server").and_then(Value::as_bool)
+                    == Some(true)
+                    || res
+                        .get("needs_server_reload")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let mut server_reloaded = false;
+                if want_restart {
+                    match crate::qwen4::reload_models_or_restart(&self.cfg, &model_id) {
+                        Ok(_) => {
+                            server_reloaded = true;
+                            res["server_reloaded"] = json!(true);
+                        }
+                        Err(e) => {
+                            res["server_reloaded"] = json!(false);
+                            res["server_reload_error"] = json!(e);
+                        }
                     }
                 }
-                if args.get("restart_server").and_then(Value::as_bool) == Some(true) {
-                    let _ = crate::qwen4::set_options(&self.cfg, &json!({"restart_server": true}));
+                let mut reloaded_tab_name: Option<String> = None;
+                if args.get("tab").is_some() {
+                    if let Ok((sl, ti)) = self.one_tab(args) {
+                        let is_qwen = self.panes[sl]
+                            .account
+                            .and_then(|ai| self.cfg.accounts.get(ai))
+                            .is_some_and(|a| a.harness() == crate::harness::Harness::Qwen);
+                        if is_qwen {
+                            let uid = self.panes[sl].tabs[ti].uid;
+                            let name = self.panes[sl].tabs[ti].name();
+                            // Reload the Qwen/local tab with --resume so the CLI launches with
+                            // --model <model_id> and ANTHROPIC_MODEL=<model_id> (Claude Code's
+                            // interactive /model slash command rejects custom local model IDs).
+                            self.detect_sessions();
+                            let kind = self.panes[sl].tabs[ti].relaunch_kind();
+                            self.panes[sl].tabs[ti].kill();
+                            self.launch_tab(sl, ti, kind);
+                            res["applied_to_tab"] = json!(tab_id(uid));
+                            res["reloaded_tab"] = json!(true);
+                            reloaded_tab_name = Some(name);
+                        }
+                    }
+                }
+                if let Some(name) = reloaded_tab_name {
+                    res["say"] = json!(if server_reloaded {
+                        format!(
+                            "Switched to {model_id}, reloaded local server, and resumed '{name}' on the new model."
+                        )
+                    } else {
+                        format!("Switched to {model_id} and resumed '{name}' on the new model.")
+                    });
+                } else if server_reloaded {
+                    res["say"] = json!(format!(
+                        "Switched active local model to {model_id} and reloaded local server."
+                    ));
                 }
                 res["status"] = crate::local_models::status_json();
                 return Ok(ok(res));

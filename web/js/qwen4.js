@@ -228,7 +228,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply, t
       if (!nextId || nextId === curModelId) return;
       const fTab = focusedQwenTab(targetTabId);
       modelSelect.disabled = true;
-      const r = await tool('local_models_select', fTab ? { model_id: nextId, tab: fTab.id } : { model_id: nextId }, 25000);
+      const r = await tool('local_models_select', fTab ? { model_id: nextId, tab: fTab.id } : { model_id: nextId }, 45000);
       modelSelect.disabled = false;
       if (r.ok === false || r.error) {
         toast(r.error || r.result?.error || 'Could not switch model', 'error');
@@ -1178,11 +1178,17 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
           h('div.lm-cacts', {},
             !m.active && m.is_chat_capable && !m.downloading ? h('button.btn.sm.pri', {
               type: 'button',
-              onclick: async () => {
+              onclick: async (ev) => {
+                const btn = ev.currentTarget;
+                btn.disabled = true;
+                btn.textContent = 'Switching…';
                 const fTab = focusedQwenTab();
-                const r = await tool('local_models_select', fTab ? { model_id: m.id, tab: fTab.id } : { model_id: m.id }, 25000);
-                if (r.ok === false || r.error) toast(r.error || r.result?.error || 'Switch failed', 'error');
-                else {
+                const r = await tool('local_models_select', fTab ? { model_id: m.id, tab: fTab.id } : { model_id: m.id }, 45000);
+                if (r.ok === false || r.error) {
+                  btn.disabled = false;
+                  btn.textContent = 'Use Model';
+                  toast(r.error || r.result?.error || 'Switch failed', 'error');
+                } else {
                   st = r.result?.status || st;
                   toast(r.result?.say || `Active model: ${m.id}`, 'ok');
                   fetchQwen4Status(null);

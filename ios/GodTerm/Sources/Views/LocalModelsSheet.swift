@@ -16,8 +16,28 @@ struct LocalModelsSheet: View {
     @State private var showTokenEditor = false
     @State private var tokenDraft = ""
     @State private var tokenError: String? = nil
+    @State private var tokenBusy = false
+    @State private var switchingModelId: String? = nil
     @State private var dismissedDlKey = ""
     @State private var confirmDeleteModel: InstalledLocalModel? = nil
+
+    /// Recognize a direct Hugging Face `owner/repo` slug or full `https://huggingface.co/owner/repo` URL.
+    private func parseDirectRepo(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, !s.contains(where: { $0.isWhitespace }) else { return nil }
+        for prefix in ["https://huggingface.co/", "http://huggingface.co/", "huggingface.co/"] {
+            if s.lowercased().hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        let parts = s.split(separator: "/").map(String.init)
+        guard parts.count >= 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        let owner = parts[0]
+        let repo = parts[1].split(separator: "?").first.map(String.init) ?? parts[1]
+        guard !repo.isEmpty, owner != "models", owner != "datasets", owner != "spaces" else { return nil }
+        return "\(owner)/\(repo)"
+    }
 
     private var activeQwenTab: GodTermTab? {
         if let activeId = client.activeWorkspaceTabId,
@@ -62,6 +82,9 @@ struct LocalModelsSheet: View {
                 .padding(16)
                 .contentShape(Rectangle())
                 .onTapGesture { dismissKeyboard() }
+            }
+            .refreshable {
+                await client.fetchLocalModels()
             }
             .scrollDismissesKeyboard(.interactively)
             .background(GodTermTheme.bg.ignoresSafeArea())
@@ -142,6 +165,18 @@ struct LocalModelsSheet: View {
                         .padding(.vertical, 3)
                         .background(GodTermTheme.mauve, in: Capsule())
                         .buttonStyle(.plain)
+                        if job.cancelled && job.downloadedBytes > 0 {
+                            Button("Delete Partial") {
+                                Haptics.medium()
+                                Task { await client.cancelLocalModelDownload(deletePartial: true) }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(GodTermTheme.coral)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+                            .buttonStyle(.plain)
+                        }
                     }
                     Button {
                         dismissedDlKey = "\(job.repoId):\(job.stage):\(job.error ?? ""):\(job.cancelled)"
@@ -190,6 +225,22 @@ struct LocalModelsSheet: View {
                 Text("oMLX \(st.omlxRunning ? "Online" : "Stopped")")
                     .font(.caption2.monospaced())
                     .foregroundStyle(st.omlxRunning ? GodTermTheme.sage : GodTermTheme.sand)
+                Button {
+                    Haptics.light()
+                    Task {
+                        await client.updateQwen4Options(["restart_server": true], label: st.omlxRunning ? "Reloading oMLX…" : "Starting oMLX…")
+                        await client.fetchLocalModels()
+                    }
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.dim)
+                        .padding(5)
+                        .background(GodTermTheme.surface, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(client.qwen4Busy || client.localModelsBusy)
+                .accessibilityLabel(st.omlxRunning ? "Reload oMLX Server" : "Start oMLX Server")
             }
 
             ForEach(st.installed) { m in
@@ -224,23 +275,43 @@ struct LocalModelsSheet: View {
                             if let ctx = m.maxModelLen {
                                 Text("· \(fmtK(ctx)) ctx")
                             }
+                            Text(m.downloading ? "· Downloading" : (m.loadedInServer ? "· Loaded" : "· On disk"))
+                                .foregroundStyle(m.loadedInServer ? GodTermTheme.sage : GodTermTheme.dim)
+                            if m.isSymlink {
+                                Text("· Symlink")
+                            }
                         }
                         .font(.caption2.monospaced())
                         .foregroundStyle(GodTermTheme.dim)
+                        .lineLimit(1)
                     }
                     Spacer()
                     if !m.active && m.isChatCapable && !m.downloading {
-                        Button("Use") {
+                        let isSwitchingThis = switchingModelId == m.id
+                        Button {
                             Haptics.light()
-                            Task { await client.selectLocalModel(m.id, tab: activeQwenTab) }
+                            switchingModelId = m.id
+                            Task {
+                                await client.selectLocalModel(m.id, tab: activeQwenTab)
+                                switchingModelId = nil
+                            }
+                        } label: {
+                            if isSwitchingThis {
+                                HStack(spacing: 4) {
+                                    ProgressView().scaleEffect(0.65).tint(.white)
+                                    Text("Switching…")
+                                }
+                            } else {
+                                Text("Use")
+                            }
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(GodTermTheme.mauve.opacity(0.45), in: Capsule())
+                        .background(GodTermTheme.mauve.opacity(0.55), in: Capsule())
                         .buttonStyle(.plain)
-                        .disabled(client.localModelsBusy)
+                        .disabled(client.localModelsBusy || switchingModelId != nil)
                     }
                     if !m.active && !m.downloading {
                         Button {
@@ -323,34 +394,62 @@ struct LocalModelsSheet: View {
     }
 
     private func discoverSection(_ st: LocalModelsStatus) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let directRepo = parseDirectRepo(searchQuery)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TextField("Search Hugging Face (Qwen4, Uncensored…)", text: $searchQuery)
+                TextField("Search HF or paste owner/repo…", text: $searchQuery)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                     .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
-                    .onSubmit { runSearch() }
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(directRepo != nil ? GodTermTheme.mauve : GodTermTheme.border, lineWidth: 1))
+                    .onSubmit {
+                        if let repo = directRepo {
+                            dismissKeyboard()
+                            dismissedDlKey = ""
+                            Task { await client.downloadLocalModel(repoId: repo, hfToken: tokenDraft.isEmpty ? nil : tokenDraft) }
+                        } else {
+                            runSearch()
+                        }
+                    }
 
-                Button {
-                    runSearch()
-                } label: {
-                    if searchBusy {
-                        ProgressView().scaleEffect(0.8).tint(.white)
-                            .frame(width: 60, height: 36)
-                    } else {
-                        Text("Search")
+                if let repo = directRepo {
+                    Button {
+                        Haptics.medium()
+                        dismissKeyboard()
+                        dismissedDlKey = ""
+                        Task { await client.downloadLocalModel(repoId: repo, hfToken: tokenDraft.isEmpty ? nil : tokenDraft) }
+                    } label: {
+                        Text("Download")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 60, height: 36)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
                     }
+                    .background(GodTermTheme.mauve, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .buttonStyle(.plain)
+                    .disabled(st.downloadJob?.running == true)
+                } else {
+                    Button {
+                        dismissKeyboard()
+                        runSearch()
+                    } label: {
+                        if searchBusy {
+                            ProgressView().scaleEffect(0.8).tint(.white)
+                                .frame(width: 60, height: 36)
+                        } else {
+                            Text("Search")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 60, height: 36)
+                        }
+                    }
+                    .background(GodTermTheme.mauve, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .buttonStyle(.plain)
+                    .disabled(searchBusy)
                 }
-                .background(GodTermTheme.mauve, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .buttonStyle(.plain)
-                .disabled(searchBusy)
             }
 
             HStack(spacing: 6) {
@@ -428,24 +527,32 @@ struct LocalModelsSheet: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        Button("Save") {
+                        Button(tokenBusy ? "…" : "Save") {
                             let t = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !t.isEmpty else {
                                 tokenError = "Paste a Hugging Face Read token (hf_…) first."
                                 return
                             }
                             let retrySearch = searchErrorWasAuth
-                            tokenDraft = ""
+                            tokenBusy = true
                             tokenError = nil
-                            needsTokenBanner = false
-                            showTokenEditor = false
-                            searchError = nil
-                            searchErrorWasAuth = false
                             Task {
-                                await client.setHuggingFaceToken(t)
-                                if retrySearch { runSearch() }
+                                let err = await client.setHuggingFaceToken(t)
+                                tokenBusy = false
+                                if let err, !err.isEmpty {
+                                    tokenError = err
+                                } else {
+                                    tokenDraft = ""
+                                    tokenError = nil
+                                    needsTokenBanner = false
+                                    showTokenEditor = false
+                                    searchError = nil
+                                    searchErrorWasAuth = false
+                                    if retrySearch { runSearch() }
+                                }
                             }
                         }
+                        .disabled(tokenBusy)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)

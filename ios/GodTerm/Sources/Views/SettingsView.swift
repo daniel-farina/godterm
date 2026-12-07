@@ -7,6 +7,7 @@ struct SettingsView: View {
     @AppStorage("godterm.haptics") private var hapticsEnabled = true
     @AppStorage("godterm.autoReconnect") private var autoReconnect = true
     @State private var showQwenSheet = false
+    @State private var showLocalModelsSheet = false
     @State private var reloginAccountNumber: Int? = nil
     @State private var addingProvider: GodTermProviderInfo? = nil
     @State private var editingAccount: GodTermAccount? = nil
@@ -288,6 +289,43 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.plain)
+
+                    Button {
+                        Haptics.light()
+                        showLocalModelsSheet = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "square.stack.3d.up.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(GodTermTheme.mauve)
+                                .frame(width: 28, height: 28)
+                                .background(GodTermTheme.mauve.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Local Model Manager")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(GodTermTheme.fg)
+                                Text(client.localModels?.activeModel ?? "Switch, download from Hugging Face & stats")
+                                    .font(.caption2)
+                                    .foregroundStyle(GodTermTheme.dim)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if let lm = client.localModels {
+                                let count = lm.installed.filter(\.isChatCapable).count
+                                Text("\(count) models")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(GodTermTheme.sage)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(GodTermTheme.sage.opacity(0.14), in: Capsule())
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(GodTermTheme.faint)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settingsLocalModelManagerButton")
                 }
 
                 Section("Preferences") {
@@ -324,6 +362,14 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .sheet(isPresented: $showQwenSheet) {
                 Qwen4OptionsSheet()
+            }
+            .sheet(isPresented: $showLocalModelsSheet) {
+                LocalModelsSheet()
+            }
+            .task {
+                if client.localModels == nil && (client.status == .connected || client.isDemo) {
+                    await client.fetchLocalModels()
+                }
             }
             .sheet(item: $addingProvider) { provider in
                 AddProviderAccountSheet(

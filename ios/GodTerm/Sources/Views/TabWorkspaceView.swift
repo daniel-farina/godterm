@@ -34,6 +34,7 @@ struct TabWorkspaceView: View {
 
     @State private var showGitSheet = false
     @State private var showQwenOptionsSheet = false
+    @State private var showLocalModelsSheet = false
     @State private var showTabActionsSheet = false
     @State private var showDuplicateSheet = false
     @State private var showMoveSheet = false
@@ -143,6 +144,9 @@ struct TabWorkspaceView: View {
         }
         .sheet(isPresented: $showQwenOptionsSheet) {
             Qwen4OptionsSheet()
+        }
+        .sheet(isPresented: $showLocalModelsSheet) {
+            LocalModelsSheet()
         }
         .sheet(isPresented: $showTabActionsSheet) {
             TabActionsSheet(
@@ -385,6 +389,11 @@ struct TabWorkspaceView: View {
                             showQwenOptionsSheet = true
                         } label: {
                             Label("Qwen4 Options (\(client.qwen4Options?.loopBadge ?? "T=1"))", systemImage: "cpu")
+                        }
+                        Button {
+                            showLocalModelsSheet = true
+                        } label: {
+                            Label("Manage Local Models", systemImage: "square.stack.3d.up.fill")
                         }
                     }
                 } else {

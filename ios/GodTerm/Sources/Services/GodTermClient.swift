@@ -1522,7 +1522,7 @@ final class GodTermClient: ObservableObject {
         defer { localModelsBusy = false }
         var args: [String: Any] = ["model_id": modelId]
         if let tab { args["tab"] = tab.id }
-        let res = await callTool("local_models_select", args: args, timeoutSeconds: 25)
+        let res = await callTool("local_models_select", args: args, timeoutSeconds: 45)
         if let err = res["error"] as? String, !err.isEmpty {
             showToast(err)
             return
@@ -1532,6 +1532,7 @@ final class GodTermClient: ObservableObject {
         }
         qwen4Options?.activeModel = modelId
         showToast((res["say"] as? String) ?? "Active model: \(modelId)")
+        await fetchQwen4Options()
     }
 
     func downloadLocalModel(repoId: String, hfToken: String? = nil) async {
@@ -1596,7 +1597,8 @@ final class GodTermClient: ObservableObject {
         showToast((res["say"] as? String) ?? "Removed \(modelId)")
     }
 
-    func setHuggingFaceToken(_ token: String) async {
+    @discardableResult
+    func setHuggingFaceToken(_ token: String) async -> String? {
         if isDemo {
             var cur = localModels ?? .demo
             let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1604,17 +1606,18 @@ final class GodTermClient: ObservableObject {
             cur.hfTokenMasked = trimmed.isEmpty ? nil : "hf_••••"
             localModels = cur
             showToast(trimmed.isEmpty ? "Cleared HF token" : "Saved HF token")
-            return
+            return nil
         }
         let res = await callTool("local_models_set_token", args: ["hf_token": token], timeoutSeconds: 15)
         if let err = res["error"] as? String, !err.isEmpty {
             showToast(err)
-            return
+            return err
         }
         if let st = res["status"] as? [String: Any] {
             parseLocalModelsStatus(st)
         }
         showToast((res["say"] as? String) ?? "Updated Hugging Face token")
+        return nil
     }
 
     private func parseLocalModelsStatus(_ raw: [String: Any]) {

@@ -136,37 +136,101 @@ struct Qwen4OptionsSheet: View {
     }
 
     private func modelManagerShortcut(_ opts: Qwen4OptionsStatus) -> some View {
-        let count = client.localModels?.installed.filter(\.isChatCapable).count ?? 1
-        return Button {
-            Haptics.light()
-            showModelManager = true
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GodTermTheme.mauve)
-                    .frame(width: 34, height: 34)
-                    .background(GodTermTheme.mauve.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Local Model Manager")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(GodTermTheme.fg)
-                    Text("\(count) installed · Switch, search Hugging Face & reliability stats")
-                        .font(.caption)
-                        .foregroundStyle(GodTermTheme.dim)
-                        .lineLimit(1)
-                }
+        let installed = (client.localModels?.installed ?? []).filter(\.isChatCapable)
+        let readyModels = installed.filter { !$0.downloading }
+        let count = max(installed.count, 1)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Active Model")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(GodTermTheme.fg)
+                Text("\(count) installed")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(GodTermTheme.sage)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(GodTermTheme.sage.opacity(0.16), in: Capsule())
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(GodTermTheme.faint)
+                Button {
+                    Haptics.light()
+                    showModelManager = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.caption2)
+                        Text("Manage & HF")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(GodTermTheme.mauve)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(GodTermTheme.mauve.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("openLocalModelManagerButton")
             }
-            .padding(12)
-            .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+
+            if !readyModels.isEmpty {
+                Menu {
+                    ForEach(readyModels) { m in
+                        Button {
+                            guard !m.active else { return }
+                            Haptics.light()
+                            Task { await client.selectLocalModel(m.id, tab: activeQwenTab) }
+                        } label: {
+                            let sz = m.sizeGb > 0 ? String(format: " (%.1f GB)", m.sizeGb) : ""
+                            Label("\(m.id)\(sz)", systemImage: m.active ? "checkmark" : "cpu")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        showModelManager = true
+                    } label: {
+                        Label("Download & Manage Models…", systemImage: "arrow.down.circle")
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(opts.activeModel)
+                            .font(.caption.weight(.semibold).monospaced())
+                            .foregroundStyle(GodTermTheme.fg)
+                            .lineLimit(1)
+                        Spacer()
+                        if client.localModelsBusy {
+                            ProgressView().scaleEffect(0.7).tint(GodTermTheme.mauve)
+                        } else {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(GodTermTheme.dim)
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+                }
+                .disabled(client.localModelsBusy)
+            } else {
+                Button {
+                    Haptics.light()
+                    showModelManager = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("Switch, download from Hugging Face & view reliability stats")
+                            .font(.caption)
+                            .foregroundStyle(GodTermTheme.dim)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(GodTermTheme.faint)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("openLocalModelManagerButton")
+        .padding(14)
+        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
     }
 
     private func loopDepthCard(_ opts: Qwen4OptionsStatus) -> some View {

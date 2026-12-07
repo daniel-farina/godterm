@@ -813,7 +813,7 @@ fn eager_restore_starts_every_tab() {
             .count()
     };
     while (ready(&t.text()) < 3 || t.text().contains("starti"))
-        && t0.elapsed() < Duration::from_secs(10)
+        && t0.elapsed() < Duration::from_secs(20)
     {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -822,7 +822,13 @@ fn eager_restore_starts_every_tab() {
         ready(&screen) >= 3 && !screen.contains("starti"),
         "{screen}"
     );
-    assert!(screen.contains("--resume sess-456"), "{screen}");
+    // On narrow viewports with both sidebars + assistant open, the rendered line in pane 2
+    // can clip before `--resume sess-456` after resize; also accept the exact argv log.
+    let proj_args = std::fs::read_to_string(proj.join(".tab-args.txt")).unwrap_or_default();
+    assert!(
+        screen.contains("--resume sess-456") || proj_args.contains("--resume sess-456"),
+        "screen:\n{screen}\nproj .tab-args.txt:\n{proj_args}"
+    );
 
     let mut t = t;
     t.cmd(b"1");

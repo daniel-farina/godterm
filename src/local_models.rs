@@ -796,6 +796,17 @@ pub fn select_active_model(model_id: &str) -> Result<Value, String> {
                 .unwrap_or_default();
             entry.insert("trust_remote_code".into(), json!(true));
             entry.insert("is_default".into(), json!(true));
+            let low = trimmed.to_ascii_lowercase();
+            if low.contains("mtp") && !entry.contains_key("mtp_enabled") {
+                entry.insert("mtp_enabled".into(), json!(true));
+            }
+            if low.contains("qwen4") && !entry.contains_key("qwen4_ple_ssd_offload") {
+                let ram_gb = qwen4::detect_ram_gb(qwen4::current_platform());
+                entry.insert(
+                    "qwen4_ple_ssd_offload".into(),
+                    json!(ram_gb > 0 && ram_gb < 64),
+                );
+            }
             models_obj.insert(trimmed.to_string(), Value::Object(entry));
         }
         if let Some(parent) = mpath.parent() {
@@ -810,9 +821,18 @@ pub fn select_active_model(model_id: &str) -> Result<Value, String> {
     // Regenerate cross-OS launcher scripts (start-linux.sh / start-windows.ps1) with the selected model.
     let _ = qwen4::write_platform_scripts_for(&qwen4::qwen_root(), qwen4::DEFAULT_PORT, trimmed);
 
+    // Check if the running local server already exposes this model (if not, caller should reload it).
+    let needs_server_reload = if cfg!(test) {
+        false
+    } else {
+        let (running, server_map) = fetch_omlx_models_detail(&qwen4::base_url());
+        running && !server_map.contains_key(trimmed)
+    };
+
     append_history(trimmed, "selected");
     Ok(json!({
         "active_model": trimmed,
+        "needs_server_reload": needs_server_reload,
         "say": if qwen4::is_apple_silicon() {
             format!("Switched active local MLX model to {trimmed}.")
         } else {
@@ -2287,6 +2307,34 @@ mod tests {
         let snap = download_job_snapshot();
         assert!(snap.cancelled);
         assert!(!snap.running);
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn select_active_model_updates_prefs_and_returns_reload_hint() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = std::env::temp_dir().join(format!(
+            "godterm-lm-sel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&h);
+        std::fs::create_dir_all(&h).unwrap();
+        crate::config::testing::set_home(&h);
+
+        let res = select_active_model("Qwen4-35B-A3B-Uncensored-oQ4e-mtp").unwrap();
+        assert_eq!(res["active_model"], "Qwen4-35B-A3B-Uncensored-oQ4e-mtp");
+        assert!(res
+            .get("needs_server_reload")
+            .and_then(Value::as_bool)
+            .is_some());
+        assert_eq!(
+            qwen4::load_prefs().model.as_deref(),
+            Some("Qwen4-35B-A3B-Uncensored-oQ4e-mtp")
+        );
 
         let _ = std::fs::remove_dir_all(&h);
     }
