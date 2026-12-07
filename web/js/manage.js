@@ -5,7 +5,7 @@ import { openSheet, openMenu, closeSheet, sheetKind } from './sheet.js';
 import { panes } from './term.js';
 import { acctOf } from './state.js';
 import { ownQuestion, openTabChat } from './chat.js';
-import { emailOf, emailsOn, emailToggle } from './emails.js';
+import { emailOf, emailsOn, emailToggle, accountTitle, accountSub, tabAccountTitle } from './emails.js';
 import { avatarHtml, avatarsOn, setAvatarsOn, pickImage, HARNESS, HCOLOR, hbadge, hlogo, qwenPillHtml, qwenPillMeta } from './avatar.js';
 import { ebvAvailable, ebvShown, ebvOpen, toggleEbv, stopEbv } from './ebv.js';
 import { renderQwen4Panel, launchQwen4Tab, activeQwenHarness } from './qwen4.js';
@@ -88,8 +88,9 @@ function acctSelect(cur, filter) {
   for (const a of S.accounts) {
     if (filter && !filter(a)) continue;
     const left = a.effective_left_pct ?? a.five_hour_left_pct;
+    const subEm = accountSub(a);
     s.append(h('option', { value: a.account, disabled: a.available === false || a.logged_in === false, selected: a.account === cur },
-      `${a.label}${a.harness ? ' (' + a.harness + ')' : ''}${emailOf(a) ? ' · ' + emailOf(a) : ''}${left != null ? ' · ' + left + '% left' : ''}`));
+      `${accountTitle(a)}${a.harness ? ' (' + a.harness + ')' : ''}${subEm ? ' · ' + subEm : ''}${left != null ? ' · ' + left + '% left' : ''}`));
   }
   return s;
 }
@@ -289,7 +290,7 @@ function menu(id) {
       h('span.dot.' + (t.state || '')),
       h('span', {}, t.name),
       host.panel ? h('button.ib.sm.tp-x', { 'aria-label': 'Close the panel', title: 'Close the panel (the Tab button opens it again)', onclick: () => setPanel(false), html: icon('x') }) : null),
-    h('div.mm', {}, [t.account_label, short(t.folder, 28), t.model, t.state].filter(Boolean).join(' · ')));
+    h('div.mm', {}, [tabAccountTitle(t), short(t.folder, 28), t.model, t.state].filter(Boolean).join(' · ')));
 
   const quick = h('div.quick', {},
     h('button', { type: 'button', onclick: rename, title: 'Rename this tab', html: icon('edit') }, 'Rename'),
@@ -614,7 +615,7 @@ function renameSheet(t) {
 function moveNowSheet(t, to, why, onMoved = null) {
   const acct = S.accounts.find((a) => a.account === to);
   openSheet({ kind: 'confirm' }, h('div.sh-title', {}, h('span', {}, t.name + ' is busy')),
-    h('div.appr-q', {}, `Busy: ${why}. It moves to ${acct ? acct.label : 'the other account'} when they finish.`),
+    h('div.appr-q', {}, `Busy: ${why}. It moves to ${acct ? accountTitle(acct) : 'the other account'} when they finish.`),
     h('div.appr-btns', {}, h('button.btn.bad', { onclick: async () => {
       closeSheet();
       const r = await tool('move_now', { tab: t.id, to });
@@ -644,7 +645,8 @@ export async function moveTabWithUndo(tabId, targetAccount, { copy = false } = {
   if (!t || !dest) return false;
   if (!copy && t.account === targetAccount) return false;
   const fromAcct = t.account;
-  const fromLabel = t.account_label || (S.accounts || []).find((a) => a.account === fromAcct)?.label || 'previous account';
+  const fromLabel = tabAccountTitle(t) || accountTitle((S.accounts || []).find((a) => a.account === fromAcct)) || 'previous account';
+  const destLabel = accountTitle(dest) || dest.label;
   const fromH = harnessOf(fromAcct);
   const toH = dest.harness || 'claude';
   const cross = fromH !== toH;
@@ -654,8 +656,8 @@ export async function moveTabWithUndo(tabId, targetAccount, { copy = false } = {
     const movedId = resolveMovedTabId(t.id, r, targetAccount, tabName);
     const verb = copy ? 'Duplicated' : cross ? 'Handed off' : 'Moved';
     const msg = cross
-      ? `${verb} "${tabName}" → ${dest.label} (${providerLabel(toH)})`
-      : `${verb} "${tabName}" → ${dest.label}`;
+      ? `${verb} "${tabName}" → ${destLabel} (${providerLabel(toH)})`
+      : `${verb} "${tabName}" → ${destLabel}`;
     toast(msg, 'ok sticky', !copy && fromAcct != null ? {
       label: 'Undo',
       fn: async () => {
@@ -743,10 +745,11 @@ export async function moveTabToProvider(tabId, providerKey) {
     h('div.list', {}, ...candidates.map((a) => {
       const left = a.effective_left_pct ?? a.five_hour_left_pct;
       const hint = left != null ? `${left}% left` : a.login_state === 'cli' ? 'CLI' : '';
+      const subEm = accountSub(a);
       return h('button.li', {
         type: 'button',
         onclick: () => { closeSheet(); moveTabWithUndo(t.id, a.account); },
-      }, h('span.ll', {}, a.label, emailOf(a) ? h('span.ls', {}, emailOf(a)) : null), hint ? h('span.lh', {}, hint) : null);
+      }, h('span.ll', {}, accountTitle(a), subEm ? h('span.ls', {}, subEm) : null), hint ? h('span.lh', {}, hint) : null);
     })),
   );
 }
@@ -793,7 +796,7 @@ function dupSheet(t) {
       ? 'Clones conversation to an independent session'
       : 'Forks with conversation context into a new session';
   const curLeft = curAcct ? (curAcct.effective_left_pct ?? curAcct.five_hour_left_pct) : null;
-  const sameRow = li('dup', `Same account — ${curAcct?.label || t.account_label || 'Current'}`, {
+  const sameRow = li('dup', `Same account — ${accountTitle(curAcct) || t.account_label || 'Current'}`, {
     fn: goTo(t.account),
     sub: sameSub,
     hint: curLeft != null ? `Same account · ${curLeft}%` : 'Same account',
@@ -812,10 +815,10 @@ function dupSheet(t) {
     const p = a.harness || 'claude';
     const subParts = [
       cross ? `${providerLabel(p)} · context handoff` : (t.session_id ? 'native clone' : 'same folder'),
-      emailOf(a),
+      accountSub(a),
     ].filter(Boolean);
     const hint = left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
-    const row = li('dup', a.label, {
+    const row = li('dup', accountTitle(a), {
       fn: goTo(a.account),
       sub: subParts.join(' · '),
       hint,
@@ -852,7 +855,7 @@ function moveCopySheet(t) {
       const left = a.effective_left_pct ?? a.five_hour_left_pct;
       const usable = acctUsable(a);
       const hint = left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
-      return li('copyto', a.label, { fn: goTo(a.account), sub: emailOf(a), hint, off: usable ? '' : 'not available' });
+      return li('copyto', accountTitle(a), { fn: goTo(a.account), sub: accountSub(a), hint, off: usable ? '' : 'not available' });
     };
     const rows = S.accounts.filter((a) => a.account !== t.account && (a.harness || 'claude') === h0).map(renderAccountRow);
     const body = !t.session_id
@@ -882,7 +885,7 @@ function moveSheet(t, kind, headerExtra = null) {
     const left = a.effective_left_pct ?? a.five_hour_left_pct;
     const usable = acctUsable(a);
     const hint = left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
-    return li('move', a.label, { fn: goTo(a.account), sub: emailOf(a), hint, off: usable ? '' : 'not available' });
+    return li('move', accountTitle(a), { fn: goTo(a.account), sub: accountSub(a), hint, off: usable ? '' : 'not available' });
   };
 
   if (kind === 'copy') {
@@ -1002,7 +1005,7 @@ function modelSheet(t) {
   const models = Array.isArray(acct?.models) ? acct.models
     : (hs === 'grok' ? ['grok-4.7-build-fast', 'grok-4.7', 'grok-4.6'] : hs === 'claude' ? ['haiku', 'sonnet', 'opus', 'fable'] : []).map((m) => ({ arg: m, label: m }));
   if (!models.length) {
-    sub(t, 'Switch model', h('div.mnote', {}, `${t.account_label || hs} runs ${hs}: its model is chosen inside the CLI (its own /model), not by GodTerm.`));
+    sub(t, 'Switch model', h('div.mnote', {}, `${tabAccountTitle(t) || hs} runs ${hs}: its model is chosen inside the CLI (its own /model), not by GodTerm.`));
     return;
   }
   const inp = h('input', { type: 'text', placeholder: 'Or type a model name' });
@@ -1026,7 +1029,7 @@ function effortRow(t, hs) {
 const usageHint = (t) => {
   const a = acctOf(t.account);
   const left = a?.effective_left_pct ?? a?.five_hour_left_pct;
-  return [a?.label, left != null ? left + '% left' : ''].filter(Boolean).join(' · ');
+  return [accountTitle(a), left != null ? left + '% left' : ''].filter(Boolean).join(' · ');
 };
 
 function usageSheet(t) {
@@ -1035,7 +1038,7 @@ function usageSheet(t) {
     const left = a.effective_left_pct ?? a.five_hour_left_pct;
     const usable = acctUsable(a);
     const hint = !usable ? (a.logged_in === false ? 'logged out' : 'not available') : left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
-    return li('move', a.label, { fn: () => go('move', t, h0), sub: emailOf(a), hint, off: usable ? '' : 'not available', chev: true });
+    return li('move', accountTitle(a), { fn: () => go('move', t, h0), sub: accountSub(a), hint, off: usable ? '' : 'not available', chev: true });
   });
   const otherProviders = S.accounts.some((a) => a.account !== t.account && (a.harness || 'claude') !== h0 && acctUsable(a));
   sub(t, 'Usage', h('div.list', {}, usageCards((a) => a.account === t.account)),
@@ -1506,14 +1509,14 @@ export function newTabSheet(presetHarness = null, presetDir = null) {
         const fc = a.quota_forecast || null;
         const etaNote = fc?.eta_minutes != null && fc.eta_minutes > 0 && fc.eta_minutes <= 90 ? ` · ~${fc.eta_minutes}m left` : '';
         const recBadge = ok && a.recommended && list.filter(usable).length > 1 ? h('span.nt-rec', { title: `Best predicted headroom (score ${fc?.headroom_score ?? left ?? ''})` }, 'Best') : null;
-        const sub = (emailOf(a) || (a.logged_in === false ? 'Signed out' : a.available === false ? 'Out of quota' : 'Ready')) + etaNote;
+        const sub = (accountSub(a) || (a.logged_in === false || a.auth_expired ? 'Signed out' : a.available === false ? 'Out of quota' : 'Ready')) + etaNote;
         return h('div.nt-acard' + (on ? '.on' : '') + (!ok ? '.off' : ''), {
           role: ok ? 'button' : undefined,
           tabindex: ok ? 0 : -1,
           onclick: () => { if (!ok) return; selAcct = a.account; paintPicker(); },
           onkeydown: (e) => { if (ok && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selAcct = a.account; paintPicker(); } },
         },
-        h('div.nt-amain', {}, h('b', {}, a.label, recBadge), h('small', {}, sub)),
+        h('div.nt-amain', {}, h('b', {}, accountTitle(a), recBadge), h('small', {}, sub)),
         h('div.nt-art', {},
           !ok
             ? h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); openManageProviders(curProv); } }, a.logged_in === false ? 'Sign in' : 'Manage')
@@ -1664,8 +1667,8 @@ export function usageCards(only) {
       a.week_left_pct != null && { bucket: 'week', left_pct: a.week_left_pct }].filter(Boolean);
     cards.push(h('div.lrow.u-card', {},
       h('div.ct', {},
-        h('b.u-name', {}, h('span', { html: hbadge(a.harness || 'claude') }), a.label),
-        h('span.cs', {}, [emailOf(a), HARNESS[a.harness] || a.harness, `${a.tabs ?? 0} ${(a.tabs ?? 0) === 1 ? 'tab' : 'tabs'}`, a.assistant_runs_here && 'assistant', a.logged_in === false && 'logged out'].filter(Boolean).join(' · '))),
+        h('b.u-name', {}, h('span', { html: hbadge(a.harness || 'claude') }), accountTitle(a)),
+        h('span.cs', {}, [accountSub(a), HARNESS[a.harness] || a.harness, `${a.tabs ?? 0} ${(a.tabs ?? 0) === 1 ? 'tab' : 'tabs'}`, a.assistant_runs_here && 'assistant', (a.logged_in === false || a.auth_expired) && 'logged out'].filter(Boolean).join(' · '))),
       buckets.map((b) => {
         const pace = paceInfo(b);
         const left = Math.max(0, Math.min(100, b.left_pct ?? 0));
@@ -1693,7 +1696,7 @@ export function closedCards() {
 
 const BY = { web: 'from the web app', user: 'by you', assistant: 'by the assistant' };
 export function archivedCards() {
-  return (S.archived?.recent || []).map((a) => h('div.lrow', {}, h('div.ct', {}, h('b', {}, a.name), h('span.cs', {}, [a.account_label, a.archived && [a.archived, BY[a.by] || (a.by ? 'by ' + a.by : '')].filter(Boolean).join(' ')].filter(Boolean).join(' · '))),
+  return (S.archived?.recent || []).map((a) => h('div.lrow', {}, h('div.ct', {}, h('b', {}, a.name), h('span.cs', {}, [tabAccountTitle(a), a.archived && [a.archived, BY[a.by] || (a.by ? 'by ' + a.by : '')].filter(Boolean).join(' ')].filter(Boolean).join(' · '))),
     h('div.cs', {}, a.folder || ''),
     h('div.acts', {}, h('button.btn.sm', { onclick: () => run('restore_archived', { id: a.id }, 'Restoring') }, 'Restore'))));
 }

@@ -1,7 +1,7 @@
 import { $, h, on, emit, icon, pctClass, isDesk, tcOf, tcStyle, words } from './util.js';
 import { S, tabById, acctOf } from './state.js';
 import { panes } from './term.js';
-import { emailOf } from './emails.js';
+import { emailOf, accountSub, tabAccountTitle } from './emails.js';
 import { openMenu, closeSheet } from './sheet.js';
 import { waitWords } from './asks.js';
 import { hlogo } from './avatar.js';
@@ -30,16 +30,17 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 function usage(t) {
   const a = acctOf(t.account);
-  const label = t.account_label || a?.label || 'account';
+  const label = tabAccountTitle(t) || 'account';
   if (!a) return item('usage', '', label, h('span.sb-v', {}, label));
   const left = a.effective_left_pct ?? a.five_hour_left_pct;
+  const expired = !!(t.auth_expired || a.auth_expired || a.login_state === 'expired' || a.login_state === 'logged_out' || a.logged_in === false);
   const buckets = (a.buckets?.length ? a.buckets : [{ bucket: '5 hour', left_pct: a.five_hour_left_pct }, { bucket: 'week', left_pct: a.week_left_pct }])
     .filter((b) => b.left_pct != null).map((b) => `${b.bucket} ${b.left_pct}% left`);
-  const tip = [label, emailOf(a), ...buckets, a.logged_in === false && 'logged out', a.usage_error && !(a.logged_in === false && /logged/i.test(a.usage_error)) && words(a.usage_error)].filter(Boolean).join(' · ');
-  const cls = a.logged_in === false ? 'warn' : pctClass(left) === 'out' ? 'bad' : pctClass(left) === 'lo' ? 'warn' : '';
+  const tip = [label, accountSub(a), ...buckets, expired && (t.auth_message || 'signed out — click to re-login'), a.usage_error && !expired && words(a.usage_error)].filter(Boolean).join(' · ');
+  const cls = expired ? 'warn' : pctClass(left) === 'out' ? 'bad' : pctClass(left) === 'lo' ? 'warn' : '';
   return item('usage', cls, tip, h('span.sb-v', {}, label),
-    left != null ? h('span.sb-meter', { html: `<i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i>` }) : null,
-    left != null ? h('span.sb-d', {}, left + '% left') : a.logged_in === false ? h('span.sb-d', {}, 'logged out') : null);
+    !expired && left != null ? h('span.sb-meter', { html: `<i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i>` }) : null,
+    expired ? h('span.sb-d', {}, 'sign in') : left != null ? h('span.sb-d', {}, left + '% left') : null);
 }
 
 function model(t) {
@@ -196,7 +197,7 @@ function paint() {
     clearInterval(qwenPollTimer);
     qwenPollTimer = null;
   }
-  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.auto_compact_pct, qOpts?.restart_needed, qAct?.phase, qAct?.prefill_done, qAct?.throttled, qAct?.memory_pressure, qAct?.memory_gb]);
+  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, a?.login_state, a?.auth_expired, a?.is_default_label, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.auto_compact_pct, qOpts?.restart_needed, qAct?.phase, qAct?.prefill_done, qAct?.throttled, qAct?.memory_pressure, qAct?.memory_gb]);
   if (s === sig) return;
   sig = s;
   const items = [color(t), usage(t), model(t), qwenOpts(t, a), browser(t), loops(t), git(t)].filter(Boolean);

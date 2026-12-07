@@ -7,6 +7,9 @@ struct SettingsView: View {
     @AppStorage("godterm.haptics") private var hapticsEnabled = true
     @AppStorage("godterm.autoReconnect") private var autoReconnect = true
     @State private var showQwenSheet = false
+    @State private var reloginAccountNumber: Int? = nil
+    @State private var editingAccount: GodTermAccount? = nil
+    @State private var nicknameDraft: String = ""
 
     var body: some View {
         NavigationStack {
@@ -70,24 +73,25 @@ struct SettingsView: View {
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
-                                            Text(acc.label)
+                                            Text(acc.displayTitle)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(GodTermTheme.fg)
-                                            if !acc.loggedIn {
-                                                Text("Signed Out")
+                                                .lineLimit(1)
+                                            if acc.isAuthExpired {
+                                                Text("Sign in needed")
                                                     .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(GodTermTheme.coral)
+                                                    .foregroundStyle(GodTermTheme.sand)
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 1)
-                                                    .background(GodTermTheme.coral.opacity(0.14), in: Capsule())
+                                                    .background(GodTermTheme.sand.opacity(0.16), in: Capsule())
                                             }
                                         }
                                         HStack(spacing: 6) {
                                             Text(GodTermTheme.harnessDisplayName(acc.harness))
                                                 .font(.caption2.weight(.medium))
                                                 .foregroundStyle(GodTermTheme.harnessColor(acc.harness))
-                                            if !acc.email.isEmpty {
-                                                Text("· \(acc.email)")
+                                            if let sub = acc.displaySubtitle {
+                                                Text("· \(sub)")
                                                     .font(.caption2)
                                                     .foregroundStyle(GodTermTheme.dim)
                                                     .lineLimit(1)
@@ -95,9 +99,38 @@ struct SettingsView: View {
                                         }
                                     }
                                     Spacer()
-                                    Text("\(acc.tabsCount) \(acc.tabsCount == 1 ? "tab" : "tabs")")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(GodTermTheme.faint)
+                                    if acc.isAuthExpired {
+                                        Button {
+                                            Haptics.medium()
+                                            reloginAccountNumber = acc.accountNumber
+                                        } label: {
+                                            Text("Re-login")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(Color.black)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(GodTermTheme.sand, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("settingsReloginButton_\(acc.accountNumber)")
+                                    } else {
+                                        Text("\(acc.tabsCount) \(acc.tabsCount == 1 ? "tab" : "tabs")")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(GodTermTheme.faint)
+                                    }
+                                    Button {
+                                        Haptics.light()
+                                        editingAccount = acc
+                                        nicknameDraft = acc.customNickname ?? ""
+                                    } label: {
+                                        Image(systemName: "pencil")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.dim)
+                                            .frame(width: 26, height: 26)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Edit Nickname for \(acc.displayTitle)")
+                                    .accessibilityIdentifier("settingsEditNickname_\(acc.accountNumber)")
                                 }
 
                                 if let p5 = acc.pct5hLeft {
@@ -202,6 +235,36 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .sheet(isPresented: $showQwenSheet) {
                 Qwen4OptionsSheet()
+            }
+            .sheet(isPresented: Binding(
+                get: { reloginAccountNumber != nil },
+                set: { if !$0 { reloginAccountNumber = nil } }
+            )) {
+                if let accNum = reloginAccountNumber {
+                    ReloginAccountSheet(accountNumber: accNum)
+                }
+            }
+            .alert("Nickname (optional)", isPresented: Binding(
+                get: { editingAccount != nil },
+                set: { if !$0 { editingAccount = nil } }
+            )) {
+                TextField("Optional — uses email", text: $nicknameDraft)
+                Button("Save") {
+                    if let acc = editingAccount {
+                        let draft = nicknameDraft
+                        Task { _ = await client.renameAccount(accountNumber: acc.accountNumber, nickname: draft) }
+                    }
+                    editingAccount = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    editingAccount = nil
+                }
+            } message: {
+                if let email = editingAccount?.nonEmptyEmail {
+                    Text("Leave blank to display \(email) directly.")
+                } else {
+                    Text("Give this account an optional short nickname.")
+                }
             }
             .task {
                 await client.fetchQwen4Options()

@@ -2041,6 +2041,7 @@ fn run_install_pipeline(
         }
 
         // Step 3: Ensure Qwen4-35B-A3B-oQ6e-mtp model weights
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut model = detect_model(&home, &app_home);
         let target_model_dir = root.join("models").join(DEFAULT_MODEL_ID);
         let omlx_dir = omlx_model_dirs(&home)
@@ -2071,7 +2072,10 @@ fn run_install_pipeline(
                 dl,
                 &format!("download {DEFAULT_HF_REPO} (~48.7 GB)"),
             )?;
-            model = detect_model(&home, &app_home);
+            #[cfg(unix)]
+            {
+                model = detect_model(&home, &app_home);
+            }
         } else {
             log_setup(
                 "model",

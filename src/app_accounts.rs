@@ -54,7 +54,7 @@ impl Flow {
         matches!(self.stage, Stage::Done(_) | Stage::Failed(_))
     }
 
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         let (stage, note) = match &self.stage {
             Stage::Starting => ("starting", None),
             Stage::SignIn => ("sign_in", None),
@@ -135,9 +135,124 @@ impl App {
         Ok(a)
     }
 
-    fn acct_flow(&self, a: usize) -> Option<&Flow> {
+    pub(crate) fn acct_flow(&self, a: usize) -> Option<&Flow> {
         let name = &self.cfg.accounts.get(a)?.name;
         self.acct.flows.iter().rev().find(|f| &f.name == name)
+    }
+
+    pub fn tab_screen_auth_expired(&self, s: usize, t: usize) -> Option<&'static str> {
+        let tab = self.panes.get(s)?.tabs.get(t)?;
+        if tab.kind == LaunchKind::Login || tab.suspended {
+            return None;
+        }
+        if tab
+            .auth_cleared_at
+            .is_some_and(|cleared| tab.last_output_at() <= cleared)
+        {
+            return None;
+        }
+        let screen = tab.screen_text();
+        if screen.trim().is_empty() {
+            return None;
+        }
+        let tail = screen_tail_lines(&screen, 24);
+        detect_auth_expired_text(&tail)
+    }
+
+    pub fn tab_auth_expired(&self, s: usize, t: usize) -> Option<String> {
+        let slot = self.panes.get(s)?;
+        if let Some(msg) = self.tab_screen_auth_expired(s, t) {
+            return Some(msg.to_string());
+        }
+        let a = slot.account?;
+        let st = self.accounts.get(a)?;
+        match login_state(st) {
+            "expired" => Some(format!(
+                "{} session expired · Please sign in again",
+                self.cfg.accounts[a].harness().label()
+            )),
+            "logged_out" => Some(format!(
+                "{} is signed out · Please sign in",
+                self.cfg.accounts[a].harness().label()
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn account_auth_expired(&self, a: usize) -> bool {
+        let Some(st) = self.accounts.get(a) else {
+            return false;
+        };
+        if matches!(login_state(st), "expired" | "logged_out") {
+            return true;
+        }
+        for (s, slot) in self.panes.iter().enumerate() {
+            if slot.account != Some(a) {
+                continue;
+            }
+            for t in 0..slot.tabs.len() {
+                if self.tab_screen_auth_expired(s, t).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn clear_account_auth_expired(&mut self, a: usize) {
+        let now = Instant::now();
+        for slot in &mut self.panes {
+            if slot.account == Some(a) {
+                for tab in &mut slot.tabs {
+                    tab.auth_cleared_at = Some(now);
+                }
+            }
+        }
+        if let Some(st) = self.accounts.get_mut(a) {
+            if st.login.logged_in()
+                && matches!(
+                    st.usage_err,
+                    Some(
+                        crate::usage::UsageError::Unauthorized
+                            | crate::usage::UsageError::NotLoggedIn
+                    )
+                )
+            {
+                st.usage_err = None;
+            }
+        }
+        self.web_changed();
+    }
+
+    pub(crate) fn default_account_label(&self, harness: &str) -> String {
+        let h = crate::harness::Harness::of(harness);
+        let existing = self
+            .cfg
+            .accounts
+            .iter()
+            .filter(|a| !self.acct.removed.contains(&a.name) && a.harness() == h)
+            .count();
+        match h {
+            crate::harness::Harness::Claude => {
+                format!("Account {}", self.cfg.accounts.len() + 1)
+            }
+            _ => {
+                let base = match h {
+                    crate::harness::Harness::Grok => "Grok",
+                    crate::harness::Harness::Codex => "Codex",
+                    crate::harness::Harness::Cursor => "Cursor",
+                    crate::harness::Harness::Antigravity => "Antigravity",
+                    crate::harness::Harness::OpenCode => "OpenCode",
+                    crate::harness::Harness::Qwen => "Qwen4",
+                    crate::harness::Harness::Claude => "Account",
+                };
+                if existing == 0 {
+                    base.to_string()
+                } else {
+                    format!("{base} {}", existing + 1)
+                }
+            }
+        }
     }
 
     fn token_meta(&mut self, name: &str) -> Option<Meta> {
@@ -284,12 +399,14 @@ impl App {
                 "account": a + 1,
                 "name": c.name,
                 "label": c.display(),
+                "is_default_label": is_default_label(&c.label),
                 "harness": h.name(),
                 "harness_label": h.label(),
                 "qwen_harness": (h == crate::harness::Harness::Qwen).then(|| c.qwen_harness().id()),
                 "color": hex(crate::theme::parse_color(&c.color)),
                 "color_name": c.color,
                 "state": state,
+                "auth_expired": self.account_auth_expired(a),
                 "email": email,
                 "plan": plan,
                 "org": org,
@@ -382,6 +499,7 @@ impl App {
             "login" => {
                 let a = self.acct_index(v)?;
                 let uid = self.acct_start_login(a, false)?;
+                self.web_changed();
                 Ok(json!({"tab": uid}))
             }
             "code" => self.acct_code(v),
@@ -443,19 +561,26 @@ impl App {
                     }
                 }
                 self.acct.flows.retain(|f| f.name != name);
+                self.web_changed();
                 Ok(json!({"said": "Stopped"}))
             }
             "add" => self.acct_add(v),
             "rename" => {
                 let a = self.acct_index(v)?;
                 let label = v["label"].as_str().unwrap_or("").trim().to_string();
-                if label.is_empty() || label.chars().count() > 40 {
-                    return Err("a name of 1 to 40 characters".into());
+                if label.chars().count() > 40 {
+                    return Err("a name of up to 40 characters".into());
                 }
                 let name = self.cfg.accounts[a].name.clone();
                 set_account_field(&name, "label", toml_edit::value(label.clone()))?;
                 self.reload_config_now();
-                Ok(json!({"said": format!("Renamed to {label}")}))
+                self.web_changed();
+                let said = if label.is_empty() {
+                    "Cleared custom nickname".to_string()
+                } else {
+                    format!("Renamed to {label}")
+                };
+                Ok(json!({"said": said}))
             }
             "color" => {
                 let a = self.acct_index(v)?;
@@ -747,18 +872,24 @@ impl App {
         crate::log::info(&format!(
             "accounts: a login code was typed for {name} (not logged)"
         ));
+        self.web_changed();
         Ok(json!({}))
     }
 
     fn acct_add(&mut self, v: &Value) -> Result<Value, String> {
-        let label = v["label"].as_str().unwrap_or("").trim().to_string();
-        if label.is_empty() || label.chars().count() > 40 {
+        let raw_label = v["label"].as_str().unwrap_or("").trim().to_string();
+        if raw_label.chars().count() > 40 {
             return Err("give the account a name (up to 40 characters)".into());
         }
         let harness = v["harness"].as_str().unwrap_or("claude");
         if !crate::harness::NAMES.contains(&harness) {
             return Err("unknown agent".into());
         }
+        let label = if raw_label.is_empty() {
+            self.default_account_label(harness)
+        } else {
+            raw_label
+        };
         let deps = self.deps();
         if let Some(d) = deps.iter().find(|d| d.id == harness && !d.status.ok()) {
             return Err(format!(
@@ -942,7 +1073,9 @@ impl App {
         }
         self.acct.last_tick = Some(Instant::now());
         let mut flows = std::mem::take(&mut self.acct.flows);
+        let before_flows: Vec<Value> = flows.iter().map(Flow::json).collect();
         let mut refresh = vec![];
+        let mut cleared_auth = vec![];
         for f in &mut flows {
             if f.done() {
                 continue;
@@ -1026,6 +1159,7 @@ impl App {
                         if f.enter_after_done {
                             self.panes[s].tabs[t].write(b"\r");
                         }
+                        cleared_auth.push(a);
                         refresh.push(a);
                         continue;
                     }
@@ -1065,7 +1199,20 @@ impl App {
         });
 
         flows.append(&mut self.acct.flows);
+        let after_flows: Vec<Value> = flows.iter().map(Flow::json).collect();
+        let flows_changed = before_flows != after_flows;
         self.acct.flows = flows;
+
+        if !cleared_auth.is_empty() {
+            cleared_auth.sort_unstable();
+            cleared_auth.dedup();
+            for a in cleared_auth {
+                self.clear_account_auth_expired(a);
+            }
+        }
+        if flows_changed {
+            self.web_changed();
+        }
 
         if !refresh.is_empty()
             && self
@@ -1144,6 +1291,104 @@ pub fn login_state(st: &crate::app::AccountState) -> &'static str {
     } else {
         "logged_in"
     }
+}
+
+pub fn screen_tail_lines(screen: &str, max_lines: usize) -> String {
+    let mut lines: Vec<&str> = screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+/// Detect Claude / CLI logout or session-expiry output in recent terminal or preview text.
+pub fn detect_auth_expired_text(text: &str) -> Option<&'static str> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let low = text.to_lowercase();
+    if low.contains("login reached its time limit") {
+        return Some("Login reached its time limit · Please run /login");
+    }
+    if low.contains("oauth token has expired") {
+        return Some("OAuth token has expired · Please run /login");
+    }
+    if low.contains("token has expired") {
+        return Some("Token has expired · Please run /login");
+    }
+    if low.contains("invalid bearer token") {
+        return Some("Invalid bearer token · Please run /login");
+    }
+    if low.contains("invalid authentication credentials") {
+        return Some("Invalid authentication credentials · Please run /login");
+    }
+    if low.contains("authentication_error") {
+        return Some("Authentication error · Please run /login");
+    }
+    if low.contains("please run /login") {
+        return Some("Please run /login to sign in again");
+    }
+    if low.contains("not logged in")
+        && (low.contains("/login")
+            || low.contains("please log in")
+            || low.contains("please sign in")
+            || low.contains("claude login")
+            || low.contains("claude auth")
+            || low.contains("to claude")
+            || low.contains("login required")
+            || low.contains("authenticate"))
+    {
+        return Some("Not logged in · Please run /login");
+    }
+    if low.contains("session expired")
+        && (low.contains("login") || low.contains("log in") || low.contains("sign in"))
+    {
+        return Some("Session expired · Please run /login");
+    }
+    None
+}
+
+/// Returns true when an account label is empty or matches an auto-generated default
+/// (e.g. "Account 1", "Claude 2", "Main", "Codex", "Antigravity 1", "account-1").
+pub fn is_default_label(label: &str) -> bool {
+    let t = label.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "account",
+        "main",
+        "claude",
+        "codex",
+        "grok",
+        "cursor",
+        "antigravity",
+        "opencode",
+        "qwen",
+        "qwen4",
+    ];
+    for &p in PREFIXES {
+        if let Some(rest) = t.strip_prefix(p) {
+            let rest = rest.trim_start();
+            if rest.is_empty() {
+                return true;
+            }
+            let rest = rest
+                .strip_prefix('-')
+                .or_else(|| rest.strip_prefix('_'))
+                .or_else(|| rest.strip_prefix('#'))
+                .unwrap_or(rest)
+                .trim_start();
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn set_account_field(name: &str, key: &str, value: toml_edit::Item) -> Result<(), String> {

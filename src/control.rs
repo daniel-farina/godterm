@@ -70,6 +70,19 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "tab_images",
+        description: "All local images shared in a tab's full session history (both user uploads/screenshots and agent-generated images), deduplicated chronologically with counts and authenticated preview URLs. sender filters to \"all\" (default), \"user\", or \"agent\".",
+        schema: || {
+            props(
+                json!({
+                    "tab": tab_prop(),
+                    "sender": {"type": "string", "enum": ["all", "user", "agent"]}
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
         name: "work_status",
         description: "Everything being worked on, in one cheap call (no quota): every tab grouped needs_you, working, finished (the last 30 minutes) and idle, each with what it is doing now (last_line and the tool it is in, from its transcript; screen_line for a CLI without one), what it needs from the user (needs), its background work (working_through: subagents with names and ages; background_shells), minutes_since_activity, and its jobs and loops. A tab at its prompt with subagents running is working, never idle. The first call for any status question (\"what's going on\", \"what's being worked on\", \"status\", \"what else\", \"how about X\"); never answer those from memory. since \"last\" marks what changed since your previous call (changed, was); since 10 marks the tabs active in the last 10 minutes; tab narrows it to one tab or a list.",
         schema: || {
@@ -2530,6 +2543,7 @@ impl App {
     pub(crate) fn tab_json(&self, s: usize, t: usize) -> Value {
         let slot = &self.panes[s];
         let tab = &slot.tabs[t];
+        let auth_message = self.tab_auth_expired(s, t);
         let mut v = json!({
             "id": tab_id(tab.uid),
             "account": slot.account.map(|a| a + 1),
@@ -2540,6 +2554,8 @@ impl App {
             "name": tab.name(),
             "folder": crate::config::tilde(&tab.cwd),
             "state": self.state_word(s, t),
+            "auth_expired": auth_message.is_some(),
+            "auth_message": auth_message,
         });
 
         if let Some(g) = self.git_line(&tab.cwd) {
@@ -3855,6 +3871,7 @@ impl App {
                 tool,
                 "read_tab"
                     | "recent_turns"
+                    | "tab_images"
                     | "read_file"
                     | "list_dir"
                     | "session_detail"
@@ -4119,6 +4136,64 @@ impl App {
                     .collect();
                 ok(json!({"tab": id, "state": self.state_word(sl, t), "turns": turns}))
             }
+            "tab_images" => {
+                let (sl, t) = self.one_tab(args)?;
+                let tab_roots: Vec<PathBuf> = self
+                    .all_tabs()
+                    .into_iter()
+                    .map(|(ps, pt)| self.panes[ps].tabs[pt].cwd.clone())
+                    .collect();
+                crate::chat_images::register_tab_roots(tab_roots.iter().cloned());
+                let tab = &self.panes[sl].tabs[t];
+                let id = tab_id(tab.uid);
+                let harness = self.panes[sl]
+                    .account
+                    .map(|a| self.cfg.accounts[a].harness())
+                    .unwrap_or(crate::harness::Harness::Claude);
+                let path = self.transcript_path(sl, t).or_else(|| {
+                    let a = self.panes[sl].account?;
+                    let sid = tab.session_id.as_deref()?;
+                    let cdir = self.cfg.accounts[a].config_dir();
+                    crate::handoff::source_transcript(harness, &cdir, &tab.cwd, sid)
+                });
+                let is_opencode_backed = harness == crate::harness::Harness::OpenCode
+                    || (harness == crate::harness::Harness::Qwen
+                        && tab.qwen_harness == Some(crate::qwen4::QwenHarness::OpenCode));
+                let opencode_turns = if path.is_none() && is_opencode_backed {
+                    let cdir = self.panes[sl]
+                        .account
+                        .map(|a| self.cfg.accounts[a].config_dir())
+                        .unwrap_or_else(crate::config::home_dir);
+                    crate::handoff::find_opencode_db(&cdir).map(|db| {
+                        crate::handoff::read_opencode_rich(
+                            &db,
+                            tab.session_id.as_deref(),
+                            Some(&tab.cwd),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let queued_prompts: Vec<String> = self
+                    .deliveries
+                    .iter()
+                    .filter(|d| d.uid == tab.uid && matches!(d.stage, Stage::Queued))
+                    .map(|d| d.text.clone())
+                    .collect();
+                let screen_text = tab.screen_text();
+                let sender_filter = s("sender");
+                let res = crate::chat_images::collect_tab_images(
+                    &id,
+                    harness,
+                    path.as_deref(),
+                    opencode_turns.as_deref(),
+                    &queued_prompts,
+                    Some(&screen_text),
+                    &tab_roots,
+                    sender_filter.as_deref(),
+                );
+                ok(serde_json::to_value(res).unwrap_or_else(|_| json!({"tab": id, "total": 0, "user_count": 0, "agent_count": 0, "images": []})))
+            }
             "update_info" => ok(self.update_info_json()),
             "restart_to_update" => {
                 let snap = self.update.snapshot();
@@ -4263,6 +4338,12 @@ impl App {
                             next_offset: offset,
                         }
                     };
+                    let tab_roots: Vec<PathBuf> = self
+                        .all_tabs()
+                        .into_iter()
+                        .map(|(ps, pt)| self.panes[ps].tabs[pt].cwd.clone())
+                        .collect();
+                    crate::chat_images::register_tab_roots(tab_roots.iter().cloned());
                     let turns: Vec<Value> = page
                         .turns
                         .into_iter()
@@ -4277,13 +4358,27 @@ impl App {
                                     })
                                 })
                                 .collect();
-                            json!({
+                            let user_images =
+                                crate::chat_images::inline_images_for_text(&rt.user, &tab_roots);
+                            let assistant_images = rt
+                                .assistant
+                                .as_deref()
+                                .map(|a| crate::chat_images::inline_images_for_text(a, &tab_roots))
+                                .unwrap_or_default();
+                            let mut obj = json!({
                                 "user": rt.user,
                                 "assistant": rt.assistant,
                                 "thinking": rt.thinking,
                                 "tools": rt.tools,
                                 "tool_calls": tool_calls,
-                            })
+                            });
+                            if !user_images.is_empty() {
+                                obj["user_images"] = Value::Array(user_images);
+                            }
+                            if !assistant_images.is_empty() {
+                                obj["assistant_images"] = Value::Array(assistant_images);
+                            }
+                            obj
                         })
                         .collect();
                     let screen_raw = tab
@@ -6854,9 +6949,12 @@ impl App {
             "accounts": (0..self.cfg.accounts.len()).map(|a| json!({
                 "account": a + 1,
                 "label": self.cfg.accounts[a].display(),
+                "is_default_label": crate::app_accounts::is_default_label(&self.cfg.accounts[a].label),
                 "logged_in": self.accounts[a].login.logged_in(),
 
                 "login_state": crate::app_accounts::login_state(&self.accounts[a]),
+                "auth_expired": self.account_auth_expired(a),
+                "auth_flow": self.acct_flow(a).map(crate::app_accounts::Flow::json),
                 "five_hour_left_pct": self.accounts[a].five_hour_left().map(|x| x.round()),
                 "five_hour_reset_passed": self.accounts[a].five_hour_reset_passed(),
                 "week_left_pct": self.week_left(a).map(|x| x.round()),
@@ -7408,6 +7506,7 @@ pub const READ_ONLY: &[&str] = &[
     "setup_status",
     "read_tab",
     "recent_turns",
+    "tab_images",
     "list_dir",
     "read_file",
     "sessions",

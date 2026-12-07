@@ -7,7 +7,7 @@ import { toggleShell, shellShown, shellRunning } from './shell.js';
 import { initTabs, setTabActions, setTabArchive, tabOrder, renderTabs } from './tabs.js';
 import { initKeybar } from './keybar.js';
 import { paintAvatar } from './avatar.js';
-import { privacyMenuBtn } from './emails.js';
+import { privacyMenuBtn, tabAccountTitle } from './emails.js';
 import { initPalette, openPalette } from './palette.js';
 import { initChat, setChat, chatOpen, approvalsSheet } from './chat.js';
 import { waitWords, needsOk } from './asks.js';
@@ -394,8 +394,9 @@ function title() {
   paintAvatar($('#t-av'), t, 'md');
   tcPaint($('#t-tc'), t);
   const st = t && (waitWords(t) || t.state);
-  $('#t-sub').textContent = t ? (isDesk() ? [t.account_label, t.model, st, t.route && 'via ' + t.route.name] : [needsOk(t) && st, t.route && 'via ' + t.route.name, t.account_label, t.model, !needsOk(t) && st]).filter(Boolean).join(' · ') : `${S.tabs.length} tabs`;
-  $('#title').title = t ? [t.name, t.account_label, t.model, t.state, t.folder].filter(Boolean).join(' · ') : '';
+  const acct = t && tabAccountTitle(t);
+  $('#t-sub').textContent = t ? (isDesk() ? [acct, t.model, st, t.route && 'via ' + t.route.name] : [needsOk(t) && st, t.route && 'via ' + t.route.name, acct, t.model, !needsOk(t) && st]).filter(Boolean).join(' · ') : `${S.tabs.length} tabs`;
+  $('#title').title = t ? [t.name, acct, t.model, t.state, t.folder].filter(Boolean).join(' · ') : '';
   document.title = t ? `${t.name} · GodTerm` : 'GodTerm';
   const sb = $('#b-share');
   if (sb) { paintSharingBtn(sb, isDesk() ? null : sharingOf(t)); sb.onclick = () => p?.id && sharingSheet(p.id); }

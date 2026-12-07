@@ -71,7 +71,9 @@ struct RootView: View {
                 client.pendingOpenQwenOptions = true
             }
 
-            if args.contains("-demo") {
+            if args.contains("-demo-auth-expired") {
+                client.startDemoAuthExpiredMode()
+            } else if args.contains("-demo") {
                 client.startDemoMode()
             } else if let idx = args.firstIndex(of: "-connect"),
                       idx + 1 < args.count,

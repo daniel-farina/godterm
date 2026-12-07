@@ -311,6 +311,8 @@ pub struct Pane {
     pub web_sizer: Option<String>,
 
     pub secret: Option<Arc<Mutex<crate::acct_tokens::Scrub>>>,
+
+    pub auth_cleared_at: Option<Instant>,
 }
 
 pub const SECRET_COLS: u16 = 320;
@@ -350,6 +352,7 @@ impl Pane {
             web_size: None,
             web_sizer: None,
             secret: None,
+            auth_cleared_at: None,
             parser,
             state: PaneState::Idle,
             kind: LaunchKind::Normal,

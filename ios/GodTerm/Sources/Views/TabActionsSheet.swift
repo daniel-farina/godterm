@@ -9,11 +9,13 @@ struct TabActionsSheet: View {
     let tabId: String
     var onOpenTab: ((String) -> Void)? = nil
     var onTabRemoved: (() -> Void)? = nil
+    var onSwitchToTerminal: (() -> Void)? = nil
 
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
     @State private var showDuplicateSheet = false
     @State private var showMoveSheet = false
+    @State private var showReloginSheet = false
     @State private var showReloadConfirm = false
     @State private var showForceArchiveAlert = false
     @State private var forceArchiveReason = ""
@@ -111,6 +113,19 @@ struct TabActionsSheet: View {
                             }
                         }
                     }
+                    .sheet(isPresented: $showReloginSheet) {
+                        let accNum = tab.accountNumber ?? tab.sameAccount(in: client.accounts)?.accountNumber ?? 1
+                        ReloginAccountSheet(
+                            accountNumber: accNum,
+                            tab: tab,
+                            onSwitchToTerminal: {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                    onSwitchToTerminal?()
+                                }
+                            }
+                        )
+                    }
                 } else {
                     ContentUnavailableView(
                         "Tab Closed",
@@ -168,7 +183,7 @@ struct TabActionsSheet: View {
                             .foregroundStyle(GodTermTheme.sand)
                     }
                 }
-                Text([tab.accountLabel, tab.folder].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([tab.displayAccountName(using: client.accounts), tab.folder].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(GodTermTheme.dim)
                     .lineLimit(1)
@@ -268,12 +283,35 @@ struct TabActionsSheet: View {
 
     private func sessionSection(_ tab: GodTermTab) -> some View {
         let otherCount = tab.otherUsableAccounts(from: client.accounts).count
+        let authStatus = client.isAuthExpired(for: tab)
+        let showRelogin = authStatus.expired || ["claude", "grok"].contains(tab.harness.lowercased())
+        let displayAccount = tab.displayAccountName(using: client.accounts)
+
         return actionGroup(title: "Session") {
+            if showRelogin {
+                actionRow(
+                    icon: "person.badge.key.fill",
+                    iconColor: authStatus.expired ? GodTermTheme.sand : GodTermTheme.slate,
+                    title: "Re-login Account",
+                    titleColor: authStatus.expired ? GodTermTheme.sand : GodTermTheme.fg,
+                    subtitle: authStatus.expired
+                        ? authStatus.message
+                        : "Refresh sign-in for \(displayAccount)",
+                    trailing: "chevron",
+                    id: "tabActionReloginRow"
+                ) {
+                    Haptics.light()
+                    showReloginSheet = true
+                }
+
+                Divider().overlay(GodTermTheme.borderSubtle).padding(.leading, 44)
+            }
+
             actionRow(
                 icon: "doc.on.doc",
                 iconColor: GodTermTheme.sage,
                 title: "Duplicate Session",
-                subtitle: "Copy on \(tab.accountLabel) or another account",
+                subtitle: "Copy on \(displayAccount) or another account",
                 trailing: "chevron",
                 id: "tabActionDuplicateRow"
             ) {
@@ -633,7 +671,7 @@ struct DuplicateTabSheet: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(GodTermTheme.fg)
                     .lineLimit(1)
-                Text("\(tab.accountLabel) · \(tab.folder)")
+                Text("\(tab.displayAccountName(using: client.accounts)) · \(tab.folder)")
                     .font(.caption2)
                     .foregroundStyle(GodTermTheme.dim)
                     .lineLimit(1)
@@ -693,12 +731,15 @@ struct DuplicateTabSheet: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("Same account (\(tab.accountLabel))")
+                            Text("Same account (\(tab.displayAccountName(using: client.accounts)))")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(GodTermTheme.fg)
                                 .lineLimit(1)
                         }
-                        Text("\(GodTermTheme.harnessDisplayName(tab.harness)) · Keep on current account")
+                        let sameSubtitle = [currentAccount?.displaySubtitle, GodTermTheme.harnessDisplayName(tab.harness), "Keep on current account"]
+                            .compactMap { $0 }
+                            .joined(separator: " · ")
+                        Text(sameSubtitle)
                             .font(.caption2)
                             .foregroundStyle(GodTermTheme.dim)
                             .lineLimit(1)
@@ -829,7 +870,7 @@ struct MoveTabSheet: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(GodTermTheme.fg)
                                 .lineLimit(1)
-                            Text("Currently on \(tab.accountLabel) · \(GodTermTheme.harnessDisplayName(tab.harness))")
+                            Text("Currently on \(tab.displayAccountName(using: client.accounts)) · \(GodTermTheme.harnessDisplayName(tab.harness))")
                                 .font(.caption2)
                                 .foregroundStyle(GodTermTheme.dim)
                                 .lineLimit(1)
@@ -972,7 +1013,7 @@ private struct AccountPickerRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(account.label)
+                        Text(account.displayTitle)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(GodTermTheme.fg)
                             .lineLimit(1)
@@ -985,7 +1026,10 @@ private struct AccountPickerRow: View {
                                 .background(GodTermTheme.sage.opacity(0.16), in: Capsule())
                         }
                     }
-                    Text(subtitleOverride ?? GodTermTheme.harnessDisplayName(account.harness))
+                    let rowSubtitle = [account.displaySubtitle, subtitleOverride ?? GodTermTheme.harnessDisplayName(account.harness)]
+                        .compactMap { $0 }
+                        .joined(separator: " · ")
+                    Text(rowSubtitle)
                         .font(.caption2)
                         .foregroundStyle(GodTermTheme.dim)
                         .lineLimit(1)

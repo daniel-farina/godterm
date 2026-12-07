@@ -223,4 +223,54 @@ final class GodTermUITests: XCTestCase {
         XCTAssertTrue(app.buttons["moveAccount_2"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["moveConfirmButton"].exists)
     }
+
+    func testAuthExpiredBannerAndReloginSheetFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo-auth-expired", "-open-tab", "t101"]
+        app.launch()
+
+        // 1. "Claude signed out" banner renders above composer in TabWorkspaceView
+        XCTAssertTrue(app.staticTexts["Claude signed out"].waitForExistence(timeout: 6))
+        let reloginBtn = app.buttons["authExpiredReloginButton"]
+        XCTAssertTrue(reloginBtn.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["authExpiredSlashLoginButton"].exists)
+
+        // 2. Tapping Re-login opens ReloginAccountSheet cleanly
+        reloginBtn.tap()
+        XCTAssertTrue(app.navigationBars["Re-login Account"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["reloginOpenSignInButton"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["reloginSendSlashLoginButton"].exists)
+
+        // 3. Submit a demo code -> completes flow and clears the auth-expired banner
+        let codeField = app.textFields["reloginCodeField"]
+        XCTAssertTrue(codeField.waitForExistence(timeout: 4))
+        codeField.tap()
+        codeField.typeText("DEMO-CODE-42")
+
+        let submitBtn = app.buttons["reloginSubmitCodeButton"]
+        XCTAssertTrue(submitBtn.exists)
+        submitBtn.tap()
+
+        let returnBtn = app.buttons["reloginReturnToChatButton"]
+        XCTAssertTrue(returnBtn.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Signed in!"].exists)
+        returnBtn.tap()
+
+        // Banner is dismissed after returning to chat
+        XCTAssertTrue(app.staticTexts["Checkout API Refactor"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts["Claude signed out"].exists)
+    }
+
+    func testDashboardSignInNeededBadgeOpensReloginSheet() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo-auth-expired"]
+        app.launch()
+
+        let badgeBtn = app.buttons["signInNeededBadge_t101"]
+        XCTAssertTrue(badgeBtn.waitForExistence(timeout: 6))
+        badgeBtn.tap()
+
+        XCTAssertTrue(app.navigationBars["Re-login Account"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["reloginOpenSignInButton"].waitForExistence(timeout: 4))
+    }
 }

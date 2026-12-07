@@ -7,6 +7,8 @@ import { openSheet, openMenu, closeSheet, sheetKind } from './sheet.js';
 import { panes } from './term.js';
 import { asks, isGod, askTabs, askWhat, askAge, answerAsk, answered, unanswer } from './asks.js';
 import { paintAssistantPill, openAssistantPicker } from './assistant_ui.js';
+import { tabAccountTitle } from './emails.js';
+import { extractImagePaths, renderInlineThumbsHtml, bindImageContainer } from './imgviewer.js';
 
 const msgs = new Map();
 const MAX = 500;
@@ -166,8 +168,12 @@ function upsert(m, hist) {
   else if (m.role === 'user') {
     e.body.textContent = shown(e);
     if (e.thumbs?.length && !e.el.querySelector('.thumbs')) e.el.insertBefore(h('div.thumbs', {}, e.thumbs.map((u) => h('img', { src: u, alt: '' }))), e.body.nextSibling);
+    if (!e.thumbs?.length) paintMsgImages(e, 'user');
   }
-  else paintBody(e, streaming);
+  else {
+    paintBody(e, streaming);
+    if (!streaming && m.role === 'assistant') paintMsgImages(e, 'agent');
+  }
   if (m.role === 'assistant' && !streaming) tagPill(e, m);
   e.el.classList.toggle('streaming', streaming);
 
@@ -201,6 +207,42 @@ function paintBody(e, streaming) {
   dirty = e;
   if (raf) return;
   raf = requestAnimationFrame(() => { raf = 0; const x = dirty; dirty = null; if (x && x.el.isConnected) { x.body.innerHTML = md(shown(x)); scrollDown(); } });
+}
+
+function paintMsgImages(e, sender) {
+  const paths = extractImagePaths(e.text);
+  const sig = paths.join('|');
+  if (e._imgSig === sig) return;
+  e._imgSig = sig;
+  e.el.querySelector(':scope > .chat-imgs')?.remove();
+  if (!paths.length) return;
+  const tabId = tabConv()?.id || scopeTab()?.id || '';
+  const tmp = document.createElement('div');
+  tmp.innerHTML = renderInlineThumbsHtml(paths, sender, tabId);
+  const strip = tmp.firstElementChild;
+  if (strip) e.el.insertBefore(strip, e.body.nextSibling);
+}
+
+function collectChatImages() {
+  const out = [];
+  const seen = new Set();
+  for (const x of msgs.values()) {
+    if (x.dup) continue;
+    const sender = x.role === 'user' ? 'user' : 'agent';
+    if (x.thumbs?.length) {
+      for (const u of x.thumbs) {
+        if (!u || seen.has(u)) continue;
+        seen.add(u);
+        out.push({ path: '', url: u, filename: 'Attached image', sender: 'user' });
+      }
+    }
+    for (const p of extractImagePaths(x.text)) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      out.push({ path: p, sender });
+    }
+  }
+  return out;
 }
 
 function prune() {
@@ -252,7 +294,7 @@ function humanTool(v) {
     send_prompt: () => 'Prompt to ' + (tab || 'a tab') + (/^queued/.test(st) ? ' (queued)' : ''),
     talk_to_tab: () => 'Talked to ' + tab,
     get_state: () => 'Looked at the tabs', search_tabs: () => 'Searched the tabs', find: () => 'Searched', sessions: () => 'Searched the sessions',
-    read_tab: () => 'Read ' + tab, tab_history: () => 'Read ' + tab + "'s history", recent_turns: () => 'Read the recent turns',
+    read_tab: () => 'Read ' + tab, tab_history: () => 'Read ' + tab + "'s history", recent_turns: () => 'Read the recent turns', tab_images: () => 'Listed images in ' + (tab || 'the tab'),
     open_tab: () => 'Opened a tab' + (a.name ? ': ' + a.name : ''), reopen_tab: () => 'Reopened ' + tab, close_tabs: () => 'Closed ' + (tab || 'tabs'),
     relink_conversation: () => (a.path ? 'Relinked ' + tab + ' to ' + a.path : 'Looked for the folder of ' + tab), rename_tab: () => 'Renamed ' + tab + (a.name ? ' to ' + a.name : ''), pin_tab: () => 'Pinned ' + tab, unpin_tab: () => 'Unpinned ' + tab,
     press_key: () => 'Pressed ' + (a.key || 'a key') + (tab ? ' in ' + tab : ''), answer_prompt: () => 'Answered ' + tab,
@@ -590,7 +632,7 @@ export function approvalsSheet() {
       h('div.ct', {}, h('b', {}, t ? t.name : a.name || (a.kind === 'confirm' || a.kind === 'switch' ? 'Assistant' : 'GodTerm')),
         risky ? h('span.appr-risk', { title: a.risk_reason || 'Needs review' }, 'Review') : null,
         safe ? h('span.appr-safe', { title: a.risk_reason || 'Classified safe by approval policy' }, 'Safe') : null,
-        h('span.cs', {}, t?.account_label || '')),
+        h('span.cs', {}, tabAccountTitle(t))),
       h('div.appr-k', {}, h('span', {}, kind), at && choicesOf(a).length ? h('button.appr-go', { type: 'button', onclick: () => showTab(at.id) }, 'Show the tab') : null),
       h('div.appr-q', {}, a.question || ''),
       h('div.appr-btns', {}, choicesOf(a).length ? choicesOf(a).map((c) => h('button.btn' + (/^(yes|approve|allow)/i.test(c.id) ? '.pri' : /^(no|deny|reject)/i.test(c.id) ? '.bad' : ''), {
@@ -769,6 +811,10 @@ export function initChat() {
       const code = c.closest('.cb')?.querySelector('code')?.textContent || '';
       try { await navigator.clipboard.writeText(code); c.textContent = 'Copied'; setTimeout(() => { c.textContent = 'Copy'; }, 1500); } catch { toast('Could not copy', 'warn'); }
     }
+  });
+  bindImageContainer(b, {
+    getTabId: () => tabConv()?.id || scopeTab()?.id || '',
+    getInlineImages: () => collectChatImages(),
   });
   if (isTouch()) {
     let pressT = 0, pressed = null;

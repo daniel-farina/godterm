@@ -98,6 +98,9 @@ pub(super) fn hidden(e: &Entry, in_system: &mut bool) -> bool {
 }
 
 pub(super) fn message(id: u64, e: &Entry, hidden: bool) -> Value {
+    if matches!(e.who, Who::User | Who::Reply) {
+        crate::chat_images::register_images_in_text(&e.text);
+    }
     let mut m = json!({"t": "assistant", "id": id, "role": role(&e.who), "text": e.text, "done": true, "at": e.at});
     if hidden {
         m["hidden"] = json!(true);
@@ -241,6 +244,10 @@ impl App {
     fn web_tabs(&self, state: &Value) -> Value {
         let tabs = state["tabs"].as_array().cloned().unwrap_or_default();
         let all = self.all_tabs();
+        crate::chat_images::register_tab_roots(
+            all.iter()
+                .map(|&(s, t)| self.panes[s].tabs[t].cwd.clone()),
+        );
         let out: Vec<Value> = tabs
             .into_iter()
             .zip(all)
@@ -317,6 +324,18 @@ impl App {
                     .as_deref()
                     .and_then(|p| crate::handoff::cached_preview(harness, p))
                 {
+                    if v["auth_expired"] != true
+                        && tab.kind != crate::pane::LaunchKind::Login
+                        && !tab.suspended
+                        && !tab
+                            .auth_cleared_at
+                            .is_some_and(|c| tab.last_output_at() <= c)
+                    {
+                        if let Some(msg) = crate::app_accounts::detect_auth_expired_text(&prev) {
+                            v["auth_expired"] = json!(true);
+                            v["auth_message"] = json!(msg);
+                        }
+                    }
                     v["preview"] = json!(prev);
                 }
                 if let Some(c) = self.web.as_ref().and_then(|w| w.taken.get(&tab.uid)) {
@@ -460,6 +479,19 @@ impl App {
     pub fn web_state(&self) -> Value {
         let s = self.state_json();
         let pick = |k: &str| s.get(k).cloned().unwrap_or(Value::Null);
+        let tabs = self.web_tabs(&s);
+        let mut accounts = self.web_account_models(pick("accounts"));
+        if let (Some(accts), Some(tlist)) = (accounts.as_array_mut(), tabs.as_array()) {
+            for t in tlist {
+                if t["auth_expired"].as_bool() == Some(true) {
+                    if let Some(n) = t["account"].as_u64() {
+                        if let Some(acc) = accts.get_mut((n as usize).saturating_sub(1)) {
+                            acc["auth_expired"] = json!(true);
+                        }
+                    }
+                }
+            }
+        }
         json!({
             "modes": pick("modes"),
             "mode_flags": {
@@ -471,8 +503,8 @@ impl App {
                 "brainstorm": self.brainstorm.on.is_some(),
                 "updates": self.updates_on(),
             },
-            "accounts": self.web_account_models(pick("accounts")),
-            "tabs": self.web_tabs(&s),
+            "accounts": accounts,
+            "tabs": tabs,
             "focused": self.panes.get(self.focus).map(|p| p.cur().uid),
 
             "tab_avatars": self.cfg.web.tab_avatars,

@@ -3,6 +3,7 @@ import { S } from './state.js';
 import { openSheet, closeSheet } from './sheet.js';
 import { panes } from './term.js';
 import { attachFiles } from './chat.js';
+import { tabAccountTitle } from './emails.js';
 
 let prompt = null;
 export const standalone = () => !!window.__GODTERM_DESKTOP__ || matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -74,5 +75,5 @@ async function shared() {
   openSheet({ kind: 'share', tall: tabs.length > 6 }, h('div.sh-title', {}, h('span', {}, 'Send ' + what.toLowerCase() + ' to'), h('button.ib', { 'aria-label': 'Close', onclick: closeSheet, html: icon('x') })),
     files.length ? h('div.att-in', {}, files.slice(0, 6).map((f) => h('img', { src: URL.createObjectURL(f), alt: f.name }))) : h('div.mnote', {}, text.slice(0, 200)),
     ...group('', [cur ? li('move', S.tabs.find((t) => t.id === cur)?.name || 'This tab', { fn: () => to(cur), hint: 'shown now' }) : null, li('chat', 'The assistant', { fn: () => to('') })]),
-    ...group('Other tabs', tabs.map((t) => li('move', t.name, { fn: () => to(t.id), hint: t.account_label || '' }))));
+    ...group('Other tabs', tabs.map((t) => li('move', t.name, { fn: () => to(t.id), hint: tabAccountTitle(t) }))));
 }

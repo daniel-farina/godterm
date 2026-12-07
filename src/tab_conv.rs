@@ -21,6 +21,7 @@ const SCOPED: &[&str] = &[
     "tab_note",
     "read_tab",
     "recent_turns",
+    "tab_images",
     "send_prompt",
     "answer_prompt",
     "press_key",
@@ -38,6 +39,7 @@ const SCOPED: &[&str] = &[
 const BY_TAB: &[&str] = &[
     "read_tab",
     "recent_turns",
+    "tab_images",
     "send_prompt",
     "answer_prompt",
     "press_key",

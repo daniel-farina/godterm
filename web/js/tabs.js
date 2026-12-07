@@ -1,6 +1,6 @@
 import { $, h, esc, on, emit, store, icon, isDesk, pctClass, debounce, hscroll, tcOf, tcStyle } from './util.js';
 import { S } from './state.js';
-import { emailOf } from './emails.js';
+import { emailOf, accountTitle, accountSub, tabAccountTitle } from './emails.js';
 import { panes } from './term.js';
 import { HARNESS, HCOLOR, HGLYPH, hlogo, harnessOf, hbadge, avatarHtml, avatarsOn, qwenPillHtml, qwenPillMeta, qwenCornerBadgeHtml } from './avatar.js';
 import { findText, foundHtml, foundClick, onFound, foundNone } from './find.js';
@@ -86,7 +86,7 @@ function keep(t) {
   if (chip === 'wait' && !waits(t)) return false;
   if (chip === 'ready' && t.state !== 'ready') return false;
   if (chip === 'pinned' && !t.pinned) return false;
-  if (q && !fuzzy([t.name, t.folder, t.account_label, t.id, t.group, t.model, t.label, t.preview].filter(Boolean).join(' '), q)) return false;
+  if (q && !fuzzy([t.name, t.folder, tabAccountTitle(t), t.account_label, emailOf(S.accounts.find((a) => a.account === t.account)), t.id, t.group, t.model, t.label, t.preview].filter(Boolean).join(' '), q)) return false;
   return true;
 }
 
@@ -124,7 +124,7 @@ function groups(tabs) {
   if (grp === 'none') return [{ label: '', tabs: [...tabs].sort(cmp) }];
   const by = new Map();
   for (const t of tabs) {
-    let k = t.account_label || 'Other', label = k, rank = 0, folder = '';
+    let k = t.account != null ? `a:${t.account}` : (t.account_label || 'Other'), label = tabAccountTitle(t) || 'Other', rank = 0, folder = '';
     if (grp === 'harness') { k = harnessOf(t); label = HARNESS[k] || k; }
     else if (grp === 'project') { const pm = projectMeta(t.folder); k = pm.key; label = pm.name; folder = pm.folder; }
     else if (grp === 'folder') k = label = t.folder || 'No folder';
@@ -160,7 +160,8 @@ function sub(t) {
   if (t.move_pending) bits.push('→ ' + t.move_pending.to + ' when ' + t.move_pending.waiting_for + ' end');
   if (t.folder && grp !== 'folder' && grp !== 'project') bits.push(t.folder);
   if (t.active_at && (sort === 'recent' || sort === 'oldest' || (chip === 'busy' && workWinSecs() > 0))) bits.push(agoWords(activeAt(t)));
-  if ((grp === 'harness' || grp === 'project') && t.account_label) bits.push(t.account_label);
+  const acctTitle = tabAccountTitle(t);
+  if ((grp === 'harness' || grp === 'project') && acctTitle) bits.push(acctTitle);
   return bits.join(' · ');
 }
 
@@ -187,8 +188,12 @@ function render() {
       const left = a?.effective_left_pct ?? a?.five_hour_left_pct;
       const eta = a?.quota_forecast?.eta_minutes;
       const etaTip = eta != null && eta > 0 && eta <= 90 ? ` (~${eta}m left at current burn)` : '';
-      html += `<div class="acct" data-acct="${esc(g.acct)}"><span class="an">${esc(g.label)}${a?.harness && a.harness !== 'claude' ? ' · ' + esc(a.harness) : ''}${emailOf(a) ? ` <span class="em">${esc(emailOf(a))}</span>` : ''}</span>`;
-      if (left != null) html += `<span class="meter" title="${esc(left)}% left${esc(etaTip)}"><i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i></span>`;
+      const title = accountTitle(a) || g.label;
+      const subEm = accountSub(a);
+      const authExpired = !!(a && (a.auth_expired || a.login_state === 'expired' || a.login_state === 'logged_out' || a.logged_in === false)) || g.tabs.some((t) => t.auth_expired);
+      html += `<div class="acct${authExpired ? ' auth-warn' : ''}" data-acct="${esc(g.acct)}"><span class="an" title="${esc(title)}">${authExpired ? '<span class="auth-dot" title="Signed out / session expired"></span>' : ''}${esc(title)}${a?.harness && a.harness !== 'claude' ? ' · ' + esc(a.harness) : ''}${subEm ? ` <span class="em">${esc(subEm)}</span>` : ''}</span>`;
+      if (authExpired && g.acct != null) html += `<button type="button" class="acct-relogin" data-relogin="${esc(g.acct)}" title="Re-login this account">Re-login</button>`;
+      else if (left != null) html += `<span class="meter" title="${esc(left)}% left${esc(etaTip)}"><i class="${pctClass(left)}" style="width:${Math.max(0, Math.min(100, left))}%"></i></span>`;
       html += `<span>${g.tabs.length}</span></div>`;
     } else if (grp === 'project') {
       const gitTab = g.tabs.find((t) => t.git);
@@ -227,8 +232,9 @@ const isGitHazard = (w) => /conflict|detach|rebase|merge|diverge|behind|error|fa
       const slot = multi ? paneSlot.get(t.id) : 0;
       const paneTag = slot ? `<span class="pane-pill${isCur ? ' cur' : ''}" title="Split pane ${slot}${isCur ? ' (selected)' : ''}" aria-label="Pane ${slot}${isCur ? ', selected' : ''}">${slot}</span>` : '';
       const qhBadge = harnessOf(t) === 'qwen' ? ` ${qwenPillHtml(t.qwen_harness || S.accounts.find((a) => a.account === t.account)?.qwen_harness || 'claude', 'row-qpill')}` : '';
+      const authTag = t.auth_expired ? ` <span class="row-auth" title="${esc(t.auth_message || 'Session expired — sign in again')}">Sign in</span>` : '';
       html += `<div class="row${isShown ? ' on' : ''}${isCur ? ' cur' : ''}${av ? ' hasav' : ''}${tcOf(t) ? ' tc" style="' + tcStyle(t) : ''}" role="listitem" tabindex="0" aria-current="${isCur ? 'true' : isShown ? 'location' : 'false'}" data-id="${esc(t.id)}" data-acct="${esc(t.account)}" data-h="${esc(harnessOf(t))}" draggable="${isDesk()}">` +
-        `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t), t)}${esc(t.name)}${qhBadge}${t.pinned ? ` <span class="pin-ic" title="Pinned" aria-label="Pinned">${icon('pin')}</span>` : ''}${need ? ' <span class="need-q" title="Needs your input">?</span>' : ''}${qn > 0 ? ` <span class="q-pill" title="${qn} queued prompt${qn > 1 ? 's' : ''}">+${qn}</span>` : ''}${gitTag}</span>` +
+        `${av ? avatarHtml(t) : `<span class="dot ${esc(t.state)}"></span>`}<span class="tx"><span class="n">${av ? '' : hbadge(harnessOf(t), t)}${esc(t.name)}${qhBadge}${authTag}${t.pinned ? ` <span class="pin-ic" title="Pinned" aria-label="Pinned">${icon('pin')}</span>` : ''}${need ? ' <span class="need-q" title="Needs your input">?</span>' : ''}${qn > 0 ? ` <span class="q-pill" title="${qn} queued prompt${qn > 1 ? 's' : ''}">+${qn}</span>` : ''}${gitTag}</span>` +
         `<span class="s${need ? ' need' : ''}">${t.route ? `<span class="rtb" data-s="${t.route.state === 'on' || t.route.state === 'idle' ? 'on' : 'warn'}" title="${esc(t.route.detail || 'Routed via ' + t.route.name)}">via ${esc(t.route.name)}</span> ` : ''}${prev ? `<span class="prev" title="${esc(prev)}">${esc(prev)}</span>` : esc(meta)}</span>${prev && meta ? `<span class="s s-meta">${esc(meta)}</span>` : ''}</span>${indicators(t)}${paneTag}<button class="ib ar" data-arch="1" aria-label="${!t.running && !t.session_id ? 'Remove empty tab ' : 'Archive '}${esc(t.name)}" title="${!t.running && !t.session_id ? 'Remove empty tab' : 'Archive (undo for 5 s)'}">${icon(!t.running && !t.session_id ? 'x' : 'archive')}</button><button class="ib act-b" data-act="1" aria-label="Tab actions" title="Tab actions">${icon('dots')}</button></div>`;
     }
   }
@@ -439,6 +445,13 @@ export function initTabs() {
   onFound(render);
   const list = $('#list');
   list.addEventListener('click', (e) => {
+    const rbtn = e.target.closest('[data-relogin]');
+    if (rbtn) {
+      e.stopPropagation();
+      const acctNum = Number(rbtn.dataset.relogin);
+      if (acctNum) import('./accounts.js').then((m) => m.reloginAccount(acctNum));
+      return;
+    }
     const pbtn = e.target.closest('[data-proj-new]');
     if (pbtn) {
       e.stopPropagation();
@@ -560,7 +573,7 @@ export function initTabs() {
   });
   on('state', render);
   on('asks', render);
-  on('emails', () => { for (const e of document.querySelectorAll('#list .em')) e.remove(); lastHtml = ''; });
+  on('emails', () => { lastHtml = ''; render(); });
   on('focus', render);
   const dock = $('#side-dock');
   if (dock) {

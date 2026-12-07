@@ -208,9 +208,10 @@ struct NewTabSheet: View {
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text(acc.label)
+                                    Text(acc.displayTitle)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(GodTermTheme.fg)
+                                        .lineLimit(1)
                                     if acc.recommended && accountsForSelectedHarness.count > 1 {
                                         Text("Best")
                                             .font(.caption2.weight(.bold))
@@ -221,12 +222,12 @@ struct NewTabSheet: View {
                                     }
                                 }
                                 Text(
-                                    !acc.loggedIn ? "Signed out"
+                                    acc.isAuthExpired ? "Sign in needed"
                                         : !acc.available ? "Out of quota"
-                                        : (acc.email.isEmpty ? "Ready" : acc.email)
+                                        : (acc.displaySubtitle ?? "Ready")
                                 )
                                 .font(.caption2)
-                                .foregroundStyle(GodTermTheme.dim)
+                                .foregroundStyle(acc.isAuthExpired ? GodTermTheme.sand : GodTermTheme.dim)
                                 .lineLimit(1)
                             }
 

@@ -1988,12 +1988,16 @@ impl App {
         }
         let now_logged_in = st.login.logged_in();
         let just_logged_in = !was_logged_in && now_logged_in;
+        let expiry_advanced = now_logged_in && st.login.expires_at > old_expiry;
         let token_renewed = was_logged_in
             && st.login.expires_at != old_expiry
             && st.usage_err == Some(UsageError::Unauthorized);
         if just_logged_in || token_renewed {
             st.next_fetch = None;
             st.backoff = 0;
+        }
+        if just_logged_in || token_renewed || expiry_advanced {
+            self.clear_account_auth_expired(idx);
         }
         if now_logged_in
             && self

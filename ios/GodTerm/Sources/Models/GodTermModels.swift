@@ -146,6 +146,8 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
     var scheduledJobsCount: Int
     var pausedJobsCount: Int
     var sessionId: String?
+    var authExpired: Bool
+    var authMessage: String?
 
     init(
         uid: Int,
@@ -171,7 +173,9 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         loopsCount: Int = 0,
         scheduledJobsCount: Int = 0,
         pausedJobsCount: Int = 0,
-        sessionId: String? = nil
+        sessionId: String? = nil,
+        authExpired: Bool = false,
+        authMessage: String? = nil
     ) {
         self.uid = uid
         self.id = id
@@ -197,6 +201,8 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         self.scheduledJobsCount = scheduledJobsCount
         self.pausedJobsCount = pausedJobsCount
         self.sessionId = sessionId
+        self.authExpired = authExpired
+        self.authMessage = authMessage
     }
 
     var needsAttention: Bool {
@@ -298,7 +304,17 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
            let match = accounts.first(where: { $0.accountNumber == num }) {
             return match
         }
-        return accounts.first(where: { $0.label.caseInsensitiveCompare(accountLabel) == .orderedSame })
+        return accounts.first(where: {
+            $0.label.caseInsensitiveCompare(accountLabel) == .orderedSame
+                || $0.displayTitle.caseInsensitiveCompare(accountLabel) == .orderedSame
+        })
+    }
+
+    func displayAccountName(using accounts: [GodTermAccount]) -> String {
+        if let acc = sameAccount(in: accounts) {
+            return acc.displayTitle
+        }
+        return accountLabel
     }
 
     func otherUsableAccounts(from accounts: [GodTermAccount]) -> [GodTermAccount] {
@@ -324,25 +340,211 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
     }
 }
 
+enum GodTermAuthDetector {
+    /// Detects session-expiry / signed-out error messages in assistant replies, previews, or screen tails.
+    static func detectExpiredMessage(in text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+
+        if lower.contains("login reached its time limit") {
+            return "Login reached its time limit"
+        }
+        if lower.contains("please run /login") {
+            return "Session expired — please run /login"
+        }
+        if lower.contains("oauth token has expired") {
+            return "OAuth token has expired"
+        }
+        if lower.contains("invalid bearer token") {
+            return "Invalid bearer token"
+        }
+        if lower.contains("authentication_error") {
+            return "Authentication error — sign in again"
+        }
+        if lower.contains("invalid authentication credentials") {
+            return "Invalid authentication credentials"
+        }
+        if lower.contains("session expired") && lower.contains("login") {
+            return "Session expired — sign in again"
+        }
+        return nil
+    }
+}
+
+struct GodTermLoginFlow: Equatable {
+    let kind: String
+    let stage: String
+    let note: String?
+    let tabUid: Int?
+    let url: String?
+    let openOnMac: Bool
+    let userCode: String?
+    let wantsCode: Bool
+    let error: String?
+    let retry: Bool
+    let seconds: Int
+
+    init(
+        kind: String = "login",
+        stage: String,
+        note: String? = nil,
+        tabUid: Int? = nil,
+        url: String? = nil,
+        openOnMac: Bool = false,
+        userCode: String? = nil,
+        wantsCode: Bool = false,
+        error: String? = nil,
+        retry: Bool = false,
+        seconds: Int = 0
+    ) {
+        self.kind = kind
+        self.stage = stage
+        self.note = note
+        self.tabUid = tabUid
+        self.url = url
+        self.openOnMac = openOnMac
+        self.userCode = userCode
+        self.wantsCode = wantsCode
+        self.error = error
+        self.retry = retry
+        self.seconds = seconds
+    }
+
+    var isDone: Bool { stage == "done" }
+    var isFailed: Bool { stage == "failed" }
+    var isActive: Bool { !isDone && !isFailed }
+
+    var stageTitle: String {
+        switch stage.lowercased() {
+        case "starting": return "Opening sign-in page…"
+        case "sign_in": return "Sign in with your browser"
+        case "code": return "Waiting for code…"
+        case "checking": return "Checking code…"
+        case "done": return "Signed in!"
+        case "failed": return "Sign-in failed"
+        default: return stage.capitalized
+        }
+    }
+
+    static func parse(_ dict: [String: Any]) -> GodTermLoginFlow? {
+        guard let stage = dict["stage"] as? String, !stage.isEmpty else { return nil }
+        let note = (dict["note"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let url = (dict["url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let userCode = (dict["user_code"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let error = (dict["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return GodTermLoginFlow(
+            kind: dict["kind"] as? String ?? "login",
+            stage: stage,
+            note: note,
+            tabUid: (dict["tab"] as? NSNumber)?.intValue,
+            url: url,
+            openOnMac: dict["open_on_mac"] as? Bool ?? false,
+            userCode: userCode,
+            wantsCode: dict["wants_code"] as? Bool ?? false,
+            error: error,
+            retry: dict["retry"] as? Bool ?? false,
+            seconds: (dict["seconds"] as? NSNumber)?.intValue ?? 0
+        )
+    }
+}
+
 struct GodTermAccount: Identifiable, Equatable {
     let id: String
     let accountNumber: Int
-    let label: String
+    var label: String
     let harness: String
-    let email: String
-    let available: Bool
-    let loggedIn: Bool
-    let tabsCount: Int
-    let recommended: Bool
-    let pct5hLeft: Int?
-    let pct7dLeft: Int?
+    var email: String
+    var available: Bool
+    var loggedIn: Bool
+    var tabsCount: Int
+    var recommended: Bool
+    var pct5hLeft: Int?
+    var pct7dLeft: Int?
+    var loginState: String
+    var authExpired: Bool
+    var authFlow: GodTermLoginFlow?
+    var isDefaultLabel: Bool
+
+    init(
+        id: String,
+        accountNumber: Int,
+        label: String,
+        harness: String,
+        email: String,
+        available: Bool,
+        loggedIn: Bool,
+        tabsCount: Int,
+        recommended: Bool,
+        pct5hLeft: Int?,
+        pct7dLeft: Int?,
+        loginState: String? = nil,
+        authExpired: Bool? = nil,
+        authFlow: GodTermLoginFlow? = nil,
+        isDefaultLabel: Bool? = nil
+    ) {
+        self.id = id
+        self.accountNumber = accountNumber
+        self.label = label
+        self.harness = harness
+        self.email = email
+        self.available = available
+        self.loggedIn = loggedIn
+        self.tabsCount = tabsCount
+        self.recommended = recommended
+        self.pct5hLeft = pct5hLeft
+        self.pct7dLeft = pct7dLeft
+        let resolvedLoginState = loginState ?? (loggedIn ? "logged_in" : "logged_out")
+        self.loginState = resolvedLoginState
+        self.authExpired = authExpired ?? (resolvedLoginState == "expired" || resolvedLoginState == "logged_out")
+        self.authFlow = authFlow
+        self.isDefaultLabel = isDefaultLabel ?? Self.isAutoGeneratedLabel(label)
+    }
+
+    static func isAutoGeneratedLabel(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return true }
+        if trimmed == "main" || trimmed == "default" {
+            return true
+        }
+        let pattern = #"^(account|acct|claude|codex|openai|grok|antigravity|gemini|cursor|opencode|qwen|qwen4|shell)([-_\s]*\d+)?$"#
+        return trimmed.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    var nonEmptyEmail: String? {
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var customNickname: String? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isDefaultLabel, !Self.isAutoGeneratedLabel(trimmed) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    var displayTitle: String {
+        customNickname ?? nonEmptyEmail ?? label
+    }
+
+    var displaySubtitle: String? {
+        customNickname != nil ? nonEmptyEmail : nil
+    }
+
+    var isAuthExpired: Bool {
+        authExpired
+            || loginState == "expired"
+            || loginState == "logged_out"
+            || (!loggedIn && loginState != "cli")
+    }
 
     var bestLeftPct: Int? {
         pct5hLeft ?? pct7dLeft
     }
 
     var isUsable: Bool {
-        available && loggedIn
+        available && loggedIn && !isAuthExpired
     }
 }
 

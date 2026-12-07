@@ -2,6 +2,7 @@ import { esc, toast, debounce, idOf, emit } from './util.js';
 import { tool } from './conn.js';
 import { S } from './state.js';
 import { panes } from './term.js';
+import { accountTitle, tabAccountTitle } from './emails.js';
 
 const run = (...a) => import('./manage.js').then((m) => m.run(...a));
 const openSession = (...a) => import('./manage.js').then((m) => m.openSession(...a));
@@ -53,14 +54,14 @@ const head = (label, n, wait) => `<div class="acct fhead"><span class="an">${esc
 const more = (k, left) => left > 0 ? `<button class="li fmore" data-more="${k}">Show more (${left})</button>` : '';
 
 function archRow(a) {
-  const sub = [a.account_label, a.last_active && 'active ' + a.last_active, a.folder].filter(Boolean).join(' · ');
+  const sub = [tabAccountTitle(a), a.last_active && 'active ' + a.last_active, a.folder].filter(Boolean).join(' · ');
   return `<div class="row frow" role="listitem" tabindex="0" data-arch="${esc(a.id)}">` +
     `<span class="dot"></span><span class="tx"><span class="n"><span class="ft">${esc(a.name || 'Archived tab')}</span><span class="tagl">Archived</span></span>` +
     `<span class="s">${esc(sub)}</span></span><span class="fgo">Restore</span></div>`;
 }
 
 function otherRow(s, i) {
-  const acct = typeof s.source === 'number' ? S.accounts.find((a) => a.account === s.source)?.label || 'Account ' + s.source : s.source;
+  const acct = typeof s.source === 'number' ? accountTitle(S.accounts.find((a) => a.account === s.source)) || 'Account ' + s.source : s.source;
   const title = s.title || s.first_prompt || s.id;
   const sub = [acct, s.last_activity, s.project].filter(Boolean).join(' · ');
   return `<div class="row frow" role="listitem" tabindex="0" data-sess="${i}">` +

@@ -4,7 +4,7 @@ import { S } from './state.js';
 import { closeSheet } from './sheet.js';
 import { panes } from './term.js';
 import { run } from './manage.js';
-import { emailOf } from './emails.js';
+import { accountTitle, accountSub } from './emails.js';
 import { hbadge } from './avatar.js';
 
 const PAGE = 30;
@@ -19,7 +19,7 @@ export function plainConfirm(box, s, go) {
   const say = () => {
     const a = accts.find((x) => x.account === pick);
     where.textContent = a
-      ? `GodTerm accounts keep their own conversations, so this one is copied into ${a.label} and resumes there${s.folder || s.project ? ', in ' + (s.folder || s.project) : ''}. The original stays where it is.`
+      ? `GodTerm accounts keep their own conversations, so this one is copied into ${accountTitle(a)} and resumes there${s.folder || s.project ? ', in ' + (s.folder || s.project) : ''}. The original stays where it is.`
       : 'Resuming it needs an Antigravity account in GodTerm. Add one in Accounts, then open it again.';
   };
   say();
@@ -30,7 +30,7 @@ export function plainConfirm(box, s, go) {
         pick = a.account;
         for (const c of row.children) c.classList.toggle('on', c === e.currentTarget);
         say();
-      } }, a.label));
+      } }, accountTitle(a)));
     }
   }
   box.hidden = false;
@@ -67,11 +67,12 @@ export function lostSessions() {
     }
     return row;
   };
-  const accts = [['all', 'All'], ['main', 'Main'], ...S.accounts.map((a) => [String(a.account), a.label, emailOf(a)])];
+  const accts = [['all', 'All'], ['main', 'Main'], ...S.accounts.map((a) => [String(a.account), accountTitle(a), accountSub(a)])];
 
   const acctText = (s) => {
     const a = S.accounts.find((x) => x.account === s.account);
-    return [s.account_label || (s.account == null ? 'Main' : 'Account ' + s.account), emailOf(a)].filter(Boolean).join(' · ');
+    const title = accountTitle(a) || s.account_label || (s.account == null ? 'Main' : 'Account ' + s.account);
+    return [title, accountSub(a)].filter(Boolean).join(' · ');
   };
 
   function row(s) {

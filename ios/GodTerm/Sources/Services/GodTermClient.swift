@@ -68,6 +68,8 @@ final class GodTermClient: ObservableObject {
     private var intentionalDisconnect = false
     private var hasConnectedCurrentHost = false
     private var reconnectAttempt = 0
+    /// Signatures of pre-relogin expired transcript/preview content cleared after a successful re-login.
+    private var reloginClearedTurnSignature: [String: String] = [:]
 
     init() {
         savedHosts = KeychainStore.loadHosts()
@@ -248,6 +250,7 @@ final class GodTermClient: ObservableObject {
 
     func startDemoMode() {
         teardownConnection()
+        reloginClearedTurnSignature.removeAll()
         intentionalDisconnect = true
         hasConnectedCurrentHost = true
         activeHost = SavedHost(name: "Mac Studio (Demo)", baseURL: "https://mac-studio.demo.local", token: "demo")
@@ -274,6 +277,34 @@ final class GodTermClient: ObservableObject {
         status = .demo
         selectedMainTab = 0
         Haptics.success()
+    }
+
+    func startDemoAuthExpiredMode() {
+        if !isDemo {
+            startDemoMode()
+        }
+        if let accIdx = accounts.firstIndex(where: { $0.accountNumber == 1 }) {
+            accounts[accIdx].loggedIn = false
+            accounts[accIdx].available = false
+            accounts[accIdx].loginState = "expired"
+            accounts[accIdx].authExpired = true
+            accounts[accIdx].authFlow = nil
+        }
+        let expiredText = "Login reached its time limit · Please run /login"
+        if let tabIdx = tabs.firstIndex(where: { $0.id == "t101" }) {
+            tabs[tabIdx].authExpired = true
+            tabs[tabIdx].authMessage = "Login reached its time limit"
+            tabs[tabIdx].preview = expiredText
+        }
+        var existingTurns = transcripts["t101"] ?? []
+        existingTurns.append(
+            TranscriptTurn(
+                id: "t101-expired",
+                user: "Run the webhook verification tests",
+                assistant: expiredText
+            )
+        )
+        transcripts["t101"] = existingTurns
     }
 
     // MARK: - Live Connection
@@ -324,6 +355,7 @@ final class GodTermClient: ObservableObject {
         screenTails = [:]
         liveStatuses = [:]
         qwenActivities = [:]
+        reloginClearedTurnSignature = [:]
         MarkdownParser.clearCache()
         activeCookies = []
         cookieHeader = ""
@@ -573,11 +605,22 @@ final class GodTermClient: ObservableObject {
             if wasReconnecting {
                 showToast("Reconnected to \(activeHost?.name ?? "Mac")")
             }
+            // Fetch full accounts view right after hello so emails, login_state & active login flows populate even on older servers.
+            sendJSON(["t": "accounts", "op": "view"])
             Haptics.success()
 
         case "state":
             if let st = json["state"] as? [String: Any] {
                 applyState(st)
+            }
+
+        case "accounts":
+            if let view = json["view"] as? [String: Any] {
+                applyAccountsView(view)
+            }
+            let id = "\(json["id"] ?? "")"
+            if !id.isEmpty, let cont = pendingWaiters.removeValue(forKey: id) {
+                cont.resume(returning: json)
             }
 
         case "assistant":
@@ -657,19 +700,44 @@ final class GodTermClient: ObservableObject {
         )
     }
 
-    private func applyState(_ st: [String: Any]) {
+    func applyState(_ st: [String: Any]) {
         // Parse accounts using real GodTerm state_json fields
+        let existingByNumber = Dictionary(uniqueKeysWithValues: accounts.map { ($0.accountNumber, $0) })
         var accountHarnessMap: [Int: String] = [:]
         if let rawAccounts = st["accounts"] as? [[String: Any]] {
             let parsedAccounts: [GodTermAccount] = rawAccounts.enumerated().map { idx, a in
                 let accountNum = (a["account"] as? NSNumber)?.intValue ?? (idx + 1)
+                let prev = existingByNumber[accountNum]
                 let label = a["label"] as? String ?? a["name"] as? String ?? "Account \(accountNum)"
-                let harness = a["harness"] as? String ?? "claude"
-                let email = a["email"] as? String ?? ""
+                let harness = a["harness"] as? String ?? prev?.harness ?? "claude"
+                let incomingEmail = (a["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let email = incomingEmail.isEmpty ? (prev?.email ?? "") : incomingEmail
                 let available = a["available"] as? Bool ?? true
                 let loggedIn = a["logged_in"] as? Bool ?? true
                 let tabsCount = (a["tabs"] as? NSNumber)?.intValue ?? 0
                 let recommended = a["recommended"] as? Bool ?? false
+                let cliManaged = a["login_managed_by_cli"] as? Bool ?? false
+
+                let rawLoginState = (a["login_state"] as? String) ?? (a["state"] as? String)
+                let loginState = rawLoginState ?? (loggedIn ? "logged_in" : (cliManaged ? "cli" : "logged_out"))
+
+                let usageErr = (a["usage_error"] as? String ?? "").lowercased()
+                let usageUnauthorized = usageErr.contains("unauthorized") || usageErr.contains("expired") || usageErr.contains("not_logged_in")
+                let explicitAuthExpired = a["auth_expired"] as? Bool
+                let authExpired = explicitAuthExpired
+                    ?? (loginState == "expired" || loginState == "logged_out" || usageUnauthorized || (!loggedIn && loginState != "cli"))
+
+                let parsedFlow: GodTermLoginFlow? = {
+                    if let flowObj = a["flow"] as? [String: Any] {
+                        return GodTermLoginFlow.parse(flowObj)
+                    }
+                    if a.keys.contains("flow") {
+                        return nil
+                    }
+                    return prev?.authFlow
+                }()
+
+                let isDefaultLabel = (a["is_default_label"] as? Bool) ?? GodTermAccount.isAutoGeneratedLabel(label)
 
                 // Real server puts `effective_left_pct`, `five_hour_left_pct`, `week_left_pct` top-level
                 let effectiveLeft = (a["effective_left_pct"] as? NSNumber)?.intValue
@@ -689,7 +757,11 @@ final class GodTermClient: ObservableObject {
                     tabsCount: tabsCount,
                     recommended: recommended,
                     pct5hLeft: pct5hLeft,
-                    pct7dLeft: weekLeft
+                    pct7dLeft: weekLeft,
+                    loginState: loginState,
+                    authExpired: authExpired,
+                    authFlow: parsedFlow,
+                    isDefaultLabel: isDefaultLabel
                 )
             }
             if parsedAccounts != accounts {
@@ -753,6 +825,8 @@ final class GodTermClient: ObservableObject {
                 }
                 let loopsCount = (t["loops"] as? NSNumber)?.intValue ?? loopsByTabId[id] ?? 0
                 let sessionId = t["session_id"] as? String
+                let authExpired = t["auth_expired"] as? Bool ?? false
+                let authMessage = (t["auth_message"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
 
                 // Parse position like "tab 2 of 5"
                 let posStr = t["position"] as? String ?? ""
@@ -799,7 +873,9 @@ final class GodTermClient: ObservableObject {
                     loopsCount: loopsCount,
                     scheduledJobsCount: liveJobsByTabName[name] ?? 0,
                     pausedJobsCount: pausedJobsByTabName[name] ?? 0,
-                    sessionId: sessionId
+                    sessionId: sessionId,
+                    authExpired: authExpired,
+                    authMessage: authMessage
                 )
             }
             if parsedTabs != tabs {
@@ -831,6 +907,312 @@ final class GodTermClient: ObservableObject {
         }
 
         NotificationManager.shared.observe(tabs: tabs, approvals: approvals)
+    }
+
+    // MARK: - Accounts View, Auth Expiry Detection & Re-login Flow
+
+    func applyAccountsView(_ view: [String: Any]) {
+        guard let rawAccounts = view["accounts"] as? [[String: Any]] else { return }
+        let existingByNumber = Dictionary(uniqueKeysWithValues: accounts.map { ($0.accountNumber, $0) })
+        var newlyCompletedAccounts: [Int] = []
+
+        var updated: [GodTermAccount] = []
+        for (idx, a) in rawAccounts.enumerated() {
+            if a["removed"] as? Bool == true { continue }
+            let accountNum = (a["account"] as? NSNumber)?.intValue ?? (idx + 1)
+            let prev = existingByNumber[accountNum]
+            let label = a["label"] as? String ?? a["name"] as? String ?? prev?.label ?? "Account \(accountNum)"
+            let harness = a["harness"] as? String ?? prev?.harness ?? "claude"
+            let incomingEmail = (a["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let email = incomingEmail.isEmpty ? (prev?.email ?? "") : incomingEmail
+            let loginState = (a["state"] as? String) ?? (a["login_state"] as? String) ?? prev?.loginState ?? "logged_in"
+            let loggedIn = (a["logged_in"] as? Bool) ?? (loginState == "logged_in" || loginState == "cli")
+            let usageErr = (a["usage_error"] as? String ?? "").lowercased()
+            let usageUnauthorized = usageErr.contains("expired") || usageErr.contains("revoked") || usageErr.contains("not logged in") || usageErr.contains("unauthorized")
+            let authExpired = (a["auth_expired"] as? Bool)
+                ?? (loginState == "expired" || loginState == "logged_out" || usageUnauthorized)
+            let available = (a["available"] as? Bool) ?? (prev?.available ?? !authExpired)
+            let tabsCount = (a["tabs"] as? NSNumber)?.intValue ?? prev?.tabsCount ?? 0
+            let recommended = (a["recommended"] as? Bool) ?? prev?.recommended ?? false
+            let pct5hLeft = (a["effective_left_pct"] as? NSNumber)?.intValue ?? prev?.pct5hLeft
+            let pct7dLeft = (a["week_left_pct"] as? NSNumber)?.intValue ?? prev?.pct7dLeft
+            let isDefaultLabel = (a["is_default_label"] as? Bool) ?? GodTermAccount.isAutoGeneratedLabel(label)
+            let flow = (a["flow"] as? [String: Any]).flatMap(GodTermLoginFlow.parse)
+
+            if flow?.isDone == true && prev?.authFlow?.isDone != true {
+                newlyCompletedAccounts.append(accountNum)
+            }
+
+            updated.append(
+                GodTermAccount(
+                    id: "acc-\(accountNum)",
+                    accountNumber: accountNum,
+                    label: label,
+                    harness: harness,
+                    email: email,
+                    available: available && !authExpired,
+                    loggedIn: loggedIn,
+                    tabsCount: tabsCount,
+                    recommended: recommended,
+                    pct5hLeft: pct5hLeft,
+                    pct7dLeft: pct7dLeft,
+                    loginState: loginState,
+                    authExpired: authExpired,
+                    authFlow: flow,
+                    isDefaultLabel: isDefaultLabel
+                )
+            )
+        }
+
+        if !updated.isEmpty && updated != accounts {
+            accounts = updated
+        }
+        for accNum in newlyCompletedAccounts {
+            markAccountReloginSucceeded(accountNumber: accNum)
+        }
+    }
+
+    func isAuthExpired(for tab: GodTermTab, turns explicitTurns: [TranscriptTurn]? = nil) -> (expired: Bool, message: String) {
+        // 1. Explicit backend flag on tab
+        if tab.authExpired {
+            let msg = tab.authMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (true, (msg?.isEmpty == false) ? msg! : "Session expired — sign in again")
+        }
+
+        // 2. Matching account login state / authExpired flag
+        if let acc = tab.sameAccount(in: accounts),
+           acc.loginState == "expired" || acc.loginState == "logged_out" || acc.authExpired {
+            let msg = acc.loginState == "logged_out"
+                ? "Account signed out — sign in to continue"
+                : "Login reached its time limit"
+            return (true, msg)
+        }
+
+        // 3. Client-side fallback detector on latest assistant message or tab preview (works with older Mac servers too!)
+        let resolvedTurns = explicitTurns ?? transcripts[tab.id] ?? []
+        let latestAssistant = resolvedTurns
+            .last(where: { !$0.assistant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
+            .assistant ?? ""
+
+        let detectedFromTurn = GodTermAuthDetector.detectExpiredMessage(in: latestAssistant)
+        let detectedFromPreview = GodTermAuthDetector.detectExpiredMessage(in: tab.preview)
+        if let detected = detectedFromTurn ?? detectedFromPreview {
+            let sig = authTurnSignature(turnCount: resolvedTurns.count, latestAssistant: latestAssistant, preview: tab.preview)
+            if reloginClearedTurnSignature[tab.id] == sig {
+                return (false, "")
+            }
+            return (true, detected)
+        }
+
+        return (false, "")
+    }
+
+    private func authTurnSignature(turnCount: Int, latestAssistant: String, preview: String) -> String {
+        "\(turnCount)|\(latestAssistant)|\(preview)"
+    }
+
+    func markAccountReloginSucceeded(accountNumber: Int) {
+        if let idx = accounts.firstIndex(where: { $0.accountNumber == accountNumber }) {
+            accounts[idx].loggedIn = true
+            accounts[idx].available = true
+            accounts[idx].loginState = "logged_in"
+            accounts[idx].authExpired = false
+        }
+        for i in tabs.indices where tabs[i].accountNumber == accountNumber {
+            let tabId = tabs[i].id
+            tabs[i].authExpired = false
+            tabs[i].authMessage = nil
+            let turns = transcripts[tabId] ?? []
+            let latestAssistant = turns
+                .last(where: { !$0.assistant.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
+                .assistant ?? ""
+            reloginClearedTurnSignature[tabId] = authTurnSignature(
+                turnCount: turns.count,
+                latestAssistant: latestAssistant,
+                preview: tabs[i].preview
+            )
+        }
+        Haptics.success()
+        if !isDemo {
+            Task { [weak self] in
+                await self?.refreshState()
+            }
+        }
+    }
+
+    func watchAccounts(_ on: Bool) {
+        guard !isDemo else { return }
+        sendJSON(["t": "accounts", "op": "watch", "on": on])
+    }
+
+    func sendAccountsOp(_ op: String, extra: [String: Any] = [:], timeoutSeconds: Double = 15) async -> [String: Any] {
+        guard !isDemo else { return ["ok": true] }
+        let reqId = "acct-\(reqCounter)"
+        reqCounter += 1
+
+        var payload: [String: Any] = [
+            "t": "accounts",
+            "id": reqId,
+            "op": op,
+        ]
+        for (k, v) in extra {
+            payload[k] = v
+        }
+
+        return await withCheckedContinuation { cont in
+            pendingWaiters[reqId] = cont
+            sendJSON(payload)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                if let waiter = self?.pendingWaiters.removeValue(forKey: reqId) {
+                    waiter.resume(returning: ["ok": false, "error": "Account request timed out"])
+                }
+            }
+        }
+    }
+
+    func startAccountRelogin(accountNumber: Int) async -> (ok: Bool, error: String?) {
+        Haptics.medium()
+        if isDemo {
+            if let idx = accounts.firstIndex(where: { $0.accountNumber == accountNumber }) {
+                accounts[idx].authFlow = GodTermLoginFlow(
+                    kind: "login",
+                    stage: "code",
+                    note: nil,
+                    tabUid: nil,
+                    url: "https://claude.ai/oauth/authorize?demo=1",
+                    openOnMac: true,
+                    userCode: "DEMO-4821",
+                    wantsCode: true,
+                    error: nil,
+                    retry: false,
+                    seconds: 1
+                )
+            }
+            return (true, nil)
+        }
+
+        watchAccounts(true)
+        let resp = await sendAccountsOp("login", extra: ["account": accountNumber], timeoutSeconds: 20)
+        if resp["ok"] as? Bool == true {
+            return (true, nil)
+        }
+
+        // Fallback to control tool `relogin_account` if needed
+        let firstErr = resp["error"] as? String
+        let toolResp = await callTool("relogin_account", args: ["account": accountNumber], timeoutSeconds: 20)
+        if let err = errorMessage(from: toolResp) {
+            let finalErr = firstErr ?? err
+            showToast(finalErr)
+            return (false, finalErr)
+        }
+        return (true, nil)
+    }
+
+    func submitAccountLoginCode(accountNumber: Int, code: String) async -> (ok: Bool, error: String?) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "Enter or paste a sign-in code first") }
+        Haptics.medium()
+
+        if isDemo {
+            if let idx = accounts.firstIndex(where: { $0.accountNumber == accountNumber }) {
+                let display = accounts[idx].displayTitle
+                accounts[idx].authFlow = GodTermLoginFlow(
+                    kind: "login",
+                    stage: "checking",
+                    note: nil,
+                    url: accounts[idx].authFlow?.url,
+                    openOnMac: true,
+                    wantsCode: false,
+                    seconds: 2
+                )
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                accounts[idx].authFlow = GodTermLoginFlow(
+                    kind: "login",
+                    stage: "done",
+                    note: "\(display) is signed in",
+                    wantsCode: false,
+                    seconds: 3
+                )
+                markAccountReloginSucceeded(accountNumber: accountNumber)
+                showToast("Signed in to \(display)")
+            }
+            return (true, nil)
+        }
+
+        let resp = await sendAccountsOp("code", extra: ["account": accountNumber, "code": trimmed], timeoutSeconds: 20)
+        if resp["ok"] as? Bool == false {
+            let err = resp["error"] as? String ?? "Could not submit code"
+            showToast(err)
+            return (false, err)
+        }
+        return (true, nil)
+    }
+
+    func openAccountLoginOnMac(accountNumber: Int) async -> (ok: Bool, error: String?) {
+        Haptics.light()
+        if isDemo {
+            showToast("Opened sign-in page on \(activeHost?.name ?? "Host Computer")")
+            return (true, nil)
+        }
+        let resp = await sendAccountsOp("open_mac", extra: ["account": accountNumber], timeoutSeconds: 15)
+        if resp["ok"] as? Bool == false {
+            let err = resp["error"] as? String ?? "Could not open sign-in page on host"
+            showToast(err)
+            return (false, err)
+        }
+        showToast((resp["said"] as? String) ?? "Opened on host computer")
+        return (true, nil)
+    }
+
+    func retryAccountLogin(accountNumber: Int) async {
+        Haptics.light()
+        if isDemo {
+            _ = await startAccountRelogin(accountNumber: accountNumber)
+            return
+        }
+        _ = await sendAccountsOp("retry", extra: ["account": accountNumber], timeoutSeconds: 15)
+    }
+
+    func cancelAccountLogin(accountNumber: Int) async {
+        Haptics.light()
+        if isDemo {
+            if let idx = accounts.firstIndex(where: { $0.accountNumber == accountNumber }) {
+                accounts[idx].authFlow = nil
+            }
+            return
+        }
+        _ = await sendAccountsOp("cancel", extra: ["account": accountNumber], timeoutSeconds: 12)
+    }
+
+    func renameAccount(accountNumber: Int, nickname: String) async -> (ok: Bool, error: String?) {
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        Haptics.light()
+        if isDemo {
+            if let idx = accounts.firstIndex(where: { $0.accountNumber == accountNumber }) {
+                if trimmed.isEmpty {
+                    let fallback = "Account \(accountNumber)"
+                    accounts[idx].label = fallback
+                    accounts[idx].isDefaultLabel = true
+                    showToast("Using email (\(accounts[idx].displayTitle))")
+                } else {
+                    accounts[idx].label = trimmed
+                    accounts[idx].isDefaultLabel = GodTermAccount.isAutoGeneratedLabel(trimmed)
+                    showToast("Renamed to \(accounts[idx].displayTitle)")
+                }
+            }
+            return (true, nil)
+        }
+
+        let resp = await sendAccountsOp("rename", extra: ["account": accountNumber, "label": trimmed], timeoutSeconds: 15)
+        if resp["ok"] as? Bool == false {
+            let err = resp["error"] as? String ?? "Could not update nickname"
+            showToast(err)
+            return (false, err)
+        }
+        let said = (resp["said"] as? String) ?? (trimmed.isEmpty ? "Cleared nickname" : "Renamed to \(trimmed)")
+        showToast(said)
+        return (true, nil)
     }
 
     // MARK: - Generic Request / Tool Helpers
@@ -1741,7 +2123,7 @@ final class GodTermClient: ObservableObject {
                 if crossHarness {
                     tabs[idx].model = ""
                 }
-                showToast("Moved \(tab.name) → \(destAcc.label)")
+                showToast("Moved \(tab.name) → \(destAcc.displayTitle)")
                 return (true, tab.id, nil, nil)
             }
             return (false, nil, nil, "Account not found")
@@ -1770,7 +2152,7 @@ final class GodTermClient: ObservableObject {
 
         let newId = Self.extractResultTabId(from: resp)
         await refreshState()
-        let destLabel = destAcc?.label ?? (resp["to"] as? String ?? "account \(toAccount)")
+        let destLabel = destAcc?.displayTitle ?? (resp["to"] as? String ?? "account \(toAccount)")
         showToast((resp["say"] as? String) ?? "Moved \(tab.name) → \(destLabel)")
         return (true, newId, nil, nil)
     }

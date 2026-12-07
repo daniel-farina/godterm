@@ -3,6 +3,7 @@ import { send, tool } from './conn.js';
 import { S, tabById } from './state.js';
 import { md } from './md.js';
 import { HARNESS, harnessOf, hbadge } from './avatar.js';
+import { extractImagePaths, renderInlineThumbsHtml, bindImageContainer, openImageViewer } from './imgviewer.js';
 
 function summarizeTools(tools) {
   if (!tools?.length) return '';
@@ -31,6 +32,18 @@ export class Reader {
     this.pageLimit = isDesk() ? 12 : 8;
     this.loadedLimit = this.pageLimit;
     this.turnCache = new Map();
+    this.imageCount = 0;
+    this.lastImgSig = '';
+
+    this.barTitle = h('span.rdr-bar-t', {}, 'Conversation');
+    this.galleryCnt = h('span.rdr-imgs-cnt', { hidden: true }, '0');
+    this.galleryBtn = h('button.rdr-imgs-btn', {
+      type: 'button',
+      title: 'View all images shared in this session',
+      'aria-label': 'Session images',
+      onclick: () => openImageViewer({ tabId: this.pane.id, inlineImages: this.collectInlineImages() }),
+    }, h('span.rdr-imgs-ic', { html: icon('image') }), h('span', {}, 'Images'), this.galleryCnt);
+    this.bar = h('div.rdr-bar', {}, this.barTitle, this.galleryBtn);
 
     this.stream = h('div.rdr-stream', { role: 'log', 'aria-label': 'Conversation transcript' });
     this.askBox = h('div.rdr-asks', { hidden: true });
@@ -93,7 +106,12 @@ export class Reader {
       h('div.rdr-comp-row', {}, this.imgBtn, this.ta, this.stopBtn, this.sendBtn),
       this.modeHint);
 
-    this.el = h('div.rdr', { hidden: true }, this.stream, this.askBox, this.queueBox, this.comp);
+    this.el = h('div.rdr', { hidden: true }, this.bar, this.stream, this.askBox, this.queueBox, this.comp);
+
+    bindImageContainer(this.stream, {
+      getTabId: () => this.pane.id,
+      getInlineImages: () => this.collectInlineImages(),
+    });
 
     this.stream.addEventListener('click', (e) => {
       const more = e.target.closest('.rdr-more');
@@ -162,6 +180,8 @@ export class Reader {
       this.lastSig = '';
       this.loadedLimit = this.pageLimit;
       this.turnCache.clear();
+      this.imageCount = 0;
+      this.lastImgSig = '';
       this.stream.innerHTML = '';
       this.pane.flushOutput?.();
     }
@@ -179,6 +199,9 @@ export class Reader {
     this.pageLimit = isDesk() ? 12 : 8;
     this.loadedLimit = this.pageLimit;
     this.turnCache.clear();
+    this.imageCount = 0;
+    this.lastImgSig = '';
+    this.paintBar();
     this.refresh(true);
     this.paintAux();
   }
@@ -257,6 +280,8 @@ export class Reader {
           requestAnimationFrame(() => { this.stream.scrollTop = this.stream.scrollHeight; });
         }
       }
+      this.paintBar();
+      this.refreshImageCount(sig);
       this.paintAux();
     } finally {
       this.loading = false;
@@ -264,13 +289,69 @@ export class Reader {
     }
   }
 
+  paintBar() {
+    const t = tabById(this.pane.id);
+    const total = this.totalTurns || this.turns.length;
+    const label = t?.name || 'Conversation';
+    this.barTitle.textContent = total > 0 ? `${label} · ${total} ${total === 1 ? 'turn' : 'turns'}` : label;
+    this.galleryBtn.disabled = !this.pane.id;
+    const n = this.imageCount;
+    this.galleryCnt.hidden = n <= 0;
+    this.galleryCnt.textContent = String(n);
+    this.galleryBtn.classList.toggle('has-imgs', n > 0);
+  }
+
+  async refreshImageCount(sig) {
+    const id = this.pane.id;
+    if (!id || !this.open) return;
+    const key = `${id}|${sig}`;
+    if (key === this.lastImgSig) return;
+    this.lastImgSig = key;
+    try {
+      const r = await tool('tab_images', { tab: id }, 12000);
+      if (!this.open || this.pane.id !== id) return;
+      const res = r?.result || r;
+      if (typeof res?.total === 'number') {
+        this.imageCount = res.total;
+        this.paintBar();
+      }
+    } catch {}
+  }
+
+  collectInlineImages() {
+    const out = [];
+    const seen = new Set();
+    const push = (item, sender) => {
+      const p = typeof item === 'string' ? item : item?.path;
+      if (!p || seen.has(p)) return;
+      seen.add(p);
+      out.push(typeof item === 'string' ? { path: item, sender } : { ...item, sender });
+    };
+    for (const turn of this.turns) {
+      for (const it of turn.user_images || []) push(it, 'user');
+      for (const p of extractImagePaths(turn.user)) push(p, 'user');
+      for (const it of turn.assistant_images || []) push(it, 'agent');
+      for (const p of extractImagePaths(turn.assistant)) push(p, 'agent');
+    }
+    return out;
+  }
+
   renderTurnHtml(turn, idx) {
-    const key = `${idx}|${turn.user?.length || 0}|${turn.thinking?.length || 0}|${turn.assistant?.length || 0}|${turn.tools?.length || 0}|${(turn.assistant || '').slice(-32)}`;
+    const uImgs = [
+      ...(Array.isArray(turn.user_images) ? turn.user_images : []),
+      ...extractImagePaths(turn.user),
+    ];
+    const aImgs = [
+      ...(Array.isArray(turn.assistant_images) ? turn.assistant_images : []),
+      ...extractImagePaths(turn.assistant),
+    ];
+    const key = `${this.tabId}|${idx}|${turn.user?.length || 0}|${turn.thinking?.length || 0}|${turn.assistant?.length || 0}|${turn.tools?.length || 0}|${uImgs.length}|${aImgs.length}|${(turn.assistant || '').slice(-32)}`;
     const cached = this.turnCache.get(key);
     if (cached !== undefined) return cached;
     let out = '';
     if (turn.user) {
-      out += `<div class="rdr-u"><div class="rdr-ub">${md(turn.user)}</div></div>`;
+      const uStrip = renderInlineThumbsHtml(uImgs, 'user', this.tabId);
+      out += `<div class="rdr-u"><div class="rdr-ub">${md(turn.user)}${uStrip}</div></div>`;
     }
     if (turn.thinking) {
       out += `<details class="rdr-trace rdr-think"><summary><span class="rdr-tic">✦</span><span>Thinking</span></summary><div class="rdr-tlist">${md(turn.thinking)}</div></details>`;
@@ -282,7 +363,8 @@ export class Reader {
       out += `<details class="rdr-trace"><summary><span class="rdr-tic">⚡</span><span>${esc(summarizeTools(turn.tools))}</span></summary><div class="rdr-tlist">${uniq.map((x) => `<code>${esc(x)}</code>`).join('')}</div></details>`;
     }
     if (turn.assistant) {
-      out += `<div class="rdr-a">${md(turn.assistant)}</div>`;
+      const aStrip = renderInlineThumbsHtml(aImgs, 'agent', this.tabId);
+      out += `<div class="rdr-a">${md(turn.assistant)}${aStrip}</div>`;
     }
     if (this.turnCache.size > 64) this.turnCache.clear();
     this.turnCache.set(key, out);

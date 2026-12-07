@@ -1,10 +1,10 @@
 import { $, h, on, emit, store, toast, uidOf, isDesk, isTouch, DESK, paintIcons, tcPaint, icon } from './util.js';
 import { send, sendInput, KIND, conn, tool, gzOk } from './conn.js';
 import { openSheet, closeSheet } from './sheet.js';
-import { S, tabById } from './state.js';
+import { S, tabById, acctOf } from './state.js';
 import { dlog } from './debuglog.js';
-import { paintAvatar } from './avatar.js';
-import { emailOf, setEmailsOn } from './emails.js';
+import { paintAvatar, HARNESS } from './avatar.js';
+import { accountTitle, accountSub, setEmailsOn } from './emails.js';
 import { ownTextarea } from './textinput.js';
 import { Ebv, ebvAvailable, ebvShown, toggleEbv, openEbvUrl } from './ebv.js';
 import { TabShell, shellShown, shellRunning, toggleShell, SHELL_ICON_SVG, pillLabelFor, decoratePromptWithShellContext } from './shell.js';
@@ -182,7 +182,7 @@ export const setInputHook = (fn) => (inputHook = fn);
 
 export function sharingOf(t) {
   const a = t && S.accounts.find((x) => x.account === t.account);
-  return a?.sharing ? { ...a.sharing, label: a.label || '' } : null;
+  return a?.sharing ? { ...a.sharing, label: accountTitle(a) } : null;
 }
 
 export function paintSharingBtn(b, sh) {
@@ -341,6 +341,9 @@ class Pane {
     this.reader = new Reader(this);
     this.body = h('div.pane-body', {}, this.host, this.reader.el, this.msg, this.hint, this.fz);
 
+    this.authBar = h('div.auth-bar', { hidden: true, role: 'alert' });
+    this.authKey = '';
+    this.authDismissed = '';
     this.lease = h('div.lease-bar', { hidden: true });
     this.ebv = new Ebv(this);
     this.split = h('div.pane-split', {}, this.body, this.ebv.grip, this.ebv.el);
@@ -348,7 +351,7 @@ class Pane {
     this.ask = h('div.ask-bar', { hidden: true, role: 'region', 'aria-label': 'GodTerm needs your OK' });
     this.dropBadge = h('span.dz-badge', {}, 'Split Right');
     this.dropZone = h('div.drop-zone', { hidden: true, 'aria-hidden': 'true' }, this.dropBadge);
-    this.el.append(this.head, this.lease, this.ask, this.split, this.shell.grip, this.shell.el, this.dropZone);
+    this.el.append(this.head, this.authBar, this.lease, this.ask, this.split, this.shell.grip, this.shell.el, this.dropZone);
     paintIcons(this.head);
     this.el.addEventListener('pointerdown', () => {
       panes.focus(this.i);
@@ -786,8 +789,91 @@ class Pane {
       this.rt.dataset.s = warn ? 'warn' : 'on';
       this.rt.title = warn ? 'Route ' + rt.name + ': ' + (rt.detail || rt.state) : 'This tab\'s agent goes through the route ' + rt.name + '. Tap to change';
     }
+    this.paintAuth(t);
     this.paintLease(t);
     this.paintAsk();
+  }
+
+  paintAuth(t) {
+    const a = t ? acctOf(t.account) : null;
+    const expired = !!(t && (t.auth_expired || a?.login_state === 'expired' || a?.login_state === 'logged_out'));
+    if (!expired) {
+      this.authDismissed = '';
+      if (this.authKey) {
+        this.authKey = '';
+        this.authBar.hidden = true;
+        this.authBar.replaceChildren();
+      }
+      return;
+    }
+    const sig = [t.id, t.account, t.auth_message || '', a?.login_state || ''].join('|');
+    if (this.authDismissed === sig) {
+      this.authBar.hidden = true;
+      return;
+    }
+    const flowActive = !!(a?.auth_flow && !['done', 'failed'].includes(a.auth_flow.stage));
+    const acctName = accountTitle(a) || t.account_label || '';
+    const harnessName = HARNESS[t.harness || a?.harness] || 'Claude';
+    const key = [sig, acctName, flowActive ? a.auth_flow.stage : '', t.running !== false].join('|');
+    if (key === this.authKey) {
+      this.authBar.hidden = false;
+      return;
+    }
+    this.authKey = key;
+
+    const headline = t.auth_message
+      ? `${harnessName} signed out — ${t.auth_message}`
+      : a?.login_state === 'expired'
+        ? `${acctName || harnessName} session expired`
+        : `${acctName || harnessName} is signed out`;
+    const subText = acctName && !headline.includes(acctName) ? acctName : '';
+    const canSlash = t.running !== false && (!t.harness || ['claude', 'grok', 'codex'].includes(t.harness));
+    const sev = a?.login_state === 'expired' || t.auth_expired ? 'err' : 'warn';
+
+    const reloginBtn = h('button.btn.pri.sm.auth-relogin', {
+      type: 'button',
+      onclick: (e) => {
+        e.stopPropagation();
+        if (t.account != null) import('./accounts.js').then((m) => m.reloginAccount(t.account));
+      },
+    }, flowActive ? 'Continue sign-in' : 'Re-login');
+
+    const slashBtn = canSlash ? h('button.btn.sm.auth-slash', {
+      type: 'button',
+      title: 'Send /login directly into this terminal',
+      onclick: (e) => {
+        e.stopPropagation();
+        if (this.reader?.open) this.toggleReader(false);
+        const uid = uidOf(t.id);
+        if (uid) {
+          sendInput(uid, '/login\r');
+          toast('Sent /login to terminal', 'info');
+          this.term?.focus();
+        }
+      },
+    }, 'Run /login') : null;
+
+    const closeBtn = h('button.ib.auth-x', {
+      type: 'button',
+      title: 'Dismiss until re-triggered',
+      'aria-label': 'Dismiss sign-in banner',
+      html: icon('x'),
+      onclick: (e) => {
+        e.stopPropagation();
+        this.authDismissed = sig;
+        this.authBar.hidden = true;
+      },
+    });
+
+    this.authBar.className = 'auth-bar ' + sev;
+    this.authBar.replaceChildren(
+      h('span.auth-ic', { 'aria-hidden': 'true', html: icon('shieldalert') }),
+      h('div.auth-tx', {},
+        h('b.auth-h', {}, headline),
+        subText ? h('span.auth-sub', {}, subText) : null),
+      h('div.auth-acts', {}, reloginBtn, slashBtn, closeBtn),
+    );
+    this.authBar.hidden = false;
   }
 
   paintAsk() {
@@ -819,11 +905,13 @@ class Pane {
     const g = t?.git_facts;
     const git = g?.branch ? [g.branch, g.dirty ? g.dirty + ' changed' : '', g.unpushed ? '↑' + g.unpushed : '', g.behind ? '↓' + g.behind : ''].filter(Boolean).join(' ') : '';
 
-    const email = t && emailOf(S.accounts.find((x) => x.account === t.account));
+    const a = t && S.accounts.find((x) => x.account === t.account);
+    const acctTitle = accountTitle(a) || t?.account_label || '';
+    const subEmail = accountSub(a);
     const bits = t ? [
       t.folder && ['pm-dir', t.folder, t.folder_full || t.folder],
-      t.account_label && ['pm-acct', t.account_label],
-      email && ['pm-email', email],
+      acctTitle && ['pm-acct', acctTitle],
+      subEmail && ['pm-email', subEmail],
       t.model && ['pm-model', t.model + (t.effort ? ' · ' + t.effort : '')],
       git && ['pm-git', git],
       t.state && ['pm-state', t.state],

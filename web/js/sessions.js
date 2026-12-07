@@ -5,6 +5,7 @@ import { openSheet, closeSheet } from './sheet.js';
 import { panes } from './term.js';
 import { run, li, openSession, closedCards, archivedCards } from './manage.js';
 import { HARNESS_NAMES, plainConfirm } from './lost.js';
+import { accountTitle } from './emails.js';
 
 const SORTS = [['modified', 'Modified'], ['created', 'Created'], ['messages', 'Messages'], ['tokens', 'Tokens'], ['context', 'Context'], ['project', 'Project'], ['source', 'Account'], ['title', 'Title'], ['oldest', 'Oldest']];
 const WHEN = [['', 'Any time'], ['today', 'Today'], ['yesterday', 'Since yesterday'], ['3 days', '3 days'], ['last week', 'Last week'], ['30 days', '30 days']];
@@ -80,11 +81,11 @@ async function query() {
     const acct = S.accounts.find((a) => String(a.account) === f.source);
     if (acct?.harness === 'antigravity' && v.plain_antigravity > 0) {
       box.append(h('div.empty.plain-hint', {},
-        h('div.eh', {}, `${acct.label} has no session that matches, but ${v.plain_antigravity} ${v.plain_antigravity === 1 ? 'conversation was' : 'conversations were'} made with agy in a plain terminal.`),
+        h('div.eh', {}, `${accountTitle(acct)} has no session that matches, but ${v.plain_antigravity} ${v.plain_antigravity === 1 ? 'conversation was' : 'conversations were'} made with agy in a plain terminal.`),
         h('button.btn.sm', { type: 'button', onclick: () => { f.source = 'main'; f.harness = 'antigravity'; store.set('sessf', f); limit = PAGE; sessionsSheet(); } }, 'Show them')));
     } else if (acct?.harness === 'cursor' && v.plain_cursor > 0) {
       box.append(h('div.empty.plain-hint', {},
-        h('div.eh', {}, `${acct.label} has no isolated session yet, but ${v.plain_cursor} Cursor ${v.plain_cursor === 1 ? 'session was' : 'sessions were'} found in ~/.cursor.`),
+        h('div.eh', {}, `${accountTitle(acct)} has no isolated session yet, but ${v.plain_cursor} Cursor ${v.plain_cursor === 1 ? 'session was' : 'sessions were'} found in ~/.cursor.`),
         h('button.btn.sm', { type: 'button', onclick: () => { f.source = 'main'; f.harness = 'cursor'; store.set('sessf', f); limit = PAGE; sessionsSheet(); } }, 'Show them')));
     }
     box.append(emptyState('No sessions match', active.length ? `Filters on: ${active.join(' · ')}. Fewer filters, or another word, may find it.` : 'Sessions appear here once an agent has run in a tab.',
@@ -93,10 +94,10 @@ async function query() {
   box.hidden = false;
 }
 
-const acctOpts = () => [['', 'All accounts'], ['main', 'Main'], ...S.accounts.map((a) => [String(a.account), a.label])];
+const acctOpts = () => [['', 'All accounts'], ['main', 'Main'], ...S.accounts.map((a) => [String(a.account), accountTitle(a)])];
 
 function row(s) {
-  const acct = typeof s.source === 'number' ? S.accounts.find((a) => a.account === s.source)?.label || 'Account ' + s.source : s.source;
+  const acct = typeof s.source === 'number' ? accountTitle(S.accounts.find((a) => a.account === s.source)) || 'Account ' + s.source : s.source;
   const tok = s.tokens ? kfmt((s.tokens.new_input || 0) + (s.tokens.output || 0)) + ' tok' : '';
   return h('div.srow', { role: 'button', tabindex: 0, onclick: () => open(s) },
     h('div.st', {}, h('b', {}, s.title || s.first_prompt || s.id), s.live ? h('span.tagl.live', {}, s.open_in_tab ? 'open' : 'live') : null, h('span.tagl', {}, s.harness || '')),

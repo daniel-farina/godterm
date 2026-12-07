@@ -2,7 +2,7 @@ import { $, h, icon, fuzzy, shortPath, toast } from './util.js';
 import { S } from './state.js';
 import { panes } from './term.js';
 import { getGroupMode, setGroupMode } from './tabs.js';
-import { privacyState, setEmailsOn, setBlurList, setBlurConsole, setDemoPrivacy } from './emails.js';
+import { privacyState, setEmailsOn, setBlurList, setBlurConsole, setDemoPrivacy, tabAccountTitle } from './emails.js';
 
 let root = null;
 let inputEl = null;
@@ -18,8 +18,9 @@ function buildItems(q) {
   const curId = panes.focused()?.id;
   for (const t of S.tabs || []) {
     const folder = t.folder ? shortPath(t.folder) : '';
-    const sub = [folder, t.account_label, t.state].filter(Boolean).join(' · ');
-    const hay = [t.name, t.folder, t.account_label, t.model, t.id, t.state].filter(Boolean).join(' ');
+    const acct = tabAccountTitle(t);
+    const sub = [folder, acct, t.state].filter(Boolean).join(' · ');
+    const hay = [t.name, t.folder, acct, t.account_label, t.model, t.id, t.state].filter(Boolean).join(' ');
     if (!q || fuzzy(hay, q)) {
       out.push({
         group: 'Tabs',

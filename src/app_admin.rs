@@ -320,6 +320,23 @@ impl App {
     }
 
     pub fn admin_tool(&mut self, tool: &str, args: &Value) -> Option<Result<Value, String>> {
+        if tool == "relogin_account" && self.web_caller {
+            let r = (|| -> Result<Value, String> {
+                let a = self.account_arg(args.get("account").unwrap_or(&Value::Null))?;
+                let uid = self.acct_start_login(a, false)?;
+                self.admin_record(&format!(
+                    "login started for {}",
+                    self.cfg.accounts[a].display()
+                ));
+                self.web_changed();
+                Ok(ok(json!({
+                    "account": a + 1,
+                    "tab": uid,
+                    "say": format!("Starting the login for {}.", self.cfg.accounts[a].display()),
+                })))
+            })();
+            return Some(r);
+        }
         if WRITE_TOOLS.contains(&tool) {
             let confirming =
                 args.get("confirm_token").is_some() || args.get("reissue_token").is_some();
@@ -827,15 +844,16 @@ impl App {
                 ))
             }
             "add_account" => {
-                let label = s("label")
-                    .filter(|l| !l.trim().is_empty())
-                    .ok_or("the new account's name")?;
                 let requested = s("harness").unwrap_or_else(|| "claude".into());
                 if !crate::harness::NAMES.contains(&requested.trim().to_lowercase().as_str()) {
                     return Err(format!("Unknown harness: {requested}"));
                 }
                 let agent = Harness::of(&requested);
                 let harness = agent.name();
+                let label = s("label")
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| self.default_account_label(harness));
                 if agent != Harness::Claude && !agent.installed(&self.cfg) {
                     return Err(format!("{} is not installed (or set {})", agent.label(), agent.bin_key()));
                 }

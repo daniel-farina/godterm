@@ -3,6 +3,7 @@ import { tool } from './conn.js';
 import { S } from './state.js';
 import { openMenu, closeSheet } from './sheet.js';
 import { HCOLOR, HARNESS, hlogo } from './avatar.js';
+import { accountTitle } from './emails.js';
 
 let styled = false;
 function ensureStyle() {
@@ -117,9 +118,13 @@ function buildControls(compact, onPicked) {
     h('span.ast-ptxt', {}, h('b', {}, p.name || HARNESS[id] || id), h('small', {}, sub)));
   }));
 
+  const acctTitle = (a) => {
+    const full = a?.account != null ? (S.accounts || []).find((x) => x.account === a.account) : null;
+    return accountTitle(full || a) || a?.label || '';
+  };
   const accts = (curProv?.accounts || []).filter((a) => a.account != null);
-  const autoTarget = activeAcct?.label
-    || accts.filter((a) => a.logged_in).sort((a, b) => (b.left_pct ?? 50) - (a.left_pct ?? 50))[0]?.label
+  const autoTarget = (activeAcct ? acctTitle(activeAcct) : '')
+    || acctTitle(accts.filter((a) => a.logged_in).sort((a, b) => (b.left_pct ?? 50) - (a.left_pct ?? 50))[0])
     || 'signed-in account';
 
   const arows = [];
@@ -150,7 +155,7 @@ function buildControls(compact, onPicked) {
         },
       },
       h('span.ast-amain', {},
-        h('b', {}, a.label),
+        h('b', {}, acctTitle(a)),
         h('small', {}, a.logged_in ? 'Pin assistant to this account (falls back if signed out)' : 'Sign in under Accounts & Usage first')),
       h('span.ast-abadge', {}, leftTxt)));
     }

@@ -126,6 +126,10 @@ impl App {
             .filter(|&a| !self.accounts[a].login.logged_in())
         {
             needs = Some(format!("a login: account {} is logged out", a + 1));
+        } else if running && self.tab_auth_expired(s, t).is_some() {
+            if let Some(msg) = self.tab_auth_expired(s, t) {
+                needs = Some(format!("a login: {msg}"));
+            }
         } else if let Some(l) = label.filter(|l| {
             matches!(
                 l,

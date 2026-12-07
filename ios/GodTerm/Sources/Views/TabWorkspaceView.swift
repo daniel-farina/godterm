@@ -32,6 +32,7 @@ struct TabWorkspaceView: View {
     @State private var showTabActionsSheet = false
     @State private var showDuplicateSheet = false
     @State private var showMoveSheet = false
+    @State private var showReloginSheet = false
     @State private var showReloadConfirm = false
     @State private var showCloseConfirm = false
     @State private var showQuickKeys = false
@@ -85,6 +86,11 @@ struct TabWorkspaceView: View {
 
                 if mode == .chat {
                     chatStreamView(tab: tab)
+                    let authStatus = client.isAuthExpired(for: tab, turns: turns)
+                    if authStatus.expired {
+                        authExpiredBanner(tab: tab, message: authStatus.message)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     zeroLagComposerBar(tab: tab)
                 } else {
                     terminalView(tab: tab)
@@ -113,8 +119,23 @@ struct TabWorkspaceView: View {
                 },
                 onTabRemoved: {
                     dismiss()
+                },
+                onSwitchToTerminal: {
+                    mode = .terminal
                 }
             )
+        }
+        .sheet(isPresented: $showReloginSheet) {
+            if let tab {
+                let accNum = tab.accountNumber ?? tab.sameAccount(in: client.accounts)?.accountNumber ?? 1
+                ReloginAccountSheet(
+                    accountNumber: accNum,
+                    tab: tab,
+                    onSwitchToTerminal: {
+                        mode = .terminal
+                    }
+                )
+            }
         }
         .sheet(isPresented: $showDuplicateSheet) {
             if let tab {
@@ -339,7 +360,7 @@ struct TabWorkspaceView: View {
                     }
                 }
 
-                Section(tab.folder) {
+                Section("\(tab.displayAccountName(using: client.accounts)) · \(tab.folder)") {
                     Button {
                         showGitSheet = true
                     } label: {
@@ -473,6 +494,16 @@ struct TabWorkspaceView: View {
                     }
 
                     Section("Tab & Session") {
+                        let isExpiredHere = client.isAuthExpired(for: tab, turns: turns).expired
+                        if isExpiredHere || ["claude", "grok"].contains(tab.harness.lowercased()) {
+                            Button {
+                                Haptics.light()
+                                showReloginSheet = true
+                            } label: {
+                                Label("Re-login Account", systemImage: "person.badge.key.fill")
+                            }
+                        }
+
                         Button {
                             renameDraft = tab.name
                             showRenameAlert = true
@@ -948,6 +979,78 @@ $ git status -sb
                 .padding(14)
             }
         }
+    }
+
+    private func authExpiredBanner(tab: GodTermTab, message: String) -> some View {
+        let harnessName = GodTermTheme.harnessDisplayName(tab.harness)
+        let matchedAccount = tab.sameAccount(in: client.accounts)
+        let emailOrAccount = matchedAccount?.nonEmptyEmail ?? matchedAccount?.displayTitle
+        let subtitleParts = [message, emailOrAccount].compactMap { $0 }.filter { !$0.isEmpty }
+        let subtitle = subtitleParts.joined(separator: " · ")
+
+        return HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(GodTermTheme.sand)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(harnessName) signed out")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(GodTermTheme.fg)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(GodTermTheme.sand.opacity(0.92))
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                client.sendRawKey(to: tab, sequence: "/login\r")
+                mode = .terminal
+            } label: {
+                Text("/login")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(GodTermTheme.sand)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(GodTermTheme.sand.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(GodTermTheme.sand.opacity(0.35), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("authExpiredSlashLoginButton")
+
+            Button {
+                Haptics.medium()
+                showReloginSheet = true
+            } label: {
+                Text("Re-login")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(GodTermTheme.sand, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("authExpiredReloginButton")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            GodTermTheme.sand.opacity(0.15),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(GodTermTheme.sand.opacity(0.55), lineWidth: 1.2)
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("authExpiredBanner")
     }
 
     private func zeroLagComposerBar(tab: GodTermTab) -> some View {

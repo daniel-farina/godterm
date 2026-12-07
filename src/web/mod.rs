@@ -726,6 +726,30 @@ impl Hub {
         } else {
             vec![]
         };
+        if req.path == "/api/chat-image" {
+            let Some(raw) = req.param("path") else {
+                return http::text(s, "400 Bad Request", "missing path");
+            };
+            return match crate::chat_images::read_for_web(raw) {
+                Ok((mime, body)) => http::respond(
+                    s,
+                    "200 OK",
+                    &[
+                        ("Content-Type", mime.to_string()),
+                        ("Cache-Control", "private, max-age=3600".into()),
+                        ("X-Content-Type-Options", "nosniff".into()),
+                    ],
+                    &body,
+                    req.method == "HEAD",
+                ),
+                Err(crate::chat_images::ServeError::NotFound) => {
+                    http::text(s, "404 Not Found", "not found")
+                }
+                Err(crate::chat_images::ServeError::Forbidden(msg)) => {
+                    http::text(s, "403 Forbidden", &msg)
+                }
+            };
+        }
         if let Some(name) = req.path.strip_prefix("/avatar/") {
             return match crate::tab_avatar::read_stored(name) {
                 Some(body) => http::respond(

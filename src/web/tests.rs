@@ -2742,3 +2742,72 @@ fn js_module_imports_resolve_against_embedded_exports() {
         errors.join("\n")
     );
 }
+
+#[test]
+fn http_chat_image_requires_auth_and_validates_paths() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (hub, tok, h, _rx) = test_hub("chat-image");
+    let p = hub.port;
+    let host = format!("127.0.0.1:{p}");
+    let cookie = format!("{}={}", auth::COOKIE, auth::cookie_value(&tok));
+
+    let img_dir = crate::assistant_images::dir();
+    std::fs::create_dir_all(&img_dir).unwrap();
+    let png = img_dir.join("sample.png");
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(&png, tiny_png).unwrap();
+    let enc = crate::chat_images::percent_encode_query(&png.to_string_lossy());
+
+    // Unauthenticated request MUST be rejected with 401
+    let r = get(
+        p,
+        &format!("GET /api/chat-image?path={enc} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    );
+    assert_eq!(status(&r), "401", "{r}");
+
+    // Authenticated valid image -> 200 with exact headers
+    let r = get(
+        p,
+        &format!(
+            "GET /api/chat-image?path={enc} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&r), "200", "{r}");
+    assert!(r.contains("Content-Type: image/png\r\n"), "{r}");
+    assert!(
+        r.contains("Cache-Control: private, max-age=3600\r\n"),
+        "{r}"
+    );
+    assert!(r.contains("X-Content-Type-Options: nosniff\r\n"), "{r}");
+
+    // Forbidden extension -> 403
+    let bad = crate::chat_images::percent_encode_query("/etc/passwd");
+    let r = get(
+        p,
+        &format!(
+            "GET /api/chat-image?path={bad} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&r), "403", "{r}");
+
+    // Missing image -> 404
+    let miss = crate::chat_images::percent_encode_query(
+        &img_dir.join("does-not-exist.png").to_string_lossy(),
+    );
+    let r = get(
+        p,
+        &format!(
+            "GET /api/chat-image?path={miss} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&r), "404", "{r}");
+
+    hub.stop();
+    let _ = std::fs::remove_dir_all(&h);
+}

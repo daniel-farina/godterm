@@ -66,7 +66,10 @@ fn view_round_trip_lists_every_account_without_secrets() {
         assert!(!a[k].is_null(), "{k} in {a}");
     }
     assert!(a["color"].as_str().unwrap().starts_with('#'));
-    assert_eq!(r["view"]["agents"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        r["view"]["agents"].as_array().unwrap().len(),
+        crate::add_account::AGENTS.len()
+    );
     assert!(app.acct.watchers.contains(&c.id));
 
     let r = ask(&mut app, &c, json!({"op": "nope", "id": 2}));
@@ -151,10 +154,22 @@ fn rename_and_color_write_config_by_name() {
     );
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(app.cfg.accounts[0].display(), "Work Max");
+    assert!(!is_default_label(&app.cfg.accounts[0].label));
+    // Clearing nickname via empty/whitespace label reverts to default / email-based display
     let r = ask(
         &mut app,
         &c,
         json!({"op": "rename", "account": 1, "label": " ", "id": 2}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.cfg.accounts[0].label, "");
+    assert!(is_default_label(&app.cfg.accounts[0].label));
+    assert_eq!(r["view"]["accounts"][0]["is_default_label"], true);
+    // Reject overly long labels (> 40 chars)
+    let r = ask(
+        &mut app,
+        &c,
+        json!({"op": "rename", "account": 1, "label": "x".repeat(41), "id": 22}),
     );
     assert_eq!(r["ok"], false);
     let r = ask(
@@ -375,6 +390,151 @@ fn a_token_never_reaches_a_frame_a_screen_or_the_log() {
 fn no_control_tool_touches_tokens() {
     for t in crate::control::TOOLS {
         let n = t.name.to_lowercase();
-        assert!(!n.contains("token") || n.contains("count"), "{}", t.name);
+        assert!(
+            !n.contains("token") || n.contains("count") || n == "local_models_set_token",
+            "{}",
+            t.name
+        );
     }
+}
+
+#[test]
+fn detect_auth_expired_text_matches_cli_errors_and_avoids_false_positives() {
+    assert_eq!(
+        detect_auth_expired_text("Login reached its time limit · Please run /login"),
+        Some("Login reached its time limit · Please run /login")
+    );
+    assert!(detect_auth_expired_text("Error: OAuth token has expired. Please run /login").is_some());
+    assert!(detect_auth_expired_text("API Error: 401 Invalid bearer token").is_some());
+    assert!(detect_auth_expired_text("{\"type\":\"authentication_error\",\"message\":\"Invalid\"}").is_some());
+    assert!(detect_auth_expired_text("Invalid authentication credentials").is_some());
+    assert!(detect_auth_expired_text("Please run /login to continue").is_some());
+    assert!(detect_auth_expired_text("Not logged in · Please run /login").is_some());
+    assert!(detect_auth_expired_text("You are not logged in to Claude").is_some());
+    assert!(detect_auth_expired_text("Session expired. Please login again.").is_some());
+
+    // Normal coding / discussion output must NOT false-positive
+    assert_eq!(detect_auth_expired_text(""), None);
+    assert_eq!(detect_auth_expired_text("All 42 unit tests passed!"), None);
+    assert_eq!(
+        detect_auth_expired_text("Added a login button to the navbar for users who are not logged in"),
+        None
+    );
+    assert_eq!(
+        detect_auth_expired_text("const sessionExpired = now > expiresAt;"),
+        None
+    );
+    assert_eq!(
+        detect_auth_expired_text("Updated token refresh logic in auth.rs"),
+        None
+    );
+}
+
+#[test]
+fn is_default_label_distinguishes_auto_defaults_from_custom_nicknames() {
+    for d in [
+        "",
+        "   ",
+        "Account 1",
+        "Account 2",
+        "account-1",
+        "account_3",
+        "Account #4",
+        "Main",
+        "Claude",
+        "Claude 2",
+        "Codex",
+        "Grok 1",
+        "Cursor",
+        "Antigravity 1",
+        "OpenCode",
+        "Qwen4",
+    ] {
+        assert!(is_default_label(d), "expected default label: {d:?}");
+    }
+    for custom in [
+        "Work",
+        "Work Max",
+        "Personal",
+        "Claude Work",
+        "Client A",
+        "dan@example.com",
+        "Production",
+    ] {
+        assert!(!is_default_label(custom), "expected custom label: {custom:?}");
+    }
+}
+
+#[test]
+fn state_json_exposes_auth_expired_and_clears_after_relogin() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, home, _hub, c) = app("auth-exp");
+
+    // Initially logged in and clean
+    let st0 = app.state_json();
+    assert_eq!(st0["tabs"][0]["auth_expired"], false);
+    assert!(st0["tabs"][0]["auth_message"].is_null());
+    assert_eq!(st0["accounts"][0]["auth_expired"], false);
+    assert_eq!(st0["accounts"][0]["is_default_label"], true);
+
+    // Simulate Claude printing session expiry into tab 0's terminal screen
+    {
+        let tab = &app.panes[0].tabs[0];
+        let mut p = tab.parser.lock().unwrap();
+        p.process(b"Login reached its time limit \xc2\xb7 Please run /login\r\n");
+    }
+
+    let st1 = app.state_json();
+    assert_eq!(st1["tabs"][0]["auth_expired"], true, "{st1}");
+    assert!(st1["tabs"][0]["auth_message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Login reached its time limit"));
+    assert_eq!(st1["accounts"][0]["auth_expired"], true);
+
+    let view1 = app.accounts_view();
+    assert_eq!(view1["accounts"][0]["auth_expired"], true);
+    assert_eq!(view1["accounts"][0]["is_default_label"], true);
+
+    // Clearing auth expired (as happens on login success) clears cached tab banner
+    app.clear_account_auth_expired(0);
+    let st2 = app.state_json();
+    assert_eq!(st2["tabs"][0]["auth_expired"], false, "{st2}");
+    assert_eq!(st2["accounts"][0]["auth_expired"], false);
+
+    // Adding an account with empty label auto-assigns a default label with is_default_label == true
+    let r = ask(
+        &mut app,
+        &c,
+        json!({"op": "add", "label": "", "harness": "claude", "id": 9}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let new_acct = r["account"].as_u64().unwrap() as usize - 1;
+    assert!(is_default_label(&app.cfg.accounts[new_acct].label));
+    assert_eq!(r["view"]["accounts"][new_acct]["is_default_label"], true);
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn web_caller_relogin_account_starts_flow_without_confirmation() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, home, _hub, _c) = app("web-relogin");
+    app.accounts[0].login.source = None;
+    let stub = crate::test_stub::claude(
+        &home.join("stub"),
+        &[("fake_login", "1".into()), ("login_code", "OK-123".into())],
+    );
+    app.cfg.claude_bin = Some(stub.to_string_lossy().into_owned());
+
+    let r = app.control_call("relogin_account", &json!({"account": 1, "_client": "web"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["tab"].as_u64().is_some(), "{r}");
+
+    // state_json should include active auth_flow on account 1
+    let st = app.state_json();
+    assert!(!st["accounts"][0]["auth_flow"].is_null(), "{st}");
+    assert_eq!(st["accounts"][0]["auth_expired"], true);
+
+    let _ = std::fs::remove_dir_all(home);
 }

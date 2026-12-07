@@ -20,6 +20,7 @@ struct TabsDashboardView: View {
     @State private var showSessionsSheet = false
     @State private var newTabPresetDir: String? = nil
     @State private var actionSheetTab: GodTermTab? = nil
+    @State private var reloginTab: GodTermTab? = nil
     @State private var duplicatingTab: GodTermTab? = nil
     @State private var movingTab: GodTermTab? = nil
     @State private var reloadingTab: GodTermTab? = nil
@@ -82,7 +83,9 @@ struct TabsDashboardView: View {
             }
             if !searchText.isEmpty {
                 let q = searchText.lowercased()
-                let hay = "\(tab.name) \(tab.folder) \(tab.accountLabel) \(tab.harness) \(tab.model) \(tab.preview) \(tab.gitFacts?.branch ?? "")".lowercased()
+                let displayAcc = tab.displayAccountName(using: client.accounts)
+                let accEmail = tab.sameAccount(in: client.accounts)?.email ?? ""
+                let hay = "\(tab.name) \(tab.folder) \(tab.accountLabel) \(displayAcc) \(accEmail) \(tab.harness) \(tab.model) \(tab.preview) \(tab.gitFacts?.branch ?? "")".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
@@ -130,7 +133,9 @@ struct TabsDashboardView: View {
 
         let grouped = Dictionary(grouping: filteredTabs) { tab -> String in
             switch grouping {
-            case .account: return tab.accountLabel
+            case .account:
+                if let num = tab.accountNumber { return "acc-\(num)" }
+                return tab.displayAccountName(using: client.accounts)
             case .project: return tab.projectName
             case .harness: return tab.harness.lowercased()
             case .status:
@@ -147,8 +152,12 @@ struct TabsDashboardView: View {
                 return (order[lhs] ?? 9) < (order[rhs] ?? 9)
             }
             if grouping == .account {
-                let la = client.accounts.first(where: { $0.label == lhs })?.accountNumber ?? 999
-                let ra = client.accounts.first(where: { $0.label == rhs })?.accountNumber ?? 999
+                let la = grouped[lhs]?.first?.accountNumber
+                    ?? client.accounts.first(where: { $0.displayTitle == lhs || $0.label == lhs })?.accountNumber
+                    ?? 999
+                let ra = grouped[rhs]?.first?.accountNumber
+                    ?? client.accounts.first(where: { $0.displayTitle == rhs || $0.label == rhs })?.accountNumber
+                    ?? 999
                 if la != ra { return la < ra }
             }
             return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
@@ -157,10 +166,16 @@ struct TabsDashboardView: View {
         return sortedKeys.map { key in
             let sectionTabs = sortTabs(grouped[key] ?? [])
             let matchedAccount: GodTermAccount? = grouping == .account
-                ? (client.accounts.first(where: { $0.label == key })
-                    ?? sectionTabs.first?.accountNumber.flatMap { num in client.accounts.first(where: { $0.accountNumber == num }) })
+                ? (sectionTabs.first?.sameAccount(in: client.accounts)
+                    ?? client.accounts.first(where: { $0.displayTitle == key || $0.label == key }))
                 : nil
-            let title: String = grouping == .harness ? GodTermTheme.harnessDisplayName(key) : key
+            let title: String = {
+                switch grouping {
+                case .harness: return GodTermTheme.harnessDisplayName(key)
+                case .account: return matchedAccount?.displayTitle ?? sectionTabs.first?.displayAccountName(using: client.accounts) ?? key
+                default: return key
+                }
+            }()
             let folder: String? = grouping == .project ? sectionTabs.first?.folder : nil
             return SectionGroup(
                 id: "\(grouping.rawValue)-\(key)",
@@ -228,6 +243,21 @@ struct TabsDashboardView: View {
                 tabId: tab.id,
                 onOpenTab: { openedId in
                     navigateToTab(openedId)
+                },
+                onSwitchToTerminal: {
+                    client.pendingOpenMode = "terminal"
+                    navigateToTab(tab.id)
+                }
+            )
+        }
+        .sheet(item: $reloginTab) { tab in
+            let accNum = tab.accountNumber ?? tab.sameAccount(in: client.accounts)?.accountNumber ?? 1
+            ReloginAccountSheet(
+                accountNumber: accNum,
+                tab: tab,
+                onSwitchToTerminal: {
+                    client.pendingOpenMode = "terminal"
+                    navigateToTab(tab.id)
                 }
             )
         }
@@ -362,26 +392,74 @@ struct TabsDashboardView: View {
                             }
 
                             ForEach(section.tabs) { tab in
-                                Group {
-                                    if isSplit {
-                                        Button {
-                                            Haptics.light()
-                                            splitSelectedTabId = tab.id
-                                        } label: {
-                                            TabRowCard(tab: tab)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                                        .stroke(splitSelectedTabId == tab.id ? GodTermTheme.sage.opacity(0.6) : Color.clear, lineWidth: 1.5)
+                                let authExpired = client.isAuthExpired(for: tab).expired
+                                let isSelectedSplit = isSplit && splitSelectedTabId == tab.id
+                                VStack(spacing: 0) {
+                                    Group {
+                                        if isSplit {
+                                            Button {
+                                                Haptics.light()
+                                                splitSelectedTabId = tab.id
+                                            } label: {
+                                                TabRowCard(
+                                                    tab: tab,
+                                                    accountDisplayName: grouping == .account ? nil : tab.displayAccountName(using: client.accounts)
                                                 )
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            NavigationLink(value: tab.id) {
+                                                TabRowCard(
+                                                    tab: tab,
+                                                    accountDisplayName: grouping == .account ? nil : tab.displayAccountName(using: client.accounts)
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+
+                                    if authExpired {
+                                        Divider().overlay(GodTermTheme.sand.opacity(0.28))
+                                        Button {
+                                            Haptics.medium()
+                                            reloginTab = tab
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .font(.caption2.weight(.bold))
+                                                Text("Sign in needed")
+                                                    .font(.caption2.weight(.bold))
+                                                Spacer()
+                                                Text("Re-login")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(Color.black)
+                                                    .padding(.horizontal, 9)
+                                                    .padding(.vertical, 3)
+                                                    .background(GodTermTheme.sand, in: Capsule())
+                                            }
+                                            .foregroundStyle(GodTermTheme.sand)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .background(GodTermTheme.sand.opacity(0.12))
+                                            .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
-                                    } else {
-                                        NavigationLink(value: tab.id) {
-                                            TabRowCard(tab: tab)
-                                        }
-                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("signInNeededBadge_\(tab.id)")
                                     }
                                 }
+                                .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(
+                                            isSelectedSplit
+                                                ? GodTermTheme.sage.opacity(0.6)
+                                                : (authExpired
+                                                    ? GodTermTheme.sand.opacity(0.65)
+                                                    : (tab.needsAttention ? GodTermTheme.sand.opacity(0.45) : GodTermTheme.border)),
+                                            lineWidth: (isSelectedSplit || authExpired) ? 1.4 : 1
+                                        )
+                                )
                                 .overlay(alignment: .topTrailing) {
                                     Button {
                                         Haptics.light()
@@ -543,9 +621,16 @@ struct TabsDashboardView: View {
 
             Text(section.title)
                 .font(.caption.weight(.bold))
-                .textCase(.uppercase)
+                .textCase(section.title.contains("@") ? nil : .uppercase)
                 .foregroundStyle(GodTermTheme.faint)
                 .lineLimit(1)
+
+            if let accSub = section.account?.displaySubtitle {
+                Text("· \(accSub)")
+                    .font(.caption2)
+                    .foregroundStyle(GodTermTheme.faint.opacity(0.8))
+                    .lineLimit(1)
+            }
 
             Spacer(minLength: 4)
 
@@ -591,6 +676,15 @@ struct TabsDashboardView: View {
             actionSheetTab = tab
         } label: {
             Label("All Tab Actions…", systemImage: "slider.horizontal.3")
+        }
+
+        if client.isAuthExpired(for: tab).expired || ["claude", "grok"].contains(tab.harness.lowercased()) {
+            Button {
+                Haptics.light()
+                reloginTab = tab
+            } label: {
+                Label("Re-login Account", systemImage: "person.badge.key.fill")
+            }
         }
 
         Divider()
@@ -908,6 +1002,7 @@ struct TabsDashboardView: View {
 
 private struct TabRowCard: View {
     let tab: GodTermTab
+    var accountDisplayName: String? = nil
 
     private var statusColor: Color {
         if tab.needsAttention { return GodTermTheme.sand }
@@ -1018,7 +1113,12 @@ private struct TabRowCard: View {
 
                 Spacer(minLength: 4)
 
-                if !tab.model.isEmpty {
+                if let accountDisplayName, !accountDisplayName.isEmpty {
+                    Text(accountDisplayName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(GodTermTheme.dim)
+                        .lineLimit(1)
+                } else if !tab.model.isEmpty {
                     Text(tab.model)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(GodTermTheme.faint)
@@ -1031,11 +1131,7 @@ private struct TabRowCard: View {
             }
         }
         .padding(14)
-        .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(tab.needsAttention ? GodTermTheme.sand.opacity(0.45) : GodTermTheme.border, lineWidth: 1)
-        )
+        .contentShape(Rectangle())
     }
 
     private static func cleanPreview(_ raw: String) -> String {

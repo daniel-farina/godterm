@@ -94,6 +94,7 @@ mod browser_view;
 mod browser_view_tests;
 #[cfg(test)]
 mod busy_tests;
+mod chat_images;
 #[cfg(test)]
 mod click_focus_tests;
 mod clock;

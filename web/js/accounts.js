@@ -1,6 +1,6 @@
 import { h, on, toast, pctClass, icon, emit, words, skeleton, failRow } from './util.js';
 import { send, tool } from './conn.js';
-import { emailOf, emailToggle } from './emails.js';
+import { accountTitle, accountSub, customAccountLabel, emailToggle } from './emails.js';
 import { openSheet, closeSheet, sheetKind } from './sheet.js';
 import { HCOLOR, HARNESS, hlogo, qwenPillHtml } from './avatar.js';
 import { S } from './state.js';
@@ -134,6 +134,7 @@ function style() {
 .acc-list{display:flex;flex-direction:column;gap:10px}
 .acc .card{border:1px solid color-mix(in srgb,var(--line) 55%,transparent);border-radius:14px;background:color-mix(in srgb,var(--bg) 78%,var(--panel));padding:14px 16px;display:flex;flex-direction:column;gap:11px;min-width:0}
 .acc .card.removed{opacity:.5}
+.acc .card.auth-focus{border-color:color-mix(in srgb,var(--warn) 65%,var(--accent));box-shadow:0 0 0 2px color-mix(in srgb,var(--warn) 22%,transparent)}
 .acc .top{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
 .acc .dotc{width:11px;height:11px;border-radius:50%;flex:none}
 .acc .nm{font-weight:600;font-size:15.5px;flex:1;min-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -198,15 +199,15 @@ function paceInfo(b) {
 
 function accountStateBadge(a) {
   if (a.removed) return ['Removed', ''];
+  if (a.state === 'expired' || (a.auth_expired && a.state === 'logged_in')) return ['Session expired', 'err'];
   if (a.state === 'logged_in') return ['Signed in', 'ok'];
-  if (a.state === 'expired') return ['Expired', 'err'];
   if (a.state === 'logged_out') return ['Needs sign-in', 'warn'];
   if (a.state === 'cli') return a.can_logout ? ['Needs sign-in', 'warn'] : ['CLI sign-in', ''];
   return [words(a.state), ''];
 }
 
 function isAccountReady(a) {
-  if (a.removed) return false;
+  if (a.removed || a.auth_expired) return false;
   if (a.state === 'logged_in') return true;
   if (a.state === 'cli' && !a.can_logout) return true;
   return false;
@@ -216,12 +217,13 @@ const drafts = {};
 const openMore = new Set();
 let sheetMount = null;
 
-function createController(initialProvider = null, inSheet = false) {
+function createController(initialProvider = null, inSheet = false, opts = {}) {
   const startQuotas = initialProvider === 'quotas';
   const state = {
     provider: startQuotas ? null : initialProvider, // null = overview, or 'claude'|'grok'|...
     mode: startQuotas ? 'quotas' : 'providers',     // 'providers' | 'quotas'
     adding: null,                                   // null, 'pick', or harness id ('cursor', etc.)
+    focusAccount: opts?.focusAccount || null,
   };
   const el = h('div.acc', {}, skeleton(3));
   const ctl = { el, state, paint };
@@ -276,6 +278,15 @@ function createController(initialProvider = null, inSheet = false) {
     }
 
     if (top != null && scroller && !state.adding) scroller.scrollTop = top;
+    if (state.focusAccount != null) {
+      const card = el.querySelector(`.card[data-account="${state.focusAccount}"]`);
+      if (card) {
+        state.focusAccount = null;
+        card.classList.add('auth-focus');
+        setTimeout(() => card.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }), 30);
+        setTimeout(() => card.classList.remove('auth-focus'), 3500);
+      }
+    }
   }
 
   function renderOverview() {
@@ -459,7 +470,8 @@ function createController(initialProvider = null, inSheet = false) {
   function renderAccountCard(a) {
     const [sl, sc] = accountStateBadge(a);
     const ready = isAccountReady(a);
-    const who = [emailOf(a), a.plan, a.org, `${a.tabs} ${a.tabs === 1 ? 'tab' : 'tabs'}`, a.installed ? '' : 'CLI not installed'].filter(Boolean).join(' · ');
+    const title = accountTitle(a);
+    const who = [accountSub(a), a.plan, a.org, `${a.tabs} ${a.tabs === 1 ? 'tab' : 'tabs'}`, a.installed ? '' : 'CLI not installed'].filter(Boolean).join(' · ');
     const n = a.account;
     const busy = a.flow && !['done', 'failed'].includes(a.flow.stage);
     const moreOpen = openMore.has(n);
@@ -469,13 +481,13 @@ function createController(initialProvider = null, inSheet = false) {
       const r = await tool('open_tab', { account: n });
       const tid = r?.result?.tab || r?.result?.tab_id || r?.result?.tabs?.[0];
       if (tid) setTimeout(() => panes.show(String(tid).startsWith('t') ? tid : 't' + tid), 250);
-      toast(`Opened tab on ${a.label}`, 'ok');
+      toast(`Opened tab on ${title}`, 'ok');
     };
 
     return h('div.card' + (a.removed ? '.removed' : ''), { 'data-account': n },
       h('div.top', {},
         h('span.dotc', { style: `background:${a.color}` }),
-        h('span.nm', {}, a.label),
+        h('span.nm', {}, title),
         a.assistant ? h('span.pill.asst', {}, 'Assistant') : a.assistant_next ? h('span.pill', {}, 'Assistant next') : null,
         h('span.pill' + (sc ? '.' + sc : ''), {}, sl)),
       who ? h('div.sub', {}, who) : null,
@@ -485,7 +497,7 @@ function createController(initialProvider = null, inSheet = false) {
       a.flow ? flowBox(a) : null,
       a.removed ? h('div.note', {}, 'Removed at next GodTerm restart.') : [
         h('div.acts-bar', {},
-          !busy && !ready ? btn('Sign in', () => act({ op: 'login', account: n }), '.pri.sm') : null,
+          !busy && !ready ? btn(a.auth_expired || a.state === 'expired' ? 'Re-login' : 'Sign in', () => act({ op: 'login', account: n }), '.pri.sm') : null,
           ready ? btn('New tab', openTabHere, '.sm') : null,
           !busy && ready ? btn('Sign in again', () => act({ op: 'login', account: n }), '.sm') : null,
           !a.assistant && (a.harness === 'claude' || a.harness === 'grok') && a.state === 'logged_in'
@@ -497,7 +509,7 @@ function createController(initialProvider = null, inSheet = false) {
           }, '.sm')),
         moreOpen ? h('div.more-drawer', {},
           h('div.more-row', {},
-            btn('Rename', () => renameModal(a), '.sm'),
+            btn('Nickname', () => renameModal(a), '.sm'),
             btn('Accent color', () => colorModal(a), '.sm'),
             (a.can_logout ?? a.integrated) && a.state === 'logged_in' ? btn('Log out', () => act({ op: 'logout', account: n }), '.sm.bad') : null,
             btn('Remove account', () => removeModal(a), '.sm.bad')),
@@ -598,16 +610,15 @@ function createController(initialProvider = null, inSheet = false) {
   function renderAddForm(agentId) {
     const meta = PROVIDER_META[agentId] || { name: HARNESS[agentId] || agentId, short: agentId, blurb: '' };
     const hc = HCOLOR[agentId] || '#9d9a92';
-    const existingOfKind = (view.accounts || []).filter((a) => !a.removed && a.harness === agentId).length;
-    const defaultLabel = existingOfKind === 0 ? meta.short : `${meta.short} ${existingOfKind + 1}`;
     let color = view.swatches?.[(view.accounts?.length || 0) % (view.swatches?.length || 1)]?.name || 'sage';
-    const name = h('input', { type: 'text', value: defaultLabel, maxlength: 40, autocapitalize: 'words' });
+    const name = h('input', { type: 'text', value: '', placeholder: 'Optional — uses email when signed in', maxlength: 40, autocapitalize: 'words' });
     const folder = h('input', { type: 'text', value: '~', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' });
 
     const submit = async () => {
-      const r = await ask({ op: 'add', label: name.value.trim() || defaultLabel, harness: agentId, color, folder: folder.value.trim() || '~' });
+      const lbl = name.value.trim();
+      const r = await ask({ op: 'add', label: lbl, harness: agentId, color, folder: folder.value.trim() || '~' });
       if (!r.ok) return toast(r.error || 'It did not work', 'error');
-      toast(r.said || `Added ${name.value.trim()}`, 'ok');
+      toast(r.said || `Added ${lbl || meta.short} account`, 'ok');
       state.adding = null;
       state.provider = agentId;
       repaintAll();
@@ -623,7 +634,7 @@ function createController(initialProvider = null, inSheet = false) {
         h('div.acc-phead-info', {},
           h('h3', {}, `New ${meta.name} account`),
           h('p', {}, meta.blurb))),
-      h('label.field', {}, 'Account label', name),
+      h('label.field', {}, 'Nickname (optional)', name),
       h('div.field', {}, 'Accent color', swatches(color, (c) => { color = c; })),
       h('label.field', {}, 'Default starting folder', folder),
       h('div.note', {}, 'GodTerm will launch its sign-in tab right away and display the sign-in button on the next screen.'),
@@ -634,27 +645,32 @@ function createController(initialProvider = null, inSheet = false) {
   }
 
   function renameModal(a) {
-    const inp = h('input', { type: 'text', value: a.label, maxlength: 40, enterkeyhint: 'done' });
+    const title = accountTitle(a);
+    const inp = h('input', { type: 'text', value: customAccountLabel(a), placeholder: 'Optional — leave blank to use email', maxlength: 40, enterkeyhint: 'done' });
     const back = () => { closeSheet(); if (inSheet) accountsSheet(state.provider); };
     const go = async () => { closeSheet(); await act({ op: 'rename', account: a.account, label: inp.value.trim() }); if (inSheet) accountsSheet(state.provider); };
     inp.addEventListener('keydown', (e) => e.key === 'Enter' && go());
-    openSheet({ kind: 'acct-edit' }, sheetTitle('Rename ' + a.label), h('div.acc', {}, h('label.field', {}, 'Name', inp),
+    openSheet({ kind: 'acct-edit' }, sheetTitle('Nickname · ' + title), h('div.acc', {},
+      h('label.field', {}, 'Nickname (optional)', inp),
+      h('div.note', {}, 'Leave blank to use the account email as its identifier.'),
       h('div.acts', {}, btn('Cancel', back), btn('Save', go, '.pri'))));
     setTimeout(() => inp.focus(), 50);
   }
 
   function colorModal(a) {
     let cur = a.color_name;
+    const title = accountTitle(a);
     const back = () => { closeSheet(); if (inSheet) accountsSheet(state.provider); };
-    openSheet({ kind: 'acct-edit' }, sheetTitle('Accent color · ' + a.label), h('div.acc', {}, swatches(cur, (c) => { cur = c; }),
+    openSheet({ kind: 'acct-edit' }, sheetTitle('Accent color · ' + title), h('div.acc', {}, swatches(cur, (c) => { cur = c; }),
       h('div.acts', {}, btn('Cancel', back), btn('Save', async () => { closeSheet(); await act({ op: 'color', account: a.account, color: cur }); if (inSheet) accountsSheet(state.provider); }, '.pri'))));
   }
 
   function removeModal(a) {
     const del = h('input', { type: 'checkbox' });
+    const title = accountTitle(a);
     const back = () => { closeSheet(); if (inSheet) accountsSheet(state.provider); };
-    openSheet({ kind: 'acct-edit' }, sheetTitle('Remove ' + a.label), h('div.acc', {},
-      h('div.appr-q', {}, `${a.label} leaves GodTerm and its running tabs stop. Its config folder (${a.config_dir}) is kept unless you tick below:`),
+    openSheet({ kind: 'acct-edit' }, sheetTitle('Remove ' + title), h('div.acc', {},
+      h('div.appr-q', {}, `${title} leaves GodTerm and its running tabs stop. Its config folder (${a.config_dir}) is kept unless you tick below:`),
       h('label.ck', {}, del, 'Also move its config folder to the Trash'),
       h('div.acts', {}, btn('Cancel', back),
         btn('Continue', async () => { closeSheet(); await act({ op: 'remove', account: a.account, delete_data: del.checked }); if (inSheet && !sheetKind) accountsSheet(state.provider); }, '.bad'))));
@@ -682,10 +698,10 @@ export function accountsPanel(initialProvider = null) {
   return ctl.el;
 }
 
-export async function accountsSheet(initialProvider = null) {
+export async function accountsSheet(initialProvider = null, opts = {}) {
   style();
   if (sheetMount) mounts.delete(sheetMount);
-  const ctl = createController(initialProvider, true);
+  const ctl = createController(initialProvider, true, opts);
   sheetMount = ctl;
   mounts.add(ctl);
   openSheet({
@@ -701,6 +717,19 @@ export async function accountsSheet(initialProvider = null) {
     },
   }, sheetTitle(initialProvider === 'quotas' ? 'Accounts & Quotas' : initialProvider ? (PROVIDER_META[initialProvider]?.name || 'Accounts') : 'Accounts & Providers'), ctl.el);
   const r = await ask({ op: 'watch', on: true });
-  if (!r.ok) { put(ctl.el, failRow(r.error, () => accountsSheet(initialProvider), 'The Accounts screen')); return; }
+  if (!r.ok) { put(ctl.el, failRow(r.error, () => accountsSheet(initialProvider, opts), 'The Accounts screen')); return; }
   ctl.paint();
+}
+
+export async function reloginAccount(accountNum) {
+  const n = Number(accountNum);
+  if (!n) return;
+  const a = (S.accounts || []).find((x) => x.account === n)
+    || (view?.accounts || []).find((x) => x.account === n);
+  const provider = a?.harness || null;
+  const loginP = ask({ op: 'login', account: n });
+  await accountsSheet(provider, { focusAccount: n });
+  const r = await loginP;
+  if (!r.ok) toast(r.error || 'Could not start sign-in', 'error');
+  repaintAll();
 }

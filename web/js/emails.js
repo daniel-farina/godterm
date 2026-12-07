@@ -51,6 +51,39 @@ export function privacyState() {
 
 export const emailOf = (a) => (emailsOn() && a && typeof a.email === 'string' ? a.email : '');
 
+const AUTO_LABEL_RE = /^(account|main|claude|codex|grok|cursor|antigravity|opencode|qwen4?)(\s*[-_#]?\s*\d+)?$/i;
+
+export function isAutoAccountLabel(label) {
+  const s = typeof label === 'string' ? label.trim() : '';
+  return !s || AUTO_LABEL_RE.test(s);
+}
+
+export function customAccountLabel(a) {
+  if (!a || a.is_default_label === true) return '';
+  const s = typeof a.label === 'string' ? a.label.trim() : '';
+  return s && !isAutoAccountLabel(s) ? s : '';
+}
+
+export function accountTitle(a) {
+  if (!a) return '';
+  const custom = customAccountLabel(a);
+  if (custom) return custom;
+  const em = emailOf(a);
+  if (em) return em;
+  return a.label || (a.account != null ? 'Account ' + a.account : '');
+}
+
+export function accountSub(a) {
+  if (!a) return '';
+  return customAccountLabel(a) ? emailOf(a) : '';
+}
+
+export function tabAccountTitle(t) {
+  if (!t) return '';
+  const a = t.account != null ? (S.accounts || []).find((x) => x.account === t.account) : null;
+  return accountTitle(a) || t.account_label || '';
+}
+
 export function emailToggle(el, after, cls = '') {
   const b = el || h('button.ib.em-tog' + (cls ? '.' + cls : ''), { type: 'button' });
   const paint = () => {
