@@ -166,26 +166,75 @@ function fit(bar, items, st) {
 }
 
 let sig = '';
+function paintPaneQwenBars(splitView) {
+  const st = lastQwen4Status();
+  const act = st?.live_activity;
+  const activeModel = st?.active_model || st?.server?.active_model || '';
+  for (const p of panes.list) {
+    if (!p?.qwenBar) continue;
+    const pt = p.id ? tabById(p.id) : null;
+    const pa = pt ? acctOf(pt.account) : null;
+    const isQwen = !!(splitView && pt && (pt.harness || pa?.harness) === 'qwen');
+    if (!isQwen) {
+      if (!p.qwenBar.hidden) {
+        p.qwenBar.hidden = true;
+        p.qwenBar.replaceChildren();
+        p.qwenBar.dataset.sig = '';
+      }
+      continue;
+    }
+    const opts = st?.options;
+    const pSig = JSON.stringify([
+      pt.id, pt.state, pt.busy, activeModel,
+      opts?.loop_depth, opts?.active_loop_depth, opts?.loop_cd_omega, opts?.auto_compact_pct, opts?.restart_needed,
+      act?.phase, act?.prefill_done, act?.prefill_target, act?.throttled, act?.memory_pressure, act?.memory_gb, act?.summary,
+    ]);
+    if (p.qwenBar.dataset.sig === pSig && !p.qwenBar.hidden) continue;
+    p.qwenBar.dataset.sig = pSig;
+    const pill = qwenOpts(pt, pa);
+    if (!pill) {
+      p.qwenBar.hidden = true;
+      p.qwenBar.replaceChildren();
+      continue;
+    }
+    pill.onclick = (e) => {
+      e.stopPropagation();
+      panes.focus(p.i);
+      import('./qwen4.js').then((m) => m.openQwenOptionsPopover(pill.getBoundingClientRect(), pt.id));
+    };
+    const meta = act?.phase === 'prefilling' && act?.summary
+      ? act.summary
+      : activeModel;
+    p.qwenBar.replaceChildren(
+      pill,
+      meta ? h('span.pq-meta', { title: meta }, meta) : null,
+    );
+    p.qwenBar.hidden = false;
+  }
+}
+
 function paint() {
   const bar = $('#sbar');
   if (!bar) return;
+  const splitView = isDesk() && panes.list.length > 1;
   const t = isDesk() ? tabById(panes.focused()?.id) : null;
-  bar.hidden = !t;
-  if (!t) { sig = ''; return; }
-  bar.classList.toggle('tc', !!tcOf(t));
-  bar.setAttribute('style', tcStyle(t));
-  const a = acctOf(t.account);
-  const jobs = (S.jobs?.jobs || []).filter((j) => j.tab === t.name).length;
   const qSt = lastQwen4Status();
   const qOpts = qSt?.options;
   const qAct = qSt?.live_activity;
-  const isQwenFocused = (t.harness || a?.harness) === 'qwen';
-  if (isQwenFocused && (t.busy || t.state === 'working' || qAct?.phase === 'prefilling')) {
+  const anyVisibleQwenWorking = isDesk() && panes.list.some((p) => {
+    const pt = p.id ? tabById(p.id) : null;
+    const pa = pt ? acctOf(pt.account) : null;
+    return pt && (pt.harness || pa?.harness) === 'qwen' && (pt.busy || pt.state === 'working' || qAct?.phase === 'prefilling');
+  });
+  if (anyVisibleQwenWorking) {
     if (!qwenPollTimer) {
       qwenPollTimer = setInterval(() => {
-        const ft = isDesk() ? tabById(panes.focused()?.id) : null;
-        const fa = ft ? acctOf(ft.account) : null;
-        if (!ft || (ft.harness || fa?.harness) !== 'qwen') {
+        const stillAny = isDesk() && panes.list.some((p) => {
+          const pt = p.id ? tabById(p.id) : null;
+          const pa = pt ? acctOf(pt.account) : null;
+          return pt && (pt.harness || pa?.harness) === 'qwen';
+        });
+        if (!stillAny) {
           clearInterval(qwenPollTimer);
           qwenPollTimer = null;
           return;
@@ -197,10 +246,17 @@ function paint() {
     clearInterval(qwenPollTimer);
     qwenPollTimer = null;
   }
-  const s = JSON.stringify([t, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, a?.login_state, a?.auth_expired, a?.is_default_label, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.auto_compact_pct, qOpts?.restart_needed, qAct?.phase, qAct?.prefill_done, qAct?.throttled, qAct?.memory_pressure, qAct?.memory_gb]);
+  paintPaneQwenBars(splitView);
+  bar.hidden = !t;
+  if (!t) { sig = ''; return; }
+  bar.classList.toggle('tc', !!tcOf(t));
+  bar.setAttribute('style', tcStyle(t));
+  const a = acctOf(t.account);
+  const jobs = (S.jobs?.jobs || []).filter((j) => j.tab === t.name).length;
+  const s = JSON.stringify([t, splitView, a?.effective_left_pct, a?.five_hour_left_pct, a?.week_left_pct, a?.buckets, a?.logged_in, a?.login_state, a?.auth_expired, a?.is_default_label, jobs, bar.clientWidth, emailOf(a), qOpts?.loop_depth, qOpts?.active_loop_depth, qOpts?.loop_cd_omega, qOpts?.auto_compact_pct, qOpts?.restart_needed, qAct?.phase, qAct?.prefill_done, qAct?.throttled, qAct?.memory_pressure, qAct?.memory_gb]);
   if (s === sig) return;
   sig = s;
-  const items = [color(t), usage(t), model(t), qwenOpts(t, a), browser(t), loops(t), git(t)].filter(Boolean);
+  const items = [color(t), usage(t), model(t), splitView ? null : qwenOpts(t, a), browser(t), loops(t), git(t)].filter(Boolean);
   const st = state(t);
 
   const had = bar.contains(document.activeElement) ? document.activeElement.closest('.sb-i')?.dataset.k : null;

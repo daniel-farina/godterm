@@ -71,7 +71,7 @@ export async function setQwen4Options(opts = {}) {
   return { ok: true, data };
 }
 
-export function openQwenOptionsPopover(rect) {
+export function openQwenOptionsPopover(rect, targetTabId = null) {
   const wrap = h('div.qw-pop');
   let st = cachedStatus;
   let busy = false;
@@ -109,7 +109,7 @@ export function openQwenOptionsPopover(rect) {
         busy ? h('span.qb-pill.info', {}, busyMsg) : null,
         h('button.ib.sm', { type: 'button', 'aria-label': 'Close', onclick: closeSheet, html: icon('x') })),
       st
-        ? buildQwenOptionsSection(st, { busy, compact: true, onApply: apply })
+        ? buildQwenOptionsSection(st, { busy, compact: true, onApply: apply, targetTabId })
         : h('div.qb-loading', {}, 'Loading Qwen4 options…'));
   };
 
@@ -130,7 +130,11 @@ function anyQwenTabBusy() {
   });
 }
 
-function focusedQwenTab() {
+function focusedQwenTab(targetTabId = null) {
+  if (targetTabId) {
+    const explicit = tabById(targetTabId);
+    if (explicit && (explicit.harness || acctOf(explicit.account)?.harness) === 'qwen') return explicit;
+  }
   const fid = panes.focused()?.id;
   const focused = fid ? tabById(fid) : null;
   if (focused) {
@@ -147,7 +151,7 @@ function fmtK(n) {
   return String(n);
 }
 
-function buildQwenOptionsSection(st, { busy = false, compact = false, onApply }) {
+function buildQwenOptionsSection(st, { busy = false, compact = false, onApply, targetTabId = null }) {
   const opts = st?.options || {
     loop_depth: 1,
     active_loop_depth: 1,
@@ -222,7 +226,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
     onchange: async () => {
       const nextId = modelSelect.value;
       if (!nextId || nextId === curModelId) return;
-      const fTab = focusedQwenTab();
+      const fTab = focusedQwenTab(targetTabId);
       modelSelect.disabled = true;
       const r = await tool('local_models_select', fTab ? { model_id: nextId, tab: fTab.id } : { model_id: nextId }, 25000);
       modelSelect.disabled = false;
@@ -375,7 +379,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
   }, srvUp ? (opts.restart_needed ? `Apply & Reload ${srvLabel}` : `Reload ${srvLabel}`) : `Start ${srvLabel}`);
 
   const footKids = [reloadBtn];
-  const fQwen = focusedQwenTab();
+  const fQwen = focusedQwenTab(targetTabId);
   if (compact && fQwen) {
     const highCtx = !!act?.throttled || Number(act?.total_tokens || 0) >= 200_000 || act?.memory_pressure === 'hard' || act?.memory_pressure === 'aborted';
     const compactBtn = h('button.btn.sm' + (highCtx ? '.warn' : ''), {

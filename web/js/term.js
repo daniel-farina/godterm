@@ -348,10 +348,11 @@ class Pane {
     this.ebv = new Ebv(this);
     this.split = h('div.pane-split', {}, this.body, this.ebv.grip, this.ebv.el);
     this.shell = new TabShell(this);
+    this.qwenBar = h('div.pane-qwen-bar', { hidden: true, role: 'region', 'aria-label': 'Qwen4 controls for this pane' });
     this.ask = h('div.ask-bar', { hidden: true, role: 'region', 'aria-label': 'GodTerm needs your OK' });
     this.dropBadge = h('span.dz-badge', {}, 'Split Right');
     this.dropZone = h('div.drop-zone', { hidden: true, 'aria-hidden': 'true' }, this.dropBadge);
-    this.el.append(this.head, this.authBar, this.lease, this.ask, this.split, this.shell.grip, this.shell.el, this.dropZone);
+    this.el.append(this.head, this.authBar, this.lease, this.ask, this.split, this.shell.grip, this.shell.el, this.qwenBar, this.dropZone);
     paintIcons(this.head);
     this.el.addEventListener('pointerdown', () => {
       panes.focus(this.i);

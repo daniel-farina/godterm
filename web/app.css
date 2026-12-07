@@ -2212,3 +2212,7 @@ body:not(.touch) .row:hover .act-b,body:not(.touch) .row:focus-within .act-b,bod
 .lm-dl.err{border-color:rgba(248,113,113,0.5);background:rgba(248,113,113,0.10)}
 .lm-dl-h{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
 .lm-err{font-size:11.5px;color:#fca5a5;padding:6px 9px;border-radius:8px;background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.35)}
+.pane-qwen-bar{flex:none;height:26px;padding:0 8px;display:flex;align-items:center;gap:8px;background:color-mix(in srgb,var(--panel) 92%,var(--bg));border-top:1px solid color-mix(in srgb,var(--line) 80%,transparent);overflow:hidden;min-width:0}
+.pane-qwen-bar[hidden]{display:none}
+.pane-qwen-bar .sb-i{height:21px;padding:0 8px;border-radius:6px;flex:none}
+.pane-qwen-bar .pq-meta{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
