@@ -207,16 +207,18 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
 
   // 0b. Active Local Model Dropdown (multi-model selector + Model Manager shortcut)
   const instModels = Array.isArray(st?.installed_models) ? st.installed_models : [];
-  const curModelId = st?.active_model || st?.server?.active_model || 'Qwen4-35B-A3B-oQ6e-mtp';
+  const isAppleSi = st?.apple_silicon !== false;
+  const fallbackQuant = isAppleSi ? 'MLX' : 'Local';
+  const curModelId = st?.active_model || st?.server?.active_model || (isAppleSi ? 'Qwen4-35B-A3B-oQ6e-mtp' : 'Qwen/Qwen4-35B-A3B');
   const modelChoices = instModels.length
     ? instModels
-    : [{ id: curModelId, size_gb: 0, quant: 'MLX', active: true }];
+    : [{ id: curModelId, size_gb: 0, quant: fallbackQuant, active: true }];
   if (!modelChoices.some((m) => m.id === curModelId)) {
-    modelChoices.unshift({ id: curModelId, size_gb: 0, quant: 'MLX', active: true });
+    modelChoices.unshift({ id: curModelId, size_gb: 0, quant: fallbackQuant, active: true });
   }
   const modelSelect = h('select.qw-msel', {
     disabled: busy,
-    'aria-label': 'Active Local MLX Model',
+    'aria-label': 'Active Local Model',
     onchange: async () => {
       const nextId = modelSelect.value;
       if (!nextId || nextId === curModelId) return;
@@ -348,6 +350,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
 
   let armConfirm = false;
   let armTimer = null;
+  const srvLabel = isAppleSi ? 'oMLX' : (st?.runtime?.installed && st?.runtime?.name ? st.runtime.name : 'Local Server');
   const reloadBtn = h('button.btn.sm' + (opts.restart_needed ? '.pri' : ''), {
     type: 'button',
     disabled: busy,
@@ -360,16 +363,16 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
         clearTimeout(armTimer);
         armTimer = setTimeout(() => {
           armConfirm = false;
-          reloadBtn.textContent = opts.restart_needed ? 'Apply & Reload oMLX' : 'Reload oMLX';
+          reloadBtn.textContent = opts.restart_needed ? `Apply & Reload ${srvLabel}` : `Reload ${srvLabel}`;
           reloadBtn.classList.remove('err');
         }, 6000);
         return;
       }
       armConfirm = false;
       clearTimeout(armTimer);
-      onApply({ restart_server: true }, srvUp ? 'Reloading oMLX server…' : 'Starting oMLX server…');
+      onApply({ restart_server: true }, srvUp ? `Reloading ${srvLabel} server…` : `Starting ${srvLabel} server…`);
     },
-  }, srvUp ? (opts.restart_needed ? 'Apply & Reload oMLX' : 'Reload oMLX') : 'Start oMLX');
+  }, srvUp ? (opts.restart_needed ? `Apply & Reload ${srvLabel}` : `Reload ${srvLabel}`) : `Start ${srvLabel}`);
 
   const footKids = [reloadBtn];
   const fQwen = focusedQwenTab();
@@ -620,7 +623,7 @@ export function renderQwen4Panel({
         h('span.qw-bdot.warn'),
         h('div.qw-btxt', {},
           h('b', {}, `${hInfo.name} CLI is not installed`),
-          h('small', {}, `oMLX server is already live at ${urlShort} with ${activeModel}`)),
+          h('small', {}, `${rt.name || 'Local'} server is already live at ${urlShort} with ${activeModel}`)),
         h('button.btn.sm.pri', { type: 'button', onclick: () => runInstall(true) }, `Install ${hInfo.name}`)));
     } else {
       kids.push(h('div.qw-banner.warn', {},
@@ -662,8 +665,12 @@ export function renderQwen4Panel({
         checkRow(true, false, `Hardware: ${hwLabel}`, hwDetail),
         checkRow(hInfo.installed, false, `${hInfo.name} CLI`, hInfo.installed ? hInfo.path : `Missing — ${hInfo.install_cmd}`),
         checkRow(rt.installed, false, `Local Runtime (${rt.name || 'omlx'})`, rt.installed ? rt.path : 'Not installed yet'),
-        checkRow(mdl.installed, false, `Model Weights (${mdl.id || 'Qwen4-35B-A3B-oQ6e-mtp'})`,
-          mdl.installed ? `${mdl.path}${mdl.size_gb ? ` (${mdl.size_gb} GB)` : ''}` : 'Not downloaded yet (~48.7 GB MLX oQ6e-mtp)'),
+        checkRow(mdl.installed, false, `Model Weights (${mdl.id || (st.apple_silicon === false ? 'Qwen/Qwen4-35B-A3B' : 'Qwen4-35B-A3B-oQ6e-mtp')})`,
+          mdl.installed
+            ? `${mdl.path}${mdl.size_gb ? ` (${mdl.size_gb} GB)` : ''}`
+            : (st.apple_silicon === false
+              ? 'Not downloaded yet (GGUF / vLLM via Model Manager or auto-pull)'
+              : 'Not downloaded yet (~48.7 GB MLX oQ6e-mtp)')),
         checkRow(serverUpWithModel, srv.running && !srv.has_qwen4, `Local Server (${srv.url || 'http://127.0.0.1:8092'})`,
           serverUpWithModel ? `Online · ${(srv.models || []).length} model(s) · ${activeModel}`
             : srv.running ? 'Running, but Qwen4 model not loaded yet'
@@ -687,10 +694,10 @@ export function renderQwen4Panel({
       const details = (isNonMac || showXplat) ? h('div.qw-xplat', {},
         h('div.qw-xrow', {}, h('b', {}, 'Linux (CUDA / ROCm / CPU)'),
           h('code', {}, '~/.godterm/qwen4/start-linux.sh'),
-          h('small', {}, 'Uses `vllm serve Qwen/Qwen4-35B-A3B --port 8092` on NVIDIA/ROCm or `llama-server` on CPU.')),
-        h('div.qw-xrow', {}, h('b', {}, 'Windows (CUDA / WSL2)'),
+          h('small', {}, 'Auto-detects local GGUF for `llama-server`, GPU `vllm serve`, or `ollama serve` on 127.0.0.1:8092.')),
+        h('div.qw-xrow', {}, h('b', {}, 'Windows (CUDA / Ollama / WSL2)'),
           h('code', {}, '~/.godterm/qwen4/start-windows.ps1'),
-          h('small', {}, 'Uses `llama-server` (CUDA) or WSL2 + vLLM on 127.0.0.1:8092.'))) : null;
+          h('small', {}, 'Uses `llama-server` (local GGUF or HF repo), `ollama`, or WSL2 + vLLM on 127.0.0.1:8092.'))) : null;
       if (toggle || details) kids.push(h('div.qw-xwrap', {}, toggle, details));
     }
 
@@ -773,11 +780,12 @@ function fmtNum(n) {
   return String(v);
 }
 
-function ramFitMeta(fit, ramGb) {
-  const ram = ramGb ? `${ramGb} GB` : 'Mac';
+function ramFitMeta(fit, ramGb, platform = 'macos', isAppleSi = true) {
+  const host = platform === 'windows' ? 'Windows' : platform === 'linux' ? 'Linux' : 'Mac';
+  const ram = ramGb ? `${ramGb} GB` : host;
   if (fit === 'great') return { cls: 'ok', text: `Fits ${ram}` };
   if (fit === 'tight') return { cls: 'warn', text: 'Tight RAM' };
-  if (fit === 'needs_ple') return { cls: 'warn', text: 'Needs PLE SSD' };
+  if (fit === 'needs_ple') return { cls: 'warn', text: isAppleSi ? 'Needs PLE SSD' : 'Needs Offload' };
   return { cls: 'bad', text: 'Exceeds RAM' };
 }
 
@@ -788,6 +796,7 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
   let searchQuery = '';
   let searchSort = 'trendingScore'; // 'trendingScore' | 'downloads' | 'likes'
   let mlxOnly = true;
+  let mlxOnlyInitialized = false;
   let searchBusy = false;
   let searchResults = null; // null = showing curated catalog
   let searchErr = '';
@@ -809,6 +818,10 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       return;
     }
     st = r.result || r;
+    if (!mlxOnlyInitialized && typeof st?.default_mlx_only === 'boolean') {
+      mlxOnly = st.default_mlx_only;
+      mlxOnlyInitialized = true;
+    }
     if (st?.download_job?.needs_hf_token) needsTokenBanner = true;
     if (st?.download_job?.running) {
       if (!pollTimer) pollTimer = setInterval(refresh, 2500);
@@ -852,7 +865,7 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
     }
     const data = r.result || r;
     if (data.status) st = data.status;
-    toast(`Downloading ${clean} into oMLX…`, 'info');
+    toast(st?.default_mlx_only === false ? `Downloading ${clean}…` : `Downloading ${clean} into oMLX…`, 'info');
     if (!pollTimer) pollTimer = setInterval(refresh, 2500);
     paint();
   };
@@ -882,6 +895,10 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
     const curated = Array.isArray(st.curated) ? st.curated : [];
     const dlJob = st.download_job || {};
     const ramGb = st.ram_gb || 0;
+    const platform = st.platform || 'macos';
+    const isAppleSi = st.default_mlx_only !== false;
+    const runtimeLabel = isAppleSi ? 'oMLX' : 'Local Server';
+    const hostLabel = platform === 'windows' ? 'Windows' : platform === 'linux' ? 'Linux' : 'Mac';
 
     // Header segmented tabs
     const tabBar = h('div.lm-tabs', {},
@@ -893,7 +910,7 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
         type: 'button',
         onclick: () => { activeTab = 'discover'; paint(); },
       }, 'Discover & Search Hugging Face'),
-      h('span.lm-ram-pill', {}, `${ramGb ? `${ramGb} GB RAM` : 'Local MLX'} · oMLX ${st.omlx_running ? 'Online' : 'Stopped'}`));
+      h('span.lm-ram-pill', {}, `${ramGb ? `${ramGb} GB RAM` : (isAppleSi ? 'Local MLX' : 'Local Models')} · ${runtimeLabel} ${st.omlx_running ? 'Online' : 'Stopped'}`));
 
     // Live download progress card
     let dlCard = null;
@@ -942,12 +959,12 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
             h('div.lm-ctitle', {},
               h('b', {}, m.id),
               m.active ? h('span.qw-obadge.on', {}, 'Active') : null,
-              h('span.qb-pill', {}, m.quant || 'MLX'),
+              h('span.qb-pill', {}, m.quant || (isAppleSi ? 'MLX' : 'Local')),
               !m.is_chat_capable ? h('span.qb-pill', {}, m.model_type) : null),
             h('div.lm-cmeta', {},
               m.size_gb ? `${m.size_gb.toFixed(1)} GB` : 'Server model',
               m.max_model_len ? ` · ${fmtK(m.max_model_len)} max ctx` : '',
-              m.loaded_in_server ? ' · Loaded in oMLX' : ' · On disk',
+              m.loaded_in_server ? ` · Loaded in ${runtimeLabel}` : ' · On disk',
               m.is_symlink ? ' · Symlink' : '')),
           h('div.lm-cacts', {},
             !m.active && m.is_chat_capable ? h('button.btn.sm.pri', {
@@ -989,14 +1006,18 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       });
 
       contentKids.push(
-        h('div.lm-sec-h', {}, h('b', {}, 'Installed Local Models'), h('span', {}, `${installed.length} discovered in oMLX`)),
+        h('div.lm-sec-h', {},
+          h('b', {}, 'Installed Local Models'),
+          h('span', {}, isAppleSi ? `${installed.length} discovered in oMLX` : `${installed.length} discovered locally`)),
         instCards.length
           ? h('div.lm-list', {}, instCards)
           : h('div.qb-loading', {}, 'No local models detected yet — open Discover & Search Hugging Face to download one.'));
 
       // 2. Per-Model Usage History & Reliability Scorecard
       contentKids.push(
-        h('div.lm-sec-h', {}, h('b', {}, 'Model Usage History & Success/Failure Scorecard'), h('span', {}, 'Aggregated from oMLX logs')));
+        h('div.lm-sec-h', {},
+          h('b', {}, 'Model Usage History & Success/Failure Scorecard'),
+          h('span', {}, isAppleSi ? 'Aggregated from oMLX logs' : 'Aggregated from local server logs')));
 
       if (stats.length) {
         const rows = stats.map((s) => {
@@ -1025,7 +1046,7 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
               h('th.r', {}, 'Max Ctx'))),
             h('tbody', {}, rows))));
       } else {
-        contentKids.push(h('div.qb-loading', {}, 'No completed local oMLX turns logged yet.'));
+        contentKids.push(h('div.qb-loading', {}, isAppleSi ? 'No completed local oMLX turns logged yet.' : 'No completed local model turns logged yet.'));
       }
     } else {
       // Discover & Live Hugging Face Search tab
@@ -1050,8 +1071,8 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       const mlxBtn = h('button.btn.sm' + (mlxOnly ? '.pri' : ''), {
         type: 'button',
         disabled: searchBusy,
-        title: 'Filter Hugging Face search to MLX-compatible repositories',
-        onclick: () => { mlxOnly = !mlxOnly; runSearch(); },
+        title: 'Filter Hugging Face search to Apple Silicon MLX-compatible repositories',
+        onclick: () => { mlxOnly = !mlxOnly; mlxOnlyInitialized = true; runSearch(); },
       }, mlxOnly ? 'MLX Only ✓' : 'All Formats');
 
       contentKids.push(
@@ -1072,7 +1093,9 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       const repoIn = h('input', {
         type: 'text',
         value: customRepo,
-        placeholder: 'Direct HF repo or URL (e.g. dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp)',
+        placeholder: isAppleSi
+          ? 'Direct HF repo or URL (e.g. dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp)'
+          : 'Direct HF repo or URL (e.g. unsloth/Qwen4-35B-A3B-GGUF or HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive)',
         oninput: (e) => { customRepo = e.target.value; },
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); startDownload(customRepo); } },
       });
@@ -1089,11 +1112,11 @@ export function openLocalModelManagerSheet(initialTab = 'installed') {
       const items = searchResults !== null ? searchResults : curated;
       const listHeading = searchResults !== null
         ? `Hugging Face Results (${items.length} ranked by ${searchSort === 'trendingScore' ? 'Trending' : searchSort})`
-        : 'Popular & Trending MLX Models (Curated)';
-      contentKids.push(h('div.lm-sec-h', {}, h('b', {}, listHeading), h('span', {}, `${ramGb ? `Matched for ${ramGb} GB Mac` : ''}`)));
+        : (isAppleSi ? 'Popular & Trending MLX Models (Curated)' : 'Popular Local Models — GGUF & vLLM (Curated)');
+      contentKids.push(h('div.lm-sec-h', {}, h('b', {}, listHeading), h('span', {}, `${ramGb ? `Matched for ${ramGb} GB ${hostLabel}` : ''}`)));
 
       const cards = items.map((m) => {
-        const fit = ramFitMeta(m.ram_fit, ramGb);
+        const fit = ramFitMeta(m.ram_fit, ramGb, platform, isAppleSi);
         return h('div.lm-card' + (m.installed ? '.active' : ''), {},
           h('div.lm-cmain', {},
             h('div.lm-ctitle', {},

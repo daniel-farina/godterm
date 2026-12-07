@@ -19,6 +19,11 @@ struct TabsDashboardView: View {
     @State private var showNewTabSheet = false
     @State private var showSessionsSheet = false
     @State private var newTabPresetDir: String? = nil
+    @State private var actionSheetTab: GodTermTab? = nil
+    @State private var duplicatingTab: GodTermTab? = nil
+    @State private var movingTab: GodTermTab? = nil
+    @State private var reloadingTab: GodTermTab? = nil
+    @State private var closingPinnedTab: GodTermTab? = nil
     @State private var renamingTab: GodTermTab? = nil
     @State private var renameDraft: String = ""
     @State private var forceArchiveTab: GodTermTab? = nil
@@ -218,6 +223,30 @@ struct TabsDashboardView: View {
                 }
             }
         }
+        .sheet(item: $actionSheetTab) { tab in
+            TabActionsSheet(
+                tabId: tab.id,
+                onOpenTab: { openedId in
+                    navigateToTab(openedId)
+                }
+            )
+        }
+        .sheet(item: $duplicatingTab) { tab in
+            DuplicateTabSheet(tab: tab) { openedId in
+                if let openedId, !openedId.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        navigateToTab(openedId)
+                    }
+                }
+            }
+        }
+        .sheet(item: $movingTab) { tab in
+            MoveTabSheet(tab: tab) { movedId in
+                if let movedId, !movedId.isEmpty, sizeClass == .regular && splitSelectedTabId == tab.id {
+                    splitSelectedTabId = movedId
+                }
+            }
+        }
         .alert("Rename Tab", isPresented: Binding(
             get: { renamingTab != nil },
             set: { if !$0 { renamingTab = nil } }
@@ -231,6 +260,34 @@ struct TabsDashboardView: View {
                 renamingTab = nil
             }
             Button("Cancel", role: .cancel) { renamingTab = nil }
+        }
+        .alert("Reload Working Tab?", isPresented: Binding(
+            get: { reloadingTab != nil },
+            set: { if !$0 { reloadingTab = nil } }
+        )) {
+            Button("Reload Tab", role: .destructive) {
+                if let tab = reloadingTab {
+                    Task { _ = await client.reloadTab(tab) }
+                }
+                reloadingTab = nil
+            }
+            Button("Cancel", role: .cancel) { reloadingTab = nil }
+        } message: {
+            Text("This tab is currently working. Reloading stops its current turn and restarts the session here.")
+        }
+        .alert("Close Pinned Tab?", isPresented: Binding(
+            get: { closingPinnedTab != nil },
+            set: { if !$0 { closingPinnedTab = nil } }
+        )) {
+            Button("Close Tab", role: .destructive) {
+                if let tab = closingPinnedTab {
+                    Task { await client.closeTab(tab) }
+                }
+                closingPinnedTab = nil
+            }
+            Button("Cancel", role: .cancel) { closingPinnedTab = nil }
+        } message: {
+            Text("\"\(closingPinnedTab?.name ?? "This tab")\" is pinned. Are you sure you want to close it?")
         }
         .alert("Archive Working Tab?", isPresented: Binding(
             get: { forceArchiveTab != nil },
@@ -311,39 +368,36 @@ struct TabsDashboardView: View {
                                             Haptics.light()
                                             splitSelectedTabId = tab.id
                                         } label: {
-                                            TabRowCard(
-                                                tab: tab,
-                                                onPin: { Task { await client.togglePin(tab: tab) } },
-                                                onRename: {
-                                                    renamingTab = tab
-                                                    renameDraft = tab.name
-                                                },
-                                                onInterrupt: { Task { await client.interruptTab(tab) } },
-                                                onArchive: { requestArchive(tab) },
-                                                onClose: { Task { await client.closeTab(tab) } }
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                                    .stroke(splitSelectedTabId == tab.id ? GodTermTheme.sage.opacity(0.6) : Color.clear, lineWidth: 1.5)
-                                            )
+                                            TabRowCard(tab: tab)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                        .stroke(splitSelectedTabId == tab.id ? GodTermTheme.sage.opacity(0.6) : Color.clear, lineWidth: 1.5)
+                                                )
                                         }
                                         .buttonStyle(.plain)
                                     } else {
                                         NavigationLink(value: tab.id) {
-                                            TabRowCard(
-                                                tab: tab,
-                                                onPin: { Task { await client.togglePin(tab: tab) } },
-                                                onRename: {
-                                                    renamingTab = tab
-                                                    renameDraft = tab.name
-                                                },
-                                                onInterrupt: { Task { await client.interruptTab(tab) } },
-                                                onArchive: { requestArchive(tab) },
-                                                onClose: { Task { await client.closeTab(tab) } }
-                                            )
+                                            TabRowCard(tab: tab)
                                         }
                                         .buttonStyle(.plain)
                                     }
+                                }
+                                .overlay(alignment: .topTrailing) {
+                                    Button {
+                                        Haptics.light()
+                                        actionSheetTab = tab
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(GodTermTheme.dim)
+                                            .frame(width: 30, height: 28)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.top, 12)
+                                    .padding(.trailing, 10)
+                                    .accessibilityLabel("Tab Actions for \(tab.name)")
+                                    .accessibilityIdentifier("tabActionsButton_\(tab.id)")
                                 }
                                 .contextMenu {
                                     tabContextMenuButtons(for: tab)
@@ -533,6 +587,15 @@ struct TabsDashboardView: View {
     @ViewBuilder
     private func tabContextMenuButtons(for tab: GodTermTab) -> some View {
         Button {
+            Haptics.light()
+            actionSheetTab = tab
+        } label: {
+            Label("All Tab Actions…", systemImage: "slider.horizontal.3")
+        }
+
+        Divider()
+
+        Button {
             Task { await client.togglePin(tab: tab) }
         } label: {
             Label(tab.pinned ? "Unpin" : "Pin", systemImage: tab.pinned ? "pin.slash" : "pin")
@@ -545,12 +608,72 @@ struct TabsDashboardView: View {
             Label("Rename", systemImage: "pencil")
         }
 
-        if tab.isWorking {
+        Button {
+            Haptics.light()
+            duplicatingTab = tab
+        } label: {
+            Label("Duplicate Session…", systemImage: "doc.on.doc")
+        }
+
+        if !tab.otherUsableAccounts(from: client.accounts).isEmpty {
             Button {
-                Task { await client.interruptTab(tab) }
+                Haptics.light()
+                movingTab = tab
             } label: {
-                Label("Interrupt (Esc)", systemImage: "stop.circle")
+                Label("Move to Account…", systemImage: "arrow.right.arrow.left")
             }
+        }
+
+        Button {
+            if tab.isWorking {
+                reloadingTab = tab
+            } else {
+                Task { _ = await client.reloadTab(tab) }
+            }
+        } label: {
+            Label("Reload Tab", systemImage: "arrow.clockwise")
+        }
+
+        Button {
+            Task {
+                if let reopened = await client.reopenTab(tab), reopened != tab.id {
+                    navigateToTab(reopened)
+                }
+            }
+        } label: {
+            Label("Reopen Tab", systemImage: "arrow.counterclockwise.circle")
+        }
+
+        Menu {
+            Button {
+                Task { _ = await client.pressKey("escape", in: tab) }
+            } label: {
+                Label("Esc (Interrupt)", systemImage: "stop.circle")
+            }
+            Button {
+                Task { _ = await client.pressKey("ctrl_c", in: tab) }
+            } label: {
+                Label("Ctrl-C", systemImage: "bolt.slash.circle")
+            }
+        } label: {
+            Label("Send Keys", systemImage: "keyboard")
+        }
+
+        Menu {
+            Button {
+                client.copyFolderPath(of: tab)
+            } label: {
+                Label("Copy Folder Path", systemImage: "folder")
+            }
+            if tab.hasSessionId {
+                Button {
+                    client.copySessionId(of: tab)
+                } label: {
+                    Label("Copy Session ID", systemImage: "number.square")
+                }
+            }
+        } label: {
+            Label("Copy", systemImage: "doc.on.clipboard")
         }
 
         Divider()
@@ -562,7 +685,11 @@ struct TabsDashboardView: View {
         }
 
         Button(role: .destructive) {
-            Task { await client.closeTab(tab) }
+            if tab.pinned {
+                closingPinnedTab = tab
+            } else {
+                Task { await client.closeTab(tab) }
+            }
         } label: {
             Label("Close Tab", systemImage: "xmark.circle")
         }
@@ -781,11 +908,6 @@ struct TabsDashboardView: View {
 
 private struct TabRowCard: View {
     let tab: GodTermTab
-    let onPin: () -> Void
-    let onRename: () -> Void
-    let onInterrupt: () -> Void
-    let onArchive: () -> Void
-    let onClose: () -> Void
 
     private var statusColor: Color {
         if tab.needsAttention { return GodTermTheme.sand }
@@ -848,32 +970,9 @@ private struct TabRowCard: View {
                 .padding(.vertical, 3)
                 .background(statusColor.opacity(0.13), in: Capsule())
 
-                Menu {
-                    Button { onPin() } label: {
-                        Label(tab.pinned ? "Unpin" : "Pin", systemImage: tab.pinned ? "pin.slash" : "pin")
-                    }
-                    Button { onRename() } label: {
-                        Label("Rename", systemImage: "pencil")
-                    }
-                    if tab.isWorking {
-                        Button { onInterrupt() } label: {
-                            Label("Interrupt (Esc)", systemImage: "stop.circle")
-                        }
-                    }
-                    Divider()
-                    Button(role: .destructive) { onArchive() } label: {
-                        Label("Archive Tab", systemImage: "archivebox")
-                    }
-                    Button(role: .destructive) { onClose() } label: {
-                        Label("Close Tab", systemImage: "xmark.circle")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(GodTermTheme.dim)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
+                // Reserve space for the overlaid Tab Actions button so status pill never collides
+                Color.clear
+                    .frame(width: 26, height: 24)
             }
 
             if !tab.preview.isEmpty {

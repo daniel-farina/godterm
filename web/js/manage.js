@@ -26,9 +26,41 @@ function followMoves(r) {
   for (const m of r?.result?.moved || []) {
     if (!m?.now || !m.from) continue;
     const i = panes.list.findIndex((p) => p.id === m.from);
-    if (i >= 0) panes.show(m.now, i);
+    if (i >= 0) panes.show(idOf(m.now), i);
   }
 }
+
+let pendingReveal = null;
+function focusNewTab(rawId) {
+  if (!rawId) return;
+  const id = idOf(rawId);
+  pendingReveal = { id, at: Date.now() };
+  panes.show(id);
+  const scrollRow = () => {
+    const row = document.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+    if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
+  scrollRow();
+  setTimeout(() => {
+    if (tabById(id)) {
+      panes.show(id);
+      scrollRow();
+    }
+  }, 220);
+}
+on('state', () => {
+  if (!pendingReveal) return;
+  if (Date.now() - pendingReveal.at > 5000) { pendingReveal = null; return; }
+  const id = pendingReveal.id;
+  if (tabById(id)) {
+    pendingReveal = null;
+    panes.show(id);
+    requestAnimationFrame(() => {
+      const row = document.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+      if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+  }
+});
 
 function confirmSheet(name, c) {
   const q = typeof c.needs_confirmation === 'string' ? c.needs_confirmation : c.question || 'Go ahead?';
@@ -79,23 +111,36 @@ function leave() {
   else closeSheet();
 }
 function sub(t, name, ...kids) {
+  const backTo = SUB_PARENT[curKey] || 'root';
   const tog = ACCT_VIEWS.has(curKey) ? emailToggle(null, () => go(curKey, t), 'sm.em-right') : null;
-  show(h('div.subhead', {}, h('button.ib.sm', { 'aria-label': 'Back', title: 'Back', onclick: () => go('root', t), html: icon('back') }), h('span', {}, name), tog), ...kids);
+  show(h('div.subhead', {}, h('button.ib.sm', { 'aria-label': 'Back', title: 'Back', onclick: () => go(backTo, t), html: icon('back') }), h('span', {}, name), tog), ...kids);
 }
+
+const SUB_PARENT = {
+  avatar: 'appearance',
+  color: 'appearance',
+  group: 'appearance',
+  browser: 'net',
+};
 
 const SECTIONS = {
   root: (t) => menu(t.id),
   rename: (t) => renameSheet(t),
+  dup: (t) => dupSheet(t),
+  movecopy: (t) => moveCopySheet(t),
+  move: (t) => moveSheet(t, 'move'),
+  copy: (t) => moveSheet(t, 'copy'),
+  reload: (t) => reloadSheet(t),
+  appearance: (t) => appearanceSheet(t),
   color: (t) => colorSheet(t),
   avatar: (t) => avatarSheet(t),
   group: (t) => groupSheet(t),
-  move: (t) => moveSheet(t, 'move'),
-  dup: (t) => moveSheet(t, 'dup'),
-  copy: (t) => moveSheet(t, 'copy'),
   model: (t) => modelSheet(t),
   usage: (t) => usageSheet(t),
   loops: (t) => jobsSheet(t),
+  net: (t) => netSheet(t),
   browser: (t) => browserSheet(t),
+  opencopy: (t) => openCopySheet(t),
   git: (t) => {
     const panel = host.panel;
 
@@ -105,13 +150,16 @@ const SECTIONS = {
   },
 };
 
-const LIVE = new Set(['root', 'usage', 'model', 'loops', 'color', 'avatar', 'group', 'move', 'dup', 'copy']);
+const LIVE = new Set(['root', 'usage', 'model', 'loops', 'appearance', 'color', 'avatar', 'group', 'movecopy', 'move', 'dup', 'copy', 'reload', 'net', 'opencopy']);
 let view = 'root';
-const ACCT_VIEWS = new Set(['move', 'dup', 'copy', 'usage']);
+const ACCT_VIEWS = new Set(['movecopy', 'move', 'dup', 'copy', 'usage']);
 let curKey = 'root';
 let moveProvider = null;
+let moveCopyMode = 'move';
+let dupDraft = { tabId: '', name: '' };
 function go(key, t, provider = null) {
   if (key !== curKey || provider !== null) moveProvider = provider;
+  if (key === 'dup' && dupDraft.tabId !== t.id) dupDraft = { tabId: t.id, name: `${t.name} (copy)` };
   curKey = key;
   if (host.panel) view = key;
   (SECTIONS[key] || SECTIONS.root)(t);
@@ -156,7 +204,15 @@ function paintPanel(kids, live) {
 function sigOf(t) {
   if (!t) return '';
   const a = acctOf(t.account);
-  return JSON.stringify([view, t, a, (S.loops || []).filter((l) => l.tab === t.id), (S.jobs?.jobs || []).filter((j) => j.tab === t.name), view === 'move' || view === 'dup' || view === 'copy' || view === 'usage' ? S.accounts : 0]);
+  return JSON.stringify([
+    view,
+    t,
+    a,
+    (S.loops || []).filter((l) => l.tab === t.id),
+    (S.jobs?.jobs || []).filter((j) => j.tab === t.name),
+    ACCT_VIEWS.has(view) ? S.accounts : 0,
+    view === 'root' || view === 'net' ? [ebvAvailable(), ebvShown(t.id), ebvOpen(t.id)] : 0,
+  ]);
 }
 function panelPaint(key = view, live = false) {
   if (!panelOn) return;
@@ -165,8 +221,9 @@ function panelPaint(key = view, live = false) {
   host = PANEL;
   try {
     panelTab = t?.id || '';
-    if (!t) { view = 'root'; paintPanel([h('div.mnote', {}, 'No tab is shown.')], live); panelSig = ''; return; }
+    if (!t) { view = 'root'; curKey = 'root'; paintPanel([h('div.mnote', {}, 'No tab is shown.')], live); panelSig = ''; return; }
     view = SECTIONS[key] ? key : 'root';
+    curKey = view;
     panelSig = sigOf(t);
     liveNow = live;
     SECTIONS[view](t);
@@ -184,87 +241,222 @@ let liveNow = false;
   on('state', () => {
     if (!panelOn || down || typing() || !isDesk()) return;
     const t = tabById(panes.focused()?.id);
-    if ((t?.id || '') !== panelTab) { panelPaint(view === 'rename' ? 'root' : view); return; }
+    if ((t?.id || '') !== panelTab) { panelPaint(view === 'rename' || view === 'dup' ? 'root' : view); return; }
     if (!LIVE.has(view) || sigOf(t) === panelSig) return;
     panelPaint(view, true);
   });
   on('focus', () => {
     if (!panelOn) return;
     const id = panes.focused()?.id || '';
-    if (id !== panelTab) panelPaint(view === 'rename' ? 'root' : view);
+    if (id !== panelTab) panelPaint(view === 'rename' || view === 'dup' ? 'root' : view);
   });
 }
 
 const acctUsable = (a) => a.available !== false && (a.logged_in !== false || a.login_state === 'cli');
 
+function netHint(t) {
+  const parts = [];
+  if (t.route?.name) parts.push('via ' + t.route.name);
+  if (t.browser) parts.push('Browser');
+  if (ebvAvailable() && ebvShown(t.id)) parts.push('Embedded');
+  return parts.length ? parts.join(' · ') : 'Direct';
+}
+
+function loopsJobsHint(t) {
+  const loops = t.loops || (S.loops || []).filter((l) => l.tab === t.id).length;
+  const jobs = (S.jobs?.jobs || []).filter((j) => j.tab === t.name).length;
+  const parts = [];
+  if (loops) parts.push(loops + (loops === 1 ? ' loop' : ' loops'));
+  if (jobs) parts.push(jobs + (jobs === 1 ? ' job' : ' jobs'));
+  return parts.join(' · ');
+}
+
 function menu(id) {
   const t = tabById(id);
   if (!t) return;
-  const hs = harnessOf(t.account);
+  curKey = 'root';
   const others = S.accounts.filter((a) => a.account !== t.account && acctUsable(a));
-  const sameOthers = others.filter((a) => (a.harness || 'claude') === hs);
   const noTarget = others.length ? '' : 'no other available account';
-  const noCopyTarget = sameOthers.length ? '' : `no other ${hs} account`;
   const working = t.state === 'working' || t.busy;
   const act = (fn) => async () => { leave(); await fn(); };
-  const copy = (text, said) => act(async () => { try { await navigator.clipboard.writeText(text); toast(said, 'ok'); } catch { toast(text, 'info'); } });
   const rename = () => go('rename', t);
   const pin = act(() => run(t.pinned ? 'unpin_tab' : 'pin_tab', { tab: id }, t.pinned ? 'Unpinned' : 'Pinned'));
   const stop = act(() => run('press_key', { tab: id, key: 'escape' }, 'Interrupted'));
-  const move = () => go('move', t);
-  const head = h('div.mhead', {}, h('div.mt', {}, h('span.dot.' + (t.state || '')), h('span', {}, t.name),
-    host.panel ? h('button.ib.sm.tp-x', { 'aria-label': 'Close the panel', title: 'Close the panel (the Tab button opens it again)', onclick: () => setPanel(false), html: icon('x') }) : null),
-    h('div.mm', {}, [t.account_label, short(t.folder, 30), t.model, t.state].filter(Boolean).join(' · ')));
-  const quick = host.pop ? null : h('div.quick', {},
-    h('button', { type: 'button', onclick: rename, html: icon('edit') }, 'Rename'),
-    h('button', { type: 'button', onclick: pin, html: icon('pin') }, t.pinned ? 'Unpin' : 'Pin'),
-    h('button', { type: 'button', onclick: stop, disabled: !working, title: working ? 'Send Esc: stop its current work' : 'not working', html: icon('stop') }, 'Interrupt'),
-    h('button', { type: 'button', onclick: move, disabled: !!noTarget, title: noTarget, html: icon('move') }, 'Move'));
+  const dup = () => go('dup', t);
+
+  const head = h('div.mhead', {},
+    h('div.mt', {},
+      h('span.dot.' + (t.state || '')),
+      h('span', {}, t.name),
+      host.panel ? h('button.ib.sm.tp-x', { 'aria-label': 'Close the panel', title: 'Close the panel (the Tab button opens it again)', onclick: () => setPanel(false), html: icon('x') }) : null),
+    h('div.mm', {}, [t.account_label, short(t.folder, 28), t.model, t.state].filter(Boolean).join(' · ')));
+
+  const quick = h('div.quick', {},
+    h('button', { type: 'button', onclick: rename, title: 'Rename this tab', html: icon('edit') }, 'Rename'),
+    h('button' + (t.pinned ? '.on' : ''), { type: 'button', onclick: pin, title: t.pinned ? 'Unpin this tab' : 'Pin: stays at top, asks before closing', html: icon('pin') }, t.pinned ? 'Unpin' : 'Pin'),
+    h('button', { type: 'button', onclick: dup, title: 'Duplicate or fork this session (same account or another)', html: icon('dup') }, 'Duplicate'),
+    h('button', { type: 'button', onclick: stop, disabled: !working, title: working ? 'Send Esc: stop current work' : 'Tab is not working', html: icon('stop') }, 'Interrupt'));
+
+  const appearHint = [t.color && t.color !== 'default' ? t.color : '', t.group || ''].filter(Boolean).join(' · ');
+  const reloadHint = t.conversation_lost ? '⚠ lost' : (t.running === false ? 'stopped' : '');
+
   const keys = h('div.keys', {}, h('span.gk', {}, 'Send keys'),
-    h('button', { type: 'button', onclick: stop, title: 'Esc: stop its current work' }, 'Esc'),
-    h('button', { type: 'button', onclick: act(() => run('press_key', { tab: id, key: 'ctrl_c' }, 'Sent Ctrl-C')), title: 'Ctrl-C' }, 'Ctrl-C'));
+    h('button', { type: 'button', onclick: stop, title: 'Esc: stop current work' }, 'Esc'),
+    h('button', { type: 'button', onclick: act(() => run('press_key', { tab: id, key: 'ctrl_c' }, 'Sent Ctrl-C')), title: 'Send Ctrl-C' }, 'Ctrl-C'));
+
   show(head, quick,
-    ...group(host.pop ? '' : null, host.pop ? [
-      li('edit', 'Rename', { fn: rename }),
-      li('pin', t.pinned ? 'Unpin' : 'Pin', { fn: pin, tip: 'Pinned: first in the list, asks before closing' }),
-      li('image', 'Icon / Logo', { fn: () => go('avatar', t), hint: t.avatar && !t.avatar.startsWith('gen:') ? 'custom' : 'auto', chev: true, tip: 'Choose project logo, upload an image, or reset icon' }),
-      li('folderopen', 'Use project logo', { fn: act(() => run('set_tab_avatar', { tab: t.id, from_project: true }, 'Project logo set')), tip: 'Automatically find and set the logo/icon from this tab\'s project folder' }),
-    ] : []),
-    ...group('Conversation', [
-      host.pop ? li('move', 'Move to', { fn: move, off: noTarget, chev: true, tip: 'Continue the conversation on another account or CLI provider' }) : null,
-      li('dup', 'Duplicate to', { fn: () => go('dup', t), off: noTarget, chev: true, tip: 'Open it on another account or CLI provider too; this tab stays' }),
-      li('copyto', 'Copy session to', { fn: () => go('copy', t), off: noCopyTarget || (t.session_id ? '' : 'no conversation yet'), chev: true, tip: 'Copy the native conversation file to another account of the same provider, no tab opened' }),
+    ...group('Session', [
+      li('dup', 'Duplicate / Fork', { fn: dup, hint: t.session_id ? 'clone' : '', chev: true, tip: 'Fork or duplicate this tab onto the same account or another account/provider' }),
+      li('move', 'Move / Copy', { fn: () => { moveCopyMode = 'move'; go('movecopy', t); }, off: noTarget, chev: true, tip: 'Move this tab to another account/provider, or copy its session file' }),
       li('model', 'Switch model', { fn: () => go('model', t), hint: [t.model, t.effort].filter(Boolean).join(' · '), chev: true }),
-      li('usage', 'Usage', { fn: () => go('usage', t), hint: usageHint(t), chev: true, tip: 'This account\'s usage, and where to move the tab' }),
-      t.session_id ? li('folderopen', 'Find project folder', { fn: () => { leave(); relinkSheet(id); }, hint: t.conversation_lost ? 'not found' : '', tip: 'The project moved or was renamed? Point this tab at its folder so the conversation resumes' }) : null,
-      li('reopen', 'Reopen', { fn: act(() => run('reopen_tab', { id }, 'Reopening')), tip: 'Start the tab again, resuming its conversation' }),
-      li('reload', 'Reload tab', { fn: act(() => (t.state === 'working' ? confirmSheet('reload_tab', { question: 'This tab is working. Reloading stops what it is doing and resumes the conversation. Reload it?', args: { id } }) : run('reload_tab', { id }, 'Reloading'))), tip: 'Stop the program and start it again here, resuming the conversation' }),
+      li('usage', 'Usage', { fn: () => go('usage', t), hint: usageHint(t), chev: true, tip: 'Account quota usage and headroom' }),
+      li('reload', 'Reload / Reopen', { fn: () => go('reload', t), hint: reloadHint, chev: true, tip: 'Reopen a stopped tab, reload a stuck tab, or find its project folder' }),
     ]),
-    ...group('Tab', [
-      li('image', 'Avatar', { fn: () => go('avatar', t), hint: t.avatar && !t.avatar.startsWith('gen:') ? 'picture' : 'generated', chev: true, tip: 'The round picture in the tab list: the project logo, an image of yours, or a generated pixel one' }),
-      li('color', 'Accent color', { fn: () => go('color', t), hint: t.color && t.color !== 'default' ? t.color : '', chev: true }),
-      li('group', 'Group', { fn: () => go('group', t), hint: t.group || '', chev: true }),
-      li('loops', 'Loops and jobs', { fn: () => go('loops', t), hint: t.loops ? t.loops + ' loops' : '', chev: true }),
-      li('branch', 'Git', { fn: () => go('git', t), hint: t.git_warn ? '⚠ ' + t.git_warn : '', chev: true, tip: 'Status, commit, push and pull, branches, the GitHub repo; nothing changes without your yes' }),
-      ebvAvailable() ? li('globe', 'Embedded browser', { fn: act(() => toggleEbv(id)), on: ebvShown(id), hint: ebvShown(id) ? 'shown' : 'hidden', tip: 'A browser beside the terminal for local sites and dev servers. It has no logins; accounts like Gmail go through Browser below' }) : null,
-      ebvAvailable() && ebvOpen(id) ? li('stop', 'Stop the embedded browser', { fn: act(() => stopEbv(id)), tip: 'Close it and forget its pages' }) : null,
-      li('route', 'Route', { fn: act(() => import('./route.js').then((m) => m.routeMenu(id))), hint: t.route ? 'via ' + t.route.name : 'Direct', tip: 'Send this tab\'s agent through a proxy or a Tailscale exit node' }),
-      li('globe', 'Browser', { fn: () => go('browser', t), hint: t.browser ? describeBrowser(t.browser) : '', chev: true, tip: 'BrowserSkill status for agents' }),
-      li('mic', 'Talk with this tab', { fn: act(() => openTabChat(id)), tip: 'A conversation about this one tab: the assistant sees what it is doing, answers for it and acts on it, even while it works' }),
+    ...group('Customize & Workspace', [
+      li('color', 'Appearance', { fn: () => go('appearance', t), hint: appearHint, chev: true, tip: 'Icon / logo avatar, project logo, accent color, and group' }),
+      li('branch', 'Git', { fn: () => go('git', t), hint: t.git_warn ? '⚠ ' + t.git_warn : '', chev: true, tip: 'Status, commit, push, pull, and branches' }),
+      li('loops', 'Loops & jobs', { fn: () => go('loops', t), hint: loopsJobsHint(t), chev: true }),
+      li('globe', 'Browser & Route', { fn: () => go('net', t), hint: netHint(t), chev: true, tip: 'Embedded browser, BrowserSkill Chrome profile, and proxy/Tailscale route' }),
+      li('mic', 'Talk with this tab', { fn: act(() => openTabChat(id)), tip: 'Open a focused conversation about this tab' }),
     ]),
-    ...group('Open on the Mac', [
-      li('squareterminal', 'Open in GodTerm desktop', { fn: act(() => run('open_desktop', { tab: id }, 'Opened in GodTerm on the Mac')), tip: 'Bring the GodTerm app on the Mac to the front, showing this tab' }),
-      S.claude_desktop && hs === 'claude' ? li('appwindow', 'Open in Claude Desktop', { fn: act(() => run('open_in_claude_desktop', { tab: id }, 'Opened in Claude Desktop')), tip: t.session_id ? 'Resume this conversation in the Code tab of the Claude app on the Mac' : 'No conversation yet: only brings the Claude app to the front' }) : null,
-    ]),
-    ...group('Copy', [
-      li('copy', 'Folder path', { fn: copy(t.folder || '', 'Copied ' + (t.folder || '')), hint: short(t.folder, 22) }),
-      t.session_id ? li('copy', 'Session id', { fn: copy(t.session_id, 'Copied the session id'), hint: t.session_id.slice(0, 8) }) : null,
-      li('folderopen', 'Open folder', { fn: act(() => run('open_path', { paths: [t.folder], tab: id }, 'Opened')), tip: 'Show the folder on the Mac' }),
+    ...group('Open & Copy', [
+      li('folderopen', 'Open & Copy', { fn: () => go('opencopy', t), hint: short(t.folder, 18), chev: true, tip: 'Open project folder, open in desktop app, or copy path & session ID' }),
     ]),
     keys,
     ...group('', [
       li('archive', 'Archive', { fn: () => archive(t), bad: true, tip: 'Stop its session and keep it under Archived' }),
       li('x', 'Close tab', { fn: act(() => run('close_tabs', { tab: id }, 'Closed')), bad: true, tip: 'Asks first when busy or pinned' }),
+    ]));
+}
+
+function reloadSheet(t) {
+  const id = t.id;
+  const act = (fn) => async () => { leave(); await fn(); };
+  const doReopen = act(async () => {
+    const r = await run('reopen_tab', { id }, 'Reopening');
+    const tid = r?.result?.tab;
+    if (tid && idOf(tid) !== id) focusNewTab(tid);
+  });
+  const doReload = act(() => (t.state === 'working' || t.busy
+    ? confirmSheet('reload_tab', { question: 'This tab is working. Reloading stops what it is doing and resumes the conversation. Reload it?', args: { id } })
+    : run('reload_tab', { id }, 'Reloading')));
+  sub(t, 'Reload / Reopen',
+    ...group('', [
+      li('reopen', 'Reopen tab', {
+        fn: doReopen,
+        hint: t.running ? 'running' : 'stopped',
+        tip: t.running ? 'Tab is already running; use Reload tab to restart it' : 'Start this tab again, resuming its conversation',
+      }),
+      li('reload', 'Reload tab', {
+        fn: doReload,
+        hint: t.state === 'working' || t.busy ? 'busy' : '',
+        tip: 'Stop the program and start it again in place, resuming the conversation',
+      }),
+      t.session_id ? li('folderopen', 'Find project folder', {
+        fn: () => { leave(); relinkSheet(id); },
+        hint: t.conversation_lost ? 'not found' : '',
+        tip: 'Point this tab at its folder if the project moved or was renamed',
+      }) : null,
+    ]));
+}
+
+function appearanceSheet(t) {
+  const act = (fn) => async () => { leave(); await fn(); };
+  const custom = !!t.avatar && !t.avatar.startsWith('gen:');
+  sub(t, 'Appearance',
+    h('div.avprev', {}, h('span', { html: avatarHtml(t, 'lg') }), h('div.mnote', {}, 'Customize how this tab looks in the sidebar and pane header.')),
+    ...group('', [
+      li('image', 'Icon / Logo (Avatar)', {
+        fn: () => go('avatar', t),
+        hint: custom ? 'custom' : 'auto',
+        chev: true,
+        tip: 'Upload an image, regenerate pixel avatar, or reset',
+      }),
+      li('folderopen', 'Use project logo', {
+        fn: act(() => run('set_tab_avatar', { tab: t.id, from_project: true }, 'Project logo set')),
+        tip: 'Automatically find and use the logo or favicon in this project folder',
+      }),
+      li('color', 'Accent color', {
+        fn: () => go('color', t),
+        hint: t.color && t.color !== 'default' ? t.color : 'None',
+        chev: true,
+      }),
+      li('group', 'Group', {
+        fn: () => go('group', t),
+        hint: t.group || 'None',
+        chev: true,
+      }),
+    ]));
+}
+
+function netSheet(t) {
+  const id = t.id;
+  const act = (fn) => async () => { leave(); await fn(); };
+  const ebvOn = ebvAvailable();
+  const ebvVis = ebvOn && ebvShown(id);
+  sub(t, 'Browser & Route',
+    ...group('Browser', [
+      ebvOn ? li('globe', 'Embedded browser', {
+        fn: act(() => toggleEbv(id)),
+        on: ebvVis,
+        hint: ebvVis ? 'shown' : 'hidden',
+        tip: 'Side-by-side throwaway Chrome for localhost and dev servers (no logins)',
+      }) : null,
+      ebvOn && ebvOpen(id) ? li('stop', 'Stop embedded browser', {
+        fn: act(() => stopEbv(id)),
+        bad: true,
+        tip: 'Close the embedded browser and clear its pages',
+      }) : null,
+      li('globe', 'BrowserSkill', {
+        fn: () => go('browser', t),
+        hint: t.browser ? describeBrowser(t.browser) : 'not bound',
+        chev: true,
+        tip: 'Bind a real Chrome profile for agents to use with your logins',
+      }),
+    ]),
+    ...group('Network route', [
+      li('route', 'Route / Proxy', {
+        fn: act(() => import('./route.js').then((m) => m.routeMenu(id))),
+        hint: t.route ? 'via ' + t.route.name : 'Direct',
+        chev: true,
+        tip: 'Route this tab\'s agent through a proxy or Tailscale exit node',
+      }),
+    ]));
+}
+
+function openCopySheet(t) {
+  const id = t.id;
+  const hs = harnessOf(t.account);
+  const act = (fn) => async () => { leave(); await fn(); };
+  const copy = (text, said) => act(async () => {
+    try { await navigator.clipboard.writeText(text); toast(said, 'ok'); }
+    catch { toast(text, 'info'); }
+  });
+  sub(t, 'Open & Copy',
+    ...group('Open', [
+      li('folderopen', 'Open project folder', {
+        fn: act(() => run('open_folder', { tab: id }, 'Opened folder')),
+        hint: short(t.folder, 20),
+        tip: 'Open this tab\'s project folder in your system file manager',
+      }),
+      li('squareterminal', 'Open in GodTerm desktop', {
+        fn: act(() => run('open_desktop', { tab: id }, 'Opened in GodTerm desktop')),
+        tip: 'Bring the GodTerm desktop app to the front showing this tab',
+      }),
+      S.claude_desktop && hs === 'claude' ? li('appwindow', 'Open in Claude Desktop', {
+        fn: act(() => run('open_in_claude_desktop', { tab: id }, 'Opened in Claude Desktop')),
+        tip: t.session_id ? 'Resume this conversation in Claude Desktop' : 'No conversation yet: brings Claude Desktop to the front',
+      }) : null,
+    ]),
+    ...group('Copy', [
+      li('copy', 'Copy folder path', {
+        fn: copy(t.folder || '', 'Copied ' + (t.folder || '')),
+        hint: short(t.folder, 22),
+      }),
+      t.session_id ? li('copy', 'Copy session ID', {
+        fn: copy(t.session_id, 'Copied session ID'),
+        hint: t.session_id.slice(0, 8),
+      }) : null,
     ]));
 }
 
@@ -491,10 +683,36 @@ export async function moveTabWithUndo(tabId, targetAccount, { copy = false } = {
   }
   const w = r?.result?.waiting_for?.[0];
   if (w && !copy) {
-    moveNowSheet(t, targetAccount, w.why, showUndo);
+    moveNowSheet(t, targetAccount, w.why, (mr) => { followMoves(mr); showUndo(mr); });
     return true;
   }
+  if (copy) {
+    const newId = r?.result?.moved?.[0]?.now || r?.result?.id || r?.result?.tab || r?.result?.new_tab;
+    if (newId) focusNewTab(newId);
+  } else {
+    followMoves(r);
+  }
   showUndo(r);
+  return true;
+}
+
+async function duplicateTab(t, targetAccount, customName) {
+  const name = (customName || '').trim() || `${t.name} (copy)`;
+  const args = { tab: t.id, to_account: targetAccount, name };
+  const r = await tool('duplicate_tab', args, 60000);
+  const err = r.error || r.result?.error || '';
+  if (r.ok === false || err) {
+    toast(err || 'Could not duplicate tab', 'error');
+    return false;
+  }
+  dupDraft = { tabId: '', name: '' };
+  const res = r.result || {};
+  const newId = res.id || res.tab || res.new_tab;
+  const finalName = res.name || name;
+  const same = targetAccount === t.account;
+  const dest = (S.accounts || []).find((a) => a.account === targetAccount);
+  if (newId) focusNewTab(newId);
+  toast(same ? `Duplicated as "${finalName}"` : `Duplicated as "${finalName}" → ${dest?.label || res.to || 'account'}`, 'ok');
   return true;
 }
 
@@ -541,9 +759,119 @@ function subWithBack(t, name, onBack, ...kids) {
   show(h('div.subhead', {}, h('button.ib.sm', { 'aria-label': 'Back', title: 'Back', onclick: onBack, html: icon('back') }), h('span', {}, name), tog), ...kids);
 }
 
-function moveSheet(t, kind) {
+function dupSheet(t) {
   const h0 = harnessOf(t.account);
-  const verbs = { move: ['Move to', 'Moved'], dup: ['Duplicate to', 'Duplicated'], copy: ['Copy session to', 'Copied'] };
+  const curAcct = (S.accounts || []).find((a) => a.account === t.account);
+  if (dupDraft.tabId !== t.id) dupDraft = { tabId: t.id, name: `${t.name} (copy)` };
+
+  const inp = h('input', {
+    type: 'text',
+    value: dupDraft.name,
+    placeholder: `${t.name} (copy)`,
+    enterkeyhint: 'done',
+    'aria-label': 'Duplicated session name',
+    oninput: (e) => { dupDraft = { tabId: t.id, name: e.target.value }; },
+  });
+  const chosenName = () => inp.value.trim() || `${t.name} (copy)`;
+  const goTo = (to) => async () => {
+    const nm = chosenName();
+    moveProvider = null;
+    leave();
+    await duplicateTab(t, to, nm);
+  };
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      goTo(t.account)();
+    }
+  });
+
+  const claudeLike = h0 === 'claude' || (h0 === 'qwen' && (t.qwen_harness || 'claude') === 'claude');
+  const sameSub = !t.session_id
+    ? 'Opens a new tab in the same folder'
+    : claudeLike
+      ? 'Clones conversation to an independent session'
+      : 'Forks with conversation context into a new session';
+  const curLeft = curAcct ? (curAcct.effective_left_pct ?? curAcct.five_hour_left_pct) : null;
+  const sameRow = li('dup', `Same account — ${curAcct?.label || t.account_label || 'Current'}`, {
+    fn: goTo(t.account),
+    sub: sameSub,
+    hint: curLeft != null ? `Same account · ${curLeft}%` : 'Same account',
+    on: true,
+    tip: 'Duplicate this session right onto the same account with its own independent conversation',
+  });
+  sameRow.classList.add('dup-same');
+
+  const others = (S.accounts || []).filter((a) => a.account !== t.account);
+  const sameProvOthers = others.filter((a) => (a.harness || 'claude') === h0);
+  const crossProvOthers = others.filter((a) => (a.harness || 'claude') !== h0);
+
+  const renderOtherRow = (a, cross) => {
+    const left = a.effective_left_pct ?? a.five_hour_left_pct;
+    const usable = acctUsable(a);
+    const p = a.harness || 'claude';
+    const subParts = [
+      cross ? `${providerLabel(p)} · context handoff` : (t.session_id ? 'native clone' : 'same folder'),
+      emailOf(a),
+    ].filter(Boolean);
+    const hint = left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
+    const row = li('dup', a.label, {
+      fn: goTo(a.account),
+      sub: subParts.join(' · '),
+      hint,
+      off: usable ? '' : 'not available',
+    });
+    if (cross && row.firstChild) row.firstChild.innerHTML = hbadge(p);
+    return row;
+  };
+
+  sub(t, 'Duplicate / Fork',
+    h('div.dup-name', {},
+      h('label.field', {}, 'Session name', inp),
+      h('div.acts', {},
+        h('button.btn.pri', { type: 'button', onclick: goTo(t.account) }, 'Duplicate on same account'))),
+    ...group('Same account', [sameRow]),
+    ...group('Other ' + providerLabel(h0) + ' accounts', sameProvOthers.map((a) => renderOtherRow(a, false))),
+    ...group('Other CLI providers', crossProvOthers.map((a) => renderOtherRow(a, true))));
+
+  if (!liveNow) setTimeout(() => { inp.focus(); inp.select(); }, 40);
+}
+
+function moveCopySheet(t) {
+  const seg = h('div.seg.st-seg.mc-seg', { role: 'group', 'aria-label': 'Move or copy session' },
+    h('button', { type: 'button', 'aria-pressed': String(moveCopyMode === 'move'), onclick: () => { moveCopyMode = 'move'; moveProvider = null; moveCopySheet(t); } }, 'Move tab'),
+    h('button', { type: 'button', 'aria-pressed': String(moveCopyMode === 'copy'), onclick: () => { moveCopyMode = 'copy'; moveProvider = null; moveCopySheet(t); } }, 'Copy session file'));
+
+  if (moveCopyMode === 'copy') {
+    const h0 = harnessOf(t.account);
+    const goTo = (to) => async () => {
+      leave();
+      await run('copy_session', { session: t.session_id, account: to }, 'Session copied');
+    };
+    const renderAccountRow = (a) => {
+      const left = a.effective_left_pct ?? a.five_hour_left_pct;
+      const usable = acctUsable(a);
+      const hint = left != null ? left + '% left' : a.login_state === 'cli' ? 'CLI' : '';
+      return li('copyto', a.label, { fn: goTo(a.account), sub: emailOf(a), hint, off: usable ? '' : 'not available' });
+    };
+    const rows = S.accounts.filter((a) => a.account !== t.account && (a.harness || 'claude') === h0).map(renderAccountRow);
+    const body = !t.session_id
+      ? [h('div.mnote', {}, 'This tab has no saved conversation yet.')]
+      : !rows.length
+        ? [h('div.mnote', {}, 'No other ' + providerLabel(h0) + ' account to copy the session file to.')]
+        : [h('div.mnote', {}, `Copies the native ${providerLabel(h0)} session file without opening a tab.`), ...group(providerLabel(h0) + ' accounts', rows)];
+    sub(t, 'Move / Copy', seg, ...body);
+    return;
+  }
+
+  moveSheet(t, 'move', seg);
+}
+
+function moveSheet(t, kind, headerExtra = null) {
+  if (kind === 'dup') return dupSheet(t);
+  const h0 = harnessOf(t.account);
+  const verbs = { move: ['Move to', 'Moved'], dup: ['Duplicate / Fork', 'Duplicated'], copy: ['Copy session to', 'Copied'] };
+  const headingBase = headerExtra ? 'Move / Copy' : verbs[kind][0];
   const goTo = (to) => async () => {
     moveProvider = null;
     leave();
@@ -559,14 +887,14 @@ function moveSheet(t, kind) {
 
   if (kind === 'copy') {
     const rows = S.accounts.filter((a) => a.account !== t.account && (a.harness || 'claude') === h0).map(renderAccountRow);
-    if (!rows.length) { if (host.panel) sub(t, verbs[kind][0], h('div.mnote', {}, 'No other ' + providerLabel(h0) + ' account to use.')); else toast('No other ' + providerLabel(h0) + ' account to use', 'warn'); return; }
-    sub(t, verbs[kind][0], h('div.mnote', {}, `Copies the native ${providerLabel(h0)} session file without opening a tab.`), ...group('', rows));
+    if (!rows.length) { if (host.panel) sub(t, headingBase, headerExtra, h('div.mnote', {}, 'No other ' + providerLabel(h0) + ' account to use.')); else toast('No other ' + providerLabel(h0) + ' account to use', 'warn'); return; }
+    sub(t, headingBase, headerExtra, h('div.mnote', {}, `Copies the native ${providerLabel(h0)} session file without opening a tab.`), ...group('', rows));
     return;
   }
 
   const allOther = S.accounts.filter((a) => a.account !== t.account);
   if (!allOther.length) {
-    if (host.panel) sub(t, verbs[kind][0], h('div.mnote', {}, 'No other account to use.'));
+    if (host.panel || headerExtra) sub(t, headingBase, headerExtra, h('div.mnote', {}, 'No other account to use.'));
     else toast('No other account to use', 'warn');
     return;
   }
@@ -599,7 +927,7 @@ function moveSheet(t, kind) {
       const countText = `${list.length} ${list.length === 1 ? 'account' : 'accounts'}`;
       const modeText = same ? 'native resume' : 'context handoff';
       const row = li('move', providerLabel(p), {
-        fn: () => { moveProvider = p; moveSheet(t, kind); },
+        fn: () => { moveProvider = p; moveSheet(t, kind, headerExtra); },
         sub: `${countText} · ${modeText}`,
         hint: bestLeft != null ? bestLeft + '% left' : '',
         chev: true,
@@ -609,7 +937,7 @@ function moveSheet(t, kind) {
       if (ic) ic.innerHTML = hbadge(p);
       return row;
     });
-    sub(t, verbs[kind][0],
+    sub(t, headingBase, headerExtra,
       h('div.mnote', {}, 'Choose a CLI provider, then an account. Moving across providers hands off your conversation context automatically.'),
       ...group('CLI providers', rows));
     return;
@@ -622,12 +950,12 @@ function moveSheet(t, kind) {
   const note = same
     ? `Continues this conversation directly on another ${providerLabel(chosen)} account.`
     : `Starts a ${providerLabel(chosen)} tab in this folder and hands off your conversation context automatically.`;
-  const heading = providers.length > 1 ? `${verbs[kind][0]} · ${providerLabel(chosen)}` : verbs[kind][0];
+  const heading = providers.length > 1 ? `${headingBase} · ${providerLabel(chosen)}` : headingBase;
   const onBack = () => {
-    if (providers.length > 1) { moveProvider = null; moveSheet(t, kind); }
+    if (providers.length > 1) { moveProvider = null; moveSheet(t, kind, headerExtra); }
     else go('root', t);
   };
-  subWithBack(t, heading, onBack, h('div.mnote', {}, note), ...group(providerLabel(chosen) + ' accounts', list.map(renderAccountRow)));
+  subWithBack(t, heading, onBack, headerExtra, h('div.mnote', {}, note), ...group(providerLabel(chosen) + ' accounts', list.map(renderAccountRow)));
 }
 
 function avatarSheet(t) {

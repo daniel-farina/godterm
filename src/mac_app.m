@@ -45,6 +45,8 @@
 
 - (void)openInExternalBrowser:(NSURL *)url {
     if (!url) return;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return;
     NSURL *safari = [[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:[NSURL URLWithString:@"https://godterm.com"]];
     if (safari && ![safari.path.lastPathComponent isEqualToString:@"GodTerm.app"]) {
         [[NSWorkspace sharedWorkspace] openURLs:@[url]
@@ -235,6 +237,12 @@
         [self.win zoom:nil];
     } else if ([cmd isEqualToString:@"openBrowser"]) {
         [self openInExternalBrowser:self.web.URL ?: self.homeURL];
+    } else if ([cmd hasPrefix:@"openUrl:"]) {
+        NSString *raw = [cmd substringFromIndex:8];
+        if (raw.length > 0 && raw.length <= 8192) {
+            NSURL *u = [NSURL URLWithString:raw];
+            if (u) [self openInExternalBrowser:u];
+        }
     }
 }
 
@@ -267,7 +275,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
 
 - (WKWebView *)webView:(WKWebView *)wv createWebViewWithConfiguration:(WKWebViewConfiguration *)cfg
    forNavigationAction:(WKNavigationAction *)act windowFeatures:(WKWindowFeatures *)wf {
-    if (act.request.URL) [self openInExternalBrowser:act.request.URL];
+    NSURL *u = act.request.URL;
+    NSString *scheme = u.scheme.lowercaseString;
+    if (u && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
+        [self openInExternalBrowser:u];
+    }
     return nil;
 }
 

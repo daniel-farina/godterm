@@ -271,6 +271,57 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         if state.lowercased() == "ready" { return 2 }
         return 3
     }
+
+    var defaultDuplicateName: String {
+        let base = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return base.isEmpty ? "Session (copy)" : "\(base) (copy)"
+    }
+
+    var trimmedSessionId: String? {
+        guard let raw = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var hasSessionId: Bool {
+        trimmedSessionId != nil
+    }
+
+    var shortSessionId: String? {
+        guard let sid = trimmedSessionId else { return nil }
+        return sid.count > 12 ? String(sid.prefix(12)) + "…" : sid
+    }
+
+    func sameAccount(in accounts: [GodTermAccount]) -> GodTermAccount? {
+        if let num = accountNumber,
+           let match = accounts.first(where: { $0.accountNumber == num }) {
+            return match
+        }
+        return accounts.first(where: { $0.label.caseInsensitiveCompare(accountLabel) == .orderedSame })
+    }
+
+    func otherUsableAccounts(from accounts: [GodTermAccount]) -> [GodTermAccount] {
+        let currentHarness = harness.lowercased()
+        return accounts
+            .filter { acc in
+                guard acc.isUsable else { return false }
+                if let num = accountNumber {
+                    return acc.accountNumber != num
+                }
+                return acc.label.caseInsensitiveCompare(accountLabel) != .orderedSame
+            }
+            .sorted { lhs, rhs in
+                let lhsSame = lhs.harness.lowercased() == currentHarness
+                let rhsSame = rhs.harness.lowercased() == currentHarness
+                if lhsSame != rhsSame { return lhsSame && !rhsSame }
+                if lhs.recommended != rhs.recommended { return lhs.recommended && !rhs.recommended }
+                let lp = lhs.bestLeftPct ?? -1
+                let rp = rhs.bestLeftPct ?? -1
+                if lp != rp { return lp > rp }
+                return lhs.accountNumber < rhs.accountNumber
+            }
+    }
 }
 
 struct GodTermAccount: Identifiable, Equatable {

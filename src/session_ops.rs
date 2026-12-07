@@ -124,7 +124,7 @@ pub fn copy_session(
     dst_dir: &Path,
     conflict: Conflict,
 ) -> Result<Copied> {
-    if src_dir == dst_dir {
+    if src_dir == dst_dir && conflict != Conflict::NewId {
         bail!("source and target are the same");
     }
     let rel = jsonl
@@ -141,8 +141,12 @@ pub fn copy_session(
             jsonl: target,
         });
     }
-    let new_id = if exists && conflict == Conflict::NewId {
-        new_uuid()
+    let new_id = if (exists || src_dir == dst_dir) && conflict == Conflict::NewId {
+        let mut candidate = new_uuid();
+        while candidate == id || dst_dir.join(rename_id(rel, id, &candidate)).exists() {
+            candidate = new_uuid();
+        }
+        candidate
     } else {
         id.to_string()
     };
@@ -164,10 +168,15 @@ pub fn copy_session(
     let out = dst_dir.join(rename_id(rel, id, &new_id));
     if new_id != id {
         let text = fs::read_to_string(&out)?;
-        let fixed = text.replace(
-            &format!("\"sessionId\":\"{id}\""),
-            &format!("\"sessionId\":\"{new_id}\""),
-        );
+        let fixed = text
+            .replace(
+                &format!("\"sessionId\":\"{id}\""),
+                &format!("\"sessionId\":\"{new_id}\""),
+            )
+            .replace(
+                &format!("\"sessionId\": \"{id}\""),
+                &format!("\"sessionId\": \"{new_id}\""),
+            );
         fs::write(&out, fixed)?;
     }
     Ok(Copied {
@@ -346,6 +355,29 @@ mod tests {
         assert!(copy_session(&a, &j, "s1", &a, Conflict::Skip).is_err());
         let _ = fs::remove_dir_all(a);
         let _ = fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn same_dir_clone_with_new_id_leaves_original_untouched() {
+        let a = tmp("sameclone");
+        let j = session(&a, "s1");
+        let orig_text = fs::read_to_string(&j).unwrap();
+        let c = copy_session(&a, &j, "s1", &a, Conflict::NewId).unwrap();
+        assert!(!c.skipped);
+        assert_ne!(c.id, "s1");
+        assert_ne!(c.jsonl, j);
+        assert!(c.jsonl.is_file());
+        let cloned_text = fs::read_to_string(&c.jsonl).unwrap();
+        assert!(cloned_text.contains(&format!("\"sessionId\":\"{}\"", c.id)));
+        assert!(!cloned_text.contains("\"sessionId\":\"s1\""));
+        assert!(a.join("file-history").join(&c.id).join("abc@v1").is_file());
+        assert!(a
+            .join("projects/-Users-x-proj")
+            .join(&c.id)
+            .join("subagents/a.jsonl")
+            .is_file());
+        assert_eq!(fs::read_to_string(&j).unwrap(), orig_text);
+        let _ = fs::remove_dir_all(a);
     }
 
     #[test]

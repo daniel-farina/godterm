@@ -245,15 +245,27 @@ pub fn infer_quant_tag(id: &str) -> String {
         ("1bit", "1-bit"),
         ("bf16", "bf16"),
         ("fp16", "fp16"),
+        ("fp8", "FP8"),
+        ("awq", "AWQ"),
+        ("gptq", "GPTQ"),
         ("q8_0", "Q8_0"),
         ("q6_k", "Q6_K"),
+        ("q5_k", "Q5_K"),
         ("q4_k", "Q4_K"),
+        ("q3_k", "Q3_K"),
+        ("iq4", "IQ4"),
+        ("gguf", "GGUF"),
+        ("mlx", "MLX"),
     ] {
         if low.contains(pat) {
             return label.to_string();
         }
     }
-    "MLX".to_string()
+    if qwen4::is_apple_silicon() {
+        "MLX".to_string()
+    } else {
+        "HF".to_string()
+    }
 }
 
 pub fn compute_ram_fit(est_gb: f64, ram_gb: u64) -> String {
@@ -301,16 +313,30 @@ fn looks_like_model_dir(p: &Path) -> bool {
     if real.join("config.json").is_file() || real.join("model.safetensors.index.json").is_file() {
         return true;
     }
-    std::fs::read_dir(&real)
-        .ok()
-        .map(|rd| {
-            rd.flatten().any(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.ends_with(".safetensors") || n.ends_with(".gguf"))
-            })
-        })
-        .unwrap_or(false)
+    let Ok(rd) = std::fs::read_dir(&real) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let low = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if low.ends_with(".safetensors") || low.ends_with(".gguf") {
+            return true;
+        }
+        // Also recognize nested GGUF quant folders (e.g. unsloth/Qwen4-35B-A3B-GGUF/Q4_K_M/*.gguf)
+        let child = e.path();
+        if child.is_dir() {
+            if let Ok(sub) = std::fs::read_dir(&child) {
+                if sub.flatten().any(|se| {
+                    se.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".gguf")
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_chat_model_type(model_type: &str, id: &str) -> bool {
@@ -477,49 +503,64 @@ pub fn select_active_model(model_id: &str) -> Result<Value, String> {
     prefs.model = Some(trimmed.to_string());
     qwen4::save_prefs(&prefs).map_err(|e| format!("saving prefs: {e:#}"))?;
 
-    // Update ~/.omlx/model_settings.json default marker without clobbering per-model tuning.
-    let mpath = qwen4::omlx_model_settings_path(&home);
-    let mut doc: Value = std::fs::read_to_string(&mpath)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({"version": 3, "models": {}}));
-    if !doc.is_object() {
-        doc = json!({"version": 3, "models": {}});
-    }
-    if doc.get("models").and_then(Value::as_object).is_none() {
-        doc["models"] = json!({});
-    }
-    if let Some(models_obj) = doc["models"].as_object_mut() {
-        for (k, v) in models_obj.iter_mut() {
-            if let Some(o) = v.as_object_mut() {
-                o.insert("is_default".into(), json!(k == trimmed));
-            }
+    // Only touch ~/.omlx/model_settings.json on macOS or when ~/.omlx already exists.
+    let omlx_root = home.join(".omlx");
+    if qwen4::current_platform() == "macos" || omlx_root.exists() {
+        let mpath = qwen4::omlx_model_settings_path(&home);
+        let mut doc: Value = std::fs::read_to_string(&mpath)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"version": 3, "models": {}}));
+        if !doc.is_object() {
+            doc = json!({"version": 3, "models": {}});
         }
-        let mut entry = models_obj
-            .get(trimmed)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        entry.insert("trust_remote_code".into(), json!(true));
-        entry.insert("is_default".into(), json!(true));
-        models_obj.insert(trimmed.to_string(), Value::Object(entry));
+        if doc.get("models").and_then(Value::as_object).is_none() {
+            doc["models"] = json!({});
+        }
+        if let Some(models_obj) = doc["models"].as_object_mut() {
+            for (k, v) in models_obj.iter_mut() {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("is_default".into(), json!(k == trimmed));
+                }
+            }
+            let mut entry = models_obj
+                .get(trimmed)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            entry.insert("trust_remote_code".into(), json!(true));
+            entry.insert("is_default".into(), json!(true));
+            models_obj.insert(trimmed.to_string(), Value::Object(entry));
+        }
+        if let Some(parent) = mpath.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &mpath,
+            serde_json::to_string_pretty(&doc).unwrap_or_default(),
+        );
     }
-    if let Some(parent) = mpath.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(
-        &mpath,
-        serde_json::to_string_pretty(&doc).unwrap_or_default(),
-    );
+
+    // Regenerate cross-OS launcher scripts (start-linux.sh / start-windows.ps1) with the selected model.
+    let _ = qwen4::write_platform_scripts_for(&qwen4::qwen_root(), qwen4::DEFAULT_PORT, trimmed);
 
     append_history(trimmed, "selected");
     Ok(json!({
         "active_model": trimmed,
-        "say": format!("Switched active local MLX model to {trimmed}.")
+        "say": if qwen4::is_apple_silicon() {
+            format!("Switched active local MLX model to {trimmed}.")
+        } else {
+            format!("Switched active local model to {trimmed}.")
+        }
     }))
 }
 
-pub fn curated_catalog(ram_gb: u64, installed_ids: &HashSet<String>) -> Vec<CatalogModel> {
+pub fn curated_catalog_for(
+    platform: &str,
+    apple_silicon: bool,
+    ram_gb: u64,
+    installed_ids: &HashSet<String>,
+) -> Vec<CatalogModel> {
     struct Entry {
         repo_id: &'static str,
         name: &'static str,
@@ -532,7 +573,7 @@ pub fn curated_catalog(ram_gb: u64, installed_ids: &HashSet<String>) -> Vec<Cata
         downloads: u64,
         likes: u64,
     }
-    const ITEMS: &[Entry] = &[
+    const APPLE_SILICON_ITEMS: &[Entry] = &[
         Entry {
             repo_id: "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
             name: "Qwen4 35B-A3B (oQ6e MTP)",
@@ -655,7 +696,88 @@ pub fn curated_catalog(ram_gb: u64, installed_ids: &HashSet<String>) -> Vec<Cata
         },
     ];
 
-    ITEMS
+    const CROSS_OS_ITEMS: &[Entry] = &[
+        Entry {
+            repo_id: "unsloth/Qwen4-35B-A3B-GGUF",
+            name: "Qwen4 35B-A3B (GGUF)",
+            family: "Qwen4",
+            quant: "GGUF",
+            est_gb: 24.0,
+            min_ram_gb: 32,
+            tag: "Recommended GGUF",
+            summary: "llama.cpp / llama-server GGUF · fast CUDA, ROCm & CPU hybrid on Linux & Windows",
+            downloads: 185_000,
+            likes: 420,
+        },
+        Entry {
+            repo_id: "Qwen/Qwen4-35B-A3B",
+            name: "Qwen4 35B-A3B (Official vLLM)",
+            family: "Qwen4",
+            quant: "bf16",
+            est_gb: 70.0,
+            min_ram_gb: 80,
+            tag: "Official vLLM",
+            summary: "Official Qwen4 35B-A3B MoE (3.8B active) for Linux CUDA / ROCm / WSL2 vLLM",
+            downloads: 340_000,
+            likes: 890,
+        },
+        Entry {
+            repo_id: "HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive",
+            name: "Qwen4 35B-A3B Uncensored Aggressive",
+            family: "Qwen4 Uncensored",
+            quant: "GGUF",
+            est_gb: 24.0,
+            min_ram_gb: 32,
+            tag: "Abliterated",
+            summary: "Uncensored Qwen4 35B-A3B community release · compatible with llama-server & vLLM",
+            downloads: 64_000,
+            likes: 310,
+        },
+        Entry {
+            repo_id: "unsloth/Qwen3.8-27B-GGUF",
+            name: "Qwen3.8 27B (GGUF)",
+            family: "Qwen3.8",
+            quant: "GGUF",
+            est_gb: 17.0,
+            min_ram_gb: 24,
+            tag: "Popular Dense",
+            summary: "Strong dense 27B coding & reasoning GGUF for llama-server & Ollama",
+            downloads: 920_000,
+            likes: 510,
+        },
+        Entry {
+            repo_id: "unsloth/gemma-4-E4B-it-GGUF",
+            name: "Gemma 4 E4B Instruct (GGUF)",
+            family: "Gemma 4",
+            quant: "GGUF",
+            est_gb: 5.5,
+            min_ram_gb: 12,
+            tag: "Ultra Fast",
+            summary: "Compact multimodal helper GGUF · fast even on 12–16 GB RAM or CPU-only setups",
+            downloads: 780_000,
+            likes: 245,
+        },
+        Entry {
+            repo_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            name: "Qwen3 Coder 30B-A3B Instruct",
+            family: "Qwen3 Coder",
+            quant: "bf16",
+            est_gb: 60.0,
+            min_ram_gb: 64,
+            tag: "Coding MoE",
+            summary: "Dedicated coding MoE with native tool calling for vLLM / SGLang",
+            downloads: 610_000,
+            likes: 430,
+        },
+    ];
+
+    let items = if platform == "macos" && apple_silicon {
+        APPLE_SILICON_ITEMS
+    } else {
+        CROSS_OS_ITEMS
+    };
+
+    items
         .iter()
         .map(|it| {
             let local_id = it
@@ -686,6 +808,15 @@ pub fn curated_catalog(ram_gb: u64, installed_ids: &HashSet<String>) -> Vec<Cata
             }
         })
         .collect()
+}
+
+pub fn curated_catalog(ram_gb: u64, installed_ids: &HashSet<String>) -> Vec<CatalogModel> {
+    curated_catalog_for(
+        qwen4::current_platform(),
+        qwen4::is_apple_silicon(),
+        ram_gb,
+        installed_ids,
+    )
 }
 
 fn urlencode(s: &str) -> String {
@@ -930,6 +1061,47 @@ pub fn validate_repo_id(repo_id: &str) -> Result<(String, String), String> {
     Ok((trimmed.to_string(), parts[1].to_string()))
 }
 
+fn find_download_python(home: &Path, app_home: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let direct = [
+            app_home.join("qwen4/.venv/Scripts/python.exe"),
+            home.join("qwen4/.venv/Scripts/python.exe"),
+        ];
+        for p in direct {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for name in ["python", "python3", "py"] {
+            if let Some(p) = crate::deps::which(name) {
+                return Some(p);
+            }
+        }
+        None
+    } else {
+        let direct = [
+            app_home.join("qwen4/.venv/bin/python"),
+            app_home.join("qwen4/.venv/bin/python3"),
+            home.join("qwen4/.venv/bin/python"),
+            home.join("qwen4/.venv/bin/python3"),
+            PathBuf::from("/opt/homebrew/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+            PathBuf::from("/usr/bin/python3"),
+        ];
+        for p in direct {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for name in ["python3", "python"] {
+            if let Some(p) = crate::deps::which(name) {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
 pub fn download_model(repo_id: &str, hf_token_override: Option<&str>) -> Result<DownloadJobSnapshot, String> {
     let (clean_repo, local_id) = validate_repo_id(repo_id)?;
     {
@@ -959,12 +1131,18 @@ pub fn download_model(repo_id: &str, hf_token_override: Option<&str>) -> Result<
     std::thread::spawn(move || {
         let home = qwen4::discovery_home();
         let app_home = crate::config::app_home();
-        let omlx_dir = qwen4::omlx_model_dirs(&home)
+        let model_base_dir = qwen4::omlx_model_dirs(&home)
             .into_iter()
             .next()
-            .unwrap_or_else(|| home.join("models/omlx/models"));
-        let _ = std::fs::create_dir_all(&omlx_dir);
-        let dest = omlx_dir.join(&local_id);
+            .unwrap_or_else(|| {
+                if qwen4::is_apple_silicon() {
+                    home.join("models/omlx/models")
+                } else {
+                    app_home.join("qwen4/models")
+                }
+            });
+        let _ = std::fs::create_dir_all(&model_base_dir);
+        let dest = model_base_dir.join(&local_id);
 
         log_dl(
             "downloading",
@@ -972,52 +1150,49 @@ pub fn download_model(repo_id: &str, hf_token_override: Option<&str>) -> Result<
             format!("Target directory: {}", dest.display()),
         );
 
-        let py_candidates = if cfg!(windows) {
-            vec![
-                app_home.join("qwen4/.venv/Scripts/python.exe"),
-                home.join("qwen4/.venv/Scripts/python.exe"),
-                PathBuf::from("python"),
-                PathBuf::from("python3"),
-            ]
-        } else {
-            vec![
-                app_home.join("qwen4/.venv/bin/python"),
-                home.join("qwen4/.venv/bin/python"),
-                PathBuf::from("/opt/homebrew/bin/python3"),
-                PathBuf::from("/usr/bin/python3"),
-                PathBuf::from("python3"),
-            ]
+        let Some(py) = find_download_python(&home, &app_home) else {
+            let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.done = true;
+            st.ok = false;
+            st.stage = "error".into();
+            st.error = Some(
+                "Python 3 not found. Install Python 3 and run `pip install huggingface_hub`, then retry."
+                    .into(),
+            );
+            return;
         };
-        let py = py_candidates
-            .iter()
-            .find(|p| p.is_file() || p.to_str() == Some("python3") || p.to_str() == Some("python"))
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
 
         let script = r#"
 import os, sys
-from huggingface_hub import snapshot_download
+try:
+    from huggingface_hub import snapshot_download
+except ImportError:
+    print("MISSING_HUGGINGFACE_HUB", file=sys.stderr, flush=True)
+    sys.exit(42)
 repo = sys.argv[1]
 dest = sys.argv[2]
 tok = os.environ.get("HF_TOKEN") or None
-print(f"Fetching {repo} -> {dest}", flush=True)
+print(f"Fetching {repo} -> {dest}", file=sys.stderr, flush=True)
 snapshot_download(repo_id=repo, local_dir=dest, token=tok)
-print("DOWNLOAD_COMPLETE", flush=True)
+print("DOWNLOAD_COMPLETE", file=sys.stderr, flush=True)
 "#;
 
         let mut cmd = Command::new(&py);
         cmd.args(["-c", script, &clean_repo])
             .arg(&dest)
             .env("HF_HUB_ENABLE_HF_TRANSFER", "0")
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(ref tok) = token {
             cmd.env("HF_TOKEN", tok);
         }
+        qwen4::hide_console_window(&mut cmd);
 
         match cmd.spawn() {
             Ok(mut child) => {
                 let mut saw_auth_err = false;
+                let mut saw_missing_hf_hub = false;
                 if let Some(stderr) = child.stderr.take() {
                     let reader = BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
@@ -1025,7 +1200,16 @@ print("DOWNLOAD_COMPLETE", flush=True)
                         if l.is_empty() {
                             continue;
                         }
+                        if l.contains("MISSING_HUGGINGFACE_HUB") {
+                            saw_missing_hf_hub = true;
+                            continue;
+                        }
                         let low = l.to_ascii_lowercase();
+                        if low.contains("no module named 'huggingface_hub'")
+                            || low.contains("no module named \"huggingface_hub\"")
+                        {
+                            saw_missing_hf_hub = true;
+                        }
                         if low.contains("401")
                             || low.contains("403")
                             || low.contains("gated")
@@ -1055,6 +1239,16 @@ print("DOWNLOAD_COMPLETE", flush=True)
                     st.needs_hf_token = saw_auth_err;
                     st.error = Some(if saw_auth_err {
                         "This model requires a Hugging Face Read Token (401/403 or gated repo). Add your token and retry.".into()
+                    } else if saw_missing_hf_hub {
+                        if py.to_string_lossy().contains(".venv") {
+                            format!(
+                                "Python package `huggingface_hub` is missing in {}. Run `{} -m pip install huggingface_hub` (or `pip install huggingface_hub`) and retry.",
+                                py.display(),
+                                py.display()
+                            )
+                        } else {
+                            "Python package `huggingface_hub` is not installed. Run `pip install huggingface_hub` and retry.".into()
+                        }
                     } else {
                         format!("Download failed for {clean_repo}. Check logs above.")
                     });
@@ -1066,7 +1260,10 @@ print("DOWNLOAD_COMPLETE", flush=True)
                 st.done = true;
                 st.ok = false;
                 st.stage = "error".into();
-                st.error = Some(format!("Failed to launch download helper: {e}"));
+                st.error = Some(format!(
+                    "Failed to launch Python downloader ({}): {e}. Ensure Python 3 is installed and run `pip install huggingface_hub`.",
+                    py.display()
+                ));
             }
         }
     });
@@ -1125,7 +1322,7 @@ pub fn delete_model(model_id: &str, delete_files: bool) -> Result<Value, String>
     }
 
     if !removed_any {
-        return Err(format!("Model '{id}' not found in local oMLX model folders."));
+        return Err(format!("Model '{id}' not found in local model folders."));
     }
 
     let freed_gb = ((freed_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
@@ -1136,7 +1333,7 @@ pub fn delete_model(model_id: &str, delete_files: bool) -> Result<Value, String>
         "say": if freed_gb > 0.0 {
             format!("Deleted {id} (freed {freed_gb:.1} GB).")
         } else {
-            format!("Unlinked {id} from oMLX models.")
+            format!("Unlinked {id} from local models.")
         }
     }))
 }
@@ -1379,7 +1576,9 @@ pub fn compute_model_stats(installed_ids: &HashSet<String>, active_id: &str) -> 
 }
 
 pub fn status_json() -> Value {
-    let ram_gb = qwen4::detect_ram_gb(qwen4::current_platform());
+    let platform = qwen4::current_platform();
+    let apple_silicon = qwen4::is_apple_silicon();
+    let ram_gb = qwen4::detect_ram_gb(platform);
     let active_model = qwen4::active_model_id();
     let (omlx_running, installed) = list_installed_models();
     let installed_ids: HashSet<String> = installed.iter().map(|m| m.id.clone()).collect();
@@ -1389,6 +1588,9 @@ pub fn status_json() -> Value {
     let tok = resolve_hf_token(None);
 
     json!({
+        "platform": platform,
+        "apple_silicon": apple_silicon,
+        "default_mlx_only": apple_silicon,
         "active_model": active_model,
         "ram_gb": ram_gb,
         "omlx_running": omlx_running,
@@ -1468,5 +1670,91 @@ mod tests {
         assert!(validate_repo_id("https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp").is_ok());
         assert!(validate_repo_id("../etc/passwd").is_err());
         assert!(validate_repo_id("single-part").is_err());
+    }
+
+    #[test]
+    fn curated_catalog_for_linux_windows_and_apple_silicon() {
+        let empty = HashSet::new();
+
+        let mac = curated_catalog_for("macos", true, 128, &empty);
+        assert_eq!(mac.len(), 10);
+        assert!(mac
+            .iter()
+            .any(|m| m.repo_id == "mlx-community/Qwen4-35B-A3B-oQ6e-mtp"));
+
+        for (plat, apple_si) in [("linux", false), ("windows", false), ("macos", false)] {
+            let cat = curated_catalog_for(plat, apple_si, 64, &empty);
+            let repos: Vec<&str> = cat.iter().map(|m| m.repo_id.as_str()).collect();
+            assert!(
+                repos.contains(&"unsloth/Qwen4-35B-A3B-GGUF"),
+                "{plat} missing unsloth/Qwen4-35B-A3B-GGUF"
+            );
+            assert!(
+                repos.contains(&"Qwen/Qwen4-35B-A3B"),
+                "{plat} missing Qwen/Qwen4-35B-A3B"
+            );
+            assert!(
+                repos.contains(&"HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"),
+                "{plat} missing HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"
+            );
+            assert!(repos.contains(&"unsloth/Qwen3.8-27B-GGUF"));
+            assert!(repos.contains(&"unsloth/gemma-4-E4B-it-GGUF"));
+            assert!(repos.contains(&"Qwen/Qwen3-Coder-30B-A3B-Instruct"));
+            // Should not offer Apple-Silicon-only MLX repos on Linux/Windows
+            assert!(!repos.iter().any(|r| r.contains("mlx-community/")));
+        }
+    }
+
+    #[test]
+    fn looks_like_model_dir_recognizes_gguf_and_nested_gguf() {
+        let base = std::env::temp_dir().join(format!(
+            "godterm-lm-gguf-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let flat = base.join("Qwen4-35B-A3B-GGUF");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("Qwen4-35B-A3B-Q4_K_M.gguf"), b"GGUF").unwrap();
+        assert!(looks_like_model_dir(&flat));
+
+        let nested = base.join("Nested-GGUF");
+        std::fs::create_dir_all(nested.join("Q4_K_M")).unwrap();
+        std::fs::write(nested.join("Q4_K_M/model.GGUF"), b"GGUF").unwrap();
+        assert!(looks_like_model_dir(&nested));
+
+        let empty = base.join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("README.md"), b"hi").unwrap();
+        assert!(!looks_like_model_dir(&empty));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn select_active_model_regenerates_platform_scripts() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = std::env::temp_dir().join(format!(
+            "godterm-lm-sel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&h);
+        std::fs::create_dir_all(&h).unwrap();
+        crate::config::testing::set_home(&h);
+
+        let res = select_active_model("HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive").unwrap();
+        assert_eq!(
+            res["active_model"],
+            "HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"
+        );
+        let lin = std::fs::read_to_string(qwen4::qwen_root().join("start-linux.sh")).unwrap();
+        let win = std::fs::read_to_string(qwen4::qwen_root().join("start-windows.ps1")).unwrap();
+        assert!(lin.contains("HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"));
+        assert!(win.contains("HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive"));
+
+        let _ = std::fs::remove_dir_all(&h);
     }
 }

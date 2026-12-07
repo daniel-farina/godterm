@@ -835,25 +835,43 @@ final class GodTermClient: ObservableObject {
 
     // MARK: - Generic Request / Tool Helpers
 
-    func callTool(_ name: String, args: [String: Any], timeoutSeconds: Double = 20) async -> [String: Any] {
+    func callTool(
+        _ name: String,
+        args: [String: Any],
+        timeoutSeconds: Double = 20,
+        userSays: String? = nil
+    ) async -> [String: Any] {
         guard !isDemo else { return ["ok": true] }
         let reqId = "tool-\(reqCounter)"
         reqCounter += 1
 
+        var payload: [String: Any] = [
+            "t": "tool",
+            "id": reqId,
+            "name": name,
+            "args": args,
+        ]
+        if let userSays, !userSays.isEmpty {
+            payload["user_says"] = userSays
+        }
+
         return await withCheckedContinuation { cont in
             pendingWaiters[reqId] = cont
-            sendJSON([
-                "t": "tool",
-                "id": reqId,
-                "name": name,
-                "args": args,
-            ])
+            sendJSON(payload)
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 if let waiter = self?.pendingWaiters.removeValue(forKey: reqId) {
                     waiter.resume(returning: ["ok": false, "error": "Request timed out"])
                 }
             }
+        }
+    }
+
+    func refreshState() async {
+        guard !isDemo else { return }
+        let resp = await callTool("get_state", args: [:], timeoutSeconds: 10)
+        if resp["tabs"] != nil || resp["accounts"] != nil {
+            applyState(resp)
         }
     }
 
@@ -1474,21 +1492,123 @@ final class GodTermClient: ObservableObject {
         }
     }
 
+    // MARK: - Tab Action Payload Builders & Parsers
+
+    nonisolated static func renameTabArgs(tab: GodTermTab, name: String) -> [String: Any] {
+        ["tab": tab.id, "name": name.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+
+    nonisolated static func pinTabToolAndArgs(tab: GodTermTab) -> (tool: String, args: [String: Any]) {
+        (tab.pinned ? "unpin_tab" : "pin_tab", ["tab": tab.id])
+    }
+
+    nonisolated static func duplicateTabArgs(tab: GodTermTab, toAccount: Int?, name: String?) -> [String: Any] {
+        var args: [String: Any] = ["tab": tab.id]
+        if let toAccount {
+            args["to"] = toAccount
+        }
+        if let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            args["name"] = trimmed
+        }
+        return args
+    }
+
+    nonisolated static func moveTabArgs(
+        tab: GodTermTab,
+        toAccount: Int,
+        copy: Bool = false,
+        name: String? = nil
+    ) -> [String: Any] {
+        var args: [String: Any] = [
+            "tab": tab.id,
+            "to": toAccount,
+        ]
+        if copy {
+            args["copy"] = true
+        }
+        if let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            args["name"] = trimmed
+        }
+        return args
+    }
+
+    nonisolated static func reloadTabArgs(tab: GodTermTab) -> [String: Any] {
+        ["id": tab.id]
+    }
+
+    nonisolated static func reopenTabArgs(tab: GodTermTab, name: String? = nil) -> [String: Any] {
+        var args: [String: Any] = ["id": tab.id]
+        if let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            args["name"] = trimmed
+        }
+        return args
+    }
+
+    nonisolated static func pressKeyArgs(tab: GodTermTab, key: String) -> [String: Any] {
+        ["tab": tab.id, "key": key]
+    }
+
+    nonisolated static func extractResultTabId(from resp: [String: Any]) -> String? {
+        func normalize(_ raw: Any?) -> String? {
+            if let s = raw as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                if trimmed.allSatisfy(\.isNumber) {
+                    return "t\(trimmed)"
+                }
+                return trimmed
+            }
+            if let num = raw as? NSNumber {
+                return "t\(num.intValue)"
+            }
+            return nil
+        }
+
+        let candidates: [Any?] = [
+            resp["new_tab"],
+            resp["tab"],
+            resp["tab_id"],
+            resp["now"],
+            (resp["moved"] as? [[String: Any]])?.first?["now"],
+            (resp["result"] as? [String: Any])?["new_tab"],
+            (resp["result"] as? [String: Any])?["tab"],
+            (resp["result"] as? [String: Any])?["tab_id"],
+            (resp["result"] as? [String: Any])?["now"],
+            ((resp["result"] as? [String: Any])?["moved"] as? [[String: Any]])?.first?["now"],
+        ]
+        for candidate in candidates {
+            if let id = normalize(candidate) {
+                return id
+            }
+        }
+        return nil
+    }
+
+    private func errorMessage(from resp: [String: Any]) -> String? {
+        if let err = resp["error"] as? String, !err.isEmpty { return err }
+        if let inner = resp["result"] as? [String: Any], let err = inner["error"] as? String, !err.isEmpty { return err }
+        return nil
+    }
+
     func togglePin(tab: GodTermTab) async {
         Haptics.light()
+        let wasPinned = tab.pinned
+        if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+            tabs[idx].pinned = !wasPinned
+        }
         if isDemo {
-            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
-                tabs[idx].pinned.toggle()
-                showToast(tabs[idx].pinned ? "Pinned \(tab.name)" : "Unpinned \(tab.name)")
-            }
+            showToast(wasPinned ? "Unpinned \(tab.name)" : "Pinned \(tab.name)")
             return
         }
-        let toolName = tab.pinned ? "unpin_tab" : "pin_tab"
-        let resp = await callTool(toolName, args: ["tab": tab.id], timeoutSeconds: 12)
-        if let err = resp["error"] as? String, !err.isEmpty {
+        let spec = Self.pinTabToolAndArgs(tab: tab)
+        let resp = await callTool(spec.tool, args: spec.args, timeoutSeconds: 12)
+        if let err = errorMessage(from: resp) {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].pinned = wasPinned
+            }
             showToast(err)
         } else {
-            showToast(tab.pinned ? "Unpinned \(tab.name)" : "Pinned \(tab.name)")
+            showToast(wasPinned ? "Unpinned \(tab.name)" : "Pinned \(tab.name)")
         }
     }
 
@@ -1496,34 +1616,285 @@ final class GodTermClient: ObservableObject {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         Haptics.light()
+        let oldName = tab.name
+        if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+            tabs[idx].name = trimmed
+        }
         if isDemo {
-            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
-                tabs[idx].name = trimmed
-            }
             showToast("Renamed to \(trimmed)")
             return
         }
-        let resp = await callTool("rename_tab", args: ["tab": tab.id, "name": trimmed], timeoutSeconds: 12)
-        if let err = resp["error"] as? String, !err.isEmpty {
+        let resp = await callTool("rename_tab", args: Self.renameTabArgs(tab: tab, name: trimmed), timeoutSeconds: 12)
+        if let err = errorMessage(from: resp) {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].name = oldName
+            }
             showToast(err)
         } else {
             showToast("Renamed to \(trimmed)")
         }
     }
 
-    func interruptTab(_ tab: GodTermTab) async {
+    @discardableResult
+    func duplicateTab(_ tab: GodTermTab, toAccount: Int?, name: String?) async -> String? {
+        Haptics.medium()
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = (trimmedName?.isEmpty == false) ? trimmedName! : tab.defaultDuplicateName
+        let resolvedAccount = toAccount ?? tab.accountNumber
+
+        if isDemo {
+            let nextUid = (tabs.map(\.uid).max() ?? 100) + 1
+            let destAcc = resolvedAccount.flatMap { num in
+                accounts.first(where: { $0.accountNumber == num })
+            } ?? tab.sameAccount(in: accounts)
+            let newId = "t\(nextUid)"
+            let duplicated = GodTermTab(
+                uid: nextUid,
+                id: newId,
+                name: finalName,
+                folder: tab.folder,
+                accountNumber: destAcc?.accountNumber ?? tab.accountNumber,
+                accountLabel: destAcc?.label ?? tab.accountLabel,
+                harness: destAcc?.harness ?? tab.harness,
+                state: "ready",
+                label: "ready",
+                busy: false,
+                pinned: false,
+                running: true,
+                activeAt: Date().timeIntervalSince1970,
+                preview: tab.preview.isEmpty ? "Duplicated from \(tab.name)." : tab.preview,
+                model: (destAcc?.harness.lowercased() == tab.harness.lowercased()) ? tab.model : "",
+                gitFacts: tab.gitFacts,
+                gitWarn: tab.gitWarn,
+                positionIndex: tabs.count + 1,
+                sessionId: "sess-demo-\(nextUid)"
+            )
+            if let origIdx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs.insert(duplicated, at: origIdx + 1)
+            } else {
+                tabs.insert(duplicated, at: 0)
+            }
+            if let origTurns = transcripts[tab.id], !origTurns.isEmpty {
+                transcripts[newId] = origTurns.enumerated().map { idx, turn in
+                    TranscriptTurn(
+                        id: "\(newId)-\(idx)",
+                        user: turn.user,
+                        assistant: turn.assistant,
+                        thinking: turn.thinking,
+                        tools: turn.tools,
+                        toolCalls: turn.toolCalls
+                    )
+                }
+            }
+            showToast("Duplicated \(finalName)")
+            return newId
+        }
+
+        var resp = await callTool(
+            "duplicate_tab",
+            args: Self.duplicateTabArgs(tab: tab, toAccount: resolvedAccount, name: trimmedName),
+            timeoutSeconds: 30
+        )
+
+        if let err = errorMessage(from: resp),
+           err.localizedCaseInsensitiveContains("unknown tool"),
+           let targetAcc = resolvedAccount {
+            resp = await callTool(
+                "move_tab",
+                args: Self.moveTabArgs(tab: tab, toAccount: targetAcc, copy: true, name: trimmedName),
+                timeoutSeconds: 30
+            )
+        }
+
+        if let err = errorMessage(from: resp) {
+            showToast(err)
+            return nil
+        }
+        if resp["ok"] as? Bool == false {
+            showToast("Could not duplicate tab")
+            return nil
+        }
+
+        let newId = Self.extractResultTabId(from: resp)
+        let alreadyThere = (resp["already_there"] as? [Any]) ?? []
+        let movedList = (resp["moved"] as? [Any]) ?? []
+        if newId == nil && !alreadyThere.isEmpty && movedList.isEmpty {
+            showToast("Same-account duplicate requires an updated Mac GodTerm server")
+            return nil
+        }
+
+        await refreshState()
+        let say = (resp["say"] as? String) ?? "Duplicated \(finalName)"
+        showToast(say)
+        return newId
+    }
+
+    func moveTab(_ tab: GodTermTab, toAccount: Int) async -> (ok: Bool, newTabId: String?, waitingWhy: String?, error: String?) {
+        Haptics.medium()
+        let destAcc = accounts.first(where: { $0.accountNumber == toAccount })
+        if isDemo {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }), let destAcc {
+                let crossHarness = destAcc.harness.lowercased() != tabs[idx].harness.lowercased()
+                tabs[idx].accountNumber = destAcc.accountNumber
+                tabs[idx].accountLabel = destAcc.label
+                tabs[idx].harness = destAcc.harness
+                if crossHarness {
+                    tabs[idx].model = ""
+                }
+                showToast("Moved \(tab.name) → \(destAcc.label)")
+                return (true, tab.id, nil, nil)
+            }
+            return (false, nil, nil, "Account not found")
+        }
+
+        let resp = await callTool(
+            "move_tab",
+            args: Self.moveTabArgs(tab: tab, toAccount: toAccount, copy: false),
+            timeoutSeconds: 30
+        )
+        if let err = errorMessage(from: resp) {
+            showToast(err)
+            return (false, nil, nil, err)
+        }
+        if resp["ok"] as? Bool == false {
+            let msg = "Could not move tab"
+            showToast(msg)
+            return (false, nil, nil, msg)
+        }
+
+        if let waits = resp["waiting_for"] as? [[String: Any]], let first = waits.first {
+            let why = first["why"] as? String ?? "working"
+            showToast((resp["say"] as? String) ?? "Tab is busy — queued to move when idle")
+            return (true, nil, why, nil)
+        }
+
+        let newId = Self.extractResultTabId(from: resp)
+        await refreshState()
+        let destLabel = destAcc?.label ?? (resp["to"] as? String ?? "account \(toAccount)")
+        showToast((resp["say"] as? String) ?? "Moved \(tab.name) → \(destLabel)")
+        return (true, newId, nil, nil)
+    }
+
+    @discardableResult
+    func moveTabNow(_ tab: GodTermTab, toAccount: Int) async -> String? {
         Haptics.warning()
         if isDemo {
+            let res = await moveTab(tab, toAccount: toAccount)
+            return res.newTabId
+        }
+        var resp = await callTool("move_now", args: ["tab": tab.id, "to": toAccount], timeoutSeconds: 30)
+        if let token = resp["token"] as? String, resp["needs_confirmation"] != nil {
+            resp = await callTool("move_now", args: ["confirm_token": token], timeoutSeconds: 30, userSays: "yes")
+        }
+        if let err = errorMessage(from: resp) {
+            showToast(err)
+            return nil
+        }
+        let newId = Self.extractResultTabId(from: resp)
+        await refreshState()
+        showToast((resp["say"] as? String) ?? "Moved \(tab.name)")
+        return newId
+    }
+
+    @discardableResult
+    func reloadTab(_ tab: GodTermTab) async -> Bool {
+        Haptics.medium()
+        if isDemo {
             if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].busy = false
+                tabs[idx].running = true
+                tabs[idx].state = "ready"
+                tabs[idx].label = "ready"
+                tabs[idx].activeAt = Date().timeIntervalSince1970
+            }
+            showToast("Reloaded \(tab.name)")
+            return true
+        }
+        let resp = await callTool("reload_tab", args: Self.reloadTabArgs(tab: tab), timeoutSeconds: 20)
+        if let err = errorMessage(from: resp) {
+            showToast(err)
+            return false
+        }
+        await refreshState()
+        showToast((resp["say"] as? String) ?? "Reloaded \(tab.name)")
+        return true
+    }
+
+    @discardableResult
+    func reopenTab(_ tab: GodTermTab) async -> String? {
+        Haptics.medium()
+        if isDemo {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].running = true
+                tabs[idx].activeAt = Date().timeIntervalSince1970
+            }
+            showToast("Reopened \(tab.name)")
+            return tab.id
+        }
+        let resp = await callTool("reopen_tab", args: Self.reopenTabArgs(tab: tab), timeoutSeconds: 20)
+        if let err = errorMessage(from: resp) {
+            showToast(err)
+            return nil
+        }
+        let reopenedId = Self.extractResultTabId(from: resp) ?? tab.id
+        await refreshState()
+        showToast((resp["say"] as? String) ?? "Reopened \(tab.name)")
+        return reopenedId
+    }
+
+    @discardableResult
+    func pressKey(_ key: String, in tab: GodTermTab) async -> Bool {
+        Haptics.warning()
+        let friendlyLabel: String
+        switch key.lowercased() {
+        case "escape": friendlyLabel = "Esc (Interrupt)"
+        case "ctrl_c": friendlyLabel = "Ctrl-C"
+        case "ctrl_d": friendlyLabel = "Ctrl-D"
+        case "enter": friendlyLabel = "Enter"
+        default: friendlyLabel = key
+        }
+
+        if isDemo {
+            if key == "escape" || key == "ctrl_c", let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
                 tabs[idx].busy = false
                 tabs[idx].state = "ready"
                 tabs[idx].label = "ready"
             }
-            showToast("Sent Esc to interrupt \(tab.name)")
-            return
+            showToast("Sent \(friendlyLabel) to \(tab.name)")
+            return true
         }
-        _ = await callTool("press_key", args: ["tab": tab.id, "key": "escape"], timeoutSeconds: 10)
-        showToast("Sent Esc to interrupt")
+
+        var resp = await callTool("press_key", args: Self.pressKeyArgs(tab: tab, key: key), timeoutSeconds: 12)
+        if let token = resp["token"] as? String, resp["needs_confirmation"] != nil {
+            resp = await callTool("press_key", args: ["confirm_token": token], timeoutSeconds: 12, userSays: "yes")
+        }
+        if let err = errorMessage(from: resp) {
+            showToast(err)
+            return false
+        }
+        if let warning = resp["warning"] as? String, !warning.isEmpty {
+            showToast(warning)
+        } else {
+            showToast("Sent \(friendlyLabel)")
+        }
+        return true
+    }
+
+    func interruptTab(_ tab: GodTermTab) async {
+        _ = await pressKey("escape", in: tab)
+    }
+
+    func copyFolderPath(of tab: GodTermTab) {
+        UIPasteboard.general.string = tab.folder
+        Haptics.light()
+        showToast("Copied folder path")
+    }
+
+    func copySessionId(of tab: GodTermTab) {
+        guard let sid = tab.trimmedSessionId else { return }
+        UIPasteboard.general.string = sid
+        Haptics.light()
+        showToast("Copied session ID")
     }
 
     func archiveTab(_ tab: GodTermTab, force: Bool = false) async -> (ok: Bool, needsForce: Bool, error: String?) {
@@ -1566,8 +1937,8 @@ final class GodTermClient: ObservableObject {
         let resp = await callTool("close_tabs", args: ["tab": tab.id], timeoutSeconds: 15)
         if let token = resp["token"] as? String, resp["needs_confirmation"] != nil {
             // Confirm close directly since user already confirmed on iPhone
-            _ = await callTool("close_tabs", args: ["confirm_token": token], timeoutSeconds: 15)
-        } else if let err = resp["error"] as? String, !err.isEmpty {
+            _ = await callTool("close_tabs", args: ["confirm_token": token], timeoutSeconds: 15, userSays: "yes")
+        } else if let err = errorMessage(from: resp) {
             showToast(err)
             return
         }

@@ -1726,28 +1726,70 @@ impl App {
         if !self.web_caller {
             return Err("open_desktop is the user's own button in the web app".into());
         }
-        if !cfg!(target_os = "macos") {
-            return Err("only on a Mac".into());
-        }
         let mut shown = None;
         if let Some(a) = crate::app_claude_desktop::tab_args(args) {
             let (s, t) = self.one_tab(&a)?;
             self.jump_to(s, t);
             shown = Some(self.panes[s].tabs[t].name());
         }
-        let r = std::process::Command::new("open")
-            .args(["-a", "GodTerm"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        match r {
-            Ok(st) if st.success() => Ok(json!({"ok": true, "say": match shown {
-                Some(n) => format!("{n} is on screen in GodTerm on the Mac."),
-                None => "GodTerm is at the front on the Mac.".to_string(),
-            }})),
-            Ok(_) => Err("the GodTerm app was not found in Applications (this GodTerm runs from a terminal?)".into()),
-            Err(e) => Err(format!("open failed: {e}")),
+        if cfg!(test) || std::env::var_os("GODTERM_NO_OPEN").is_some() {
+            return Ok(json!({"ok": true, "say": match shown {
+                Some(n) => format!("{n} is focused in GodTerm desktop."),
+                None => "GodTerm desktop is at the front.".to_string(),
+            }}));
+        }
+        if cfg!(target_os = "macos") {
+            let r = std::process::Command::new("open")
+                .args(["-a", "GodTerm"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            match r {
+                Ok(st) if st.success() => Ok(json!({"ok": true, "say": match shown {
+                    Some(n) => format!("{n} is on screen in GodTerm desktop."),
+                    None => "GodTerm desktop is at the front.".to_string(),
+                }})),
+                Ok(_) => Err("GodTerm desktop app was not found in Applications (is this GodTerm running from a terminal?)".into()),
+                Err(e) => Err(format!("open failed: {e}")),
+            }
+        } else if cfg!(target_os = "windows") {
+            let _ = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(New-Object -ComObject WScript.Shell).AppActivate('GodTerm') | Out-Null",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            Ok(json!({"ok": true, "say": match shown {
+                Some(n) => format!("{n} is focused in GodTerm desktop."),
+                None => "Brought GodTerm desktop to the front.".to_string(),
+            }}))
+        } else {
+            let focused = std::process::Command::new("wmctrl")
+                .args(["-a", "GodTerm"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                || std::process::Command::new("xdotool")
+                    .args(["search", "--name", "GodTerm", "windowactivate"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+            Ok(json!({"ok": true, "say": match (shown, focused) {
+                (Some(n), true) => format!("{n} is on screen in GodTerm desktop."),
+                (Some(n), false) => format!("Selected {n} in GodTerm (bring the GodTerm window forward if it is behind your browser)."),
+                (None, true) => "GodTerm desktop is at the front.".to_string(),
+                (None, false) => "GodTerm is running (bring the GodTerm window forward if it is behind your browser).".to_string(),
+            }}))
         }
     }
 

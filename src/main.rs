@@ -182,6 +182,7 @@ mod onboarding_tests;
 mod open_ext;
 #[cfg(test)]
 mod open_ext_tests;
+mod open_url;
 mod palette;
 mod pane;
 #[cfg(test)]

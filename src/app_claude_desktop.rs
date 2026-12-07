@@ -7,8 +7,25 @@ use std::time::{Duration, Instant};
 
 const APP: &str = "/Applications/Claude.app";
 
+fn windows_app_path() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let base = std::path::PathBuf::from(local);
+    [
+        base.join("AnthropicClaude").join("claude.exe"),
+        base.join("Programs").join("Claude").join("Claude.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
 pub fn installed() -> bool {
-    cfg!(target_os = "macos") && Path::new(APP).exists()
+    if cfg!(target_os = "macos") {
+        Path::new(APP).exists() || crate::config::home_dir().join("Applications/Claude.app").exists()
+    } else if cfg!(target_os = "windows") {
+        windows_app_path().is_some()
+    } else {
+        false
+    }
 }
 
 pub fn tab_args(args: &Value) -> Option<Value> {
@@ -87,17 +104,11 @@ impl App {
         if !self.web_caller {
             return Err("open_in_claude_desktop is the user's own button in the web app".into());
         }
-        if !cfg!(target_os = "macos") {
-            return Err(
-                "Claude Desktop is opened on the Mac that runs GodTerm, and this is not a Mac"
-                    .into(),
-            );
+        if !cfg!(any(target_os = "macos", target_os = "windows")) {
+            return Err("Claude Desktop is not supported on this operating system".into());
         }
         if !installed() {
-            return Err(
-                "Claude Desktop is not installed on this Mac (no Claude.app in Applications)"
-                    .into(),
-            );
+            return Err("Claude Desktop is not installed on this computer".into());
         }
         let args = tab_args(args).ok_or("which tab? give its id")?;
         let (s, t) = self.one_tab(&args)?;
@@ -128,13 +139,29 @@ impl App {
                 "this tab's session id looks wrong, so it was not sent to Claude Desktop".into(),
             ),
             None => {
-                let st = Command::new("open")
-                    .args(["-a", "Claude"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| format!("open failed: {e}"))?;
+                let st = if cfg!(target_os = "macos") {
+                    Command::new("open")
+                        .args(["-a", "Claude"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map_err(|e| format!("open failed: {e}"))?
+                } else if let Some(exe) = windows_app_path() {
+                    Command::new(exe)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| format!("could not launch Claude Desktop: {e}"))?;
+                    return Ok(json!({
+                        "ok": true,
+                        "say": format!("{name} has no conversation yet, so Claude Desktop is only brought to the front"),
+                        "resumed": false
+                    }));
+                } else {
+                    return Err("could not open Claude Desktop".into());
+                };
                 if !st.success() {
                     return Err("could not open Claude Desktop".into());
                 }

@@ -198,4 +198,169 @@ final class GodTermTests: XCTestCase {
         XCTAssertEqual(DiffLineKind.classify("-    let x = 0;"), .removed)
         XCTAssertEqual(DiffLineKind.classify("     Ok(())"), .context)
     }
+
+    func testTabModelDuplicateAndAccountHelpers() {
+        let tab = DemoDataset.initialTabs.first(where: { $0.id == "t101" })!
+        XCTAssertEqual(tab.defaultDuplicateName, "Checkout API Refactor (copy)")
+        XCTAssertTrue(tab.hasSessionId)
+        XCTAssertEqual(tab.trimmedSessionId, "sess-demo-101")
+        XCTAssertEqual(tab.shortSessionId, "sess-demo-10…")
+
+        let noSessionTab = GodTermTab(
+            uid: 200,
+            id: "t200",
+            name: "   ",
+            folder: "~/code/app",
+            accountNumber: 1,
+            accountLabel: "Claude Pro",
+            harness: "claude",
+            state: "ready",
+            label: "ready",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: 0,
+            preview: "",
+            model: "",
+            gitFacts: nil,
+            sessionId: "   "
+        )
+        XCTAssertEqual(noSessionTab.defaultDuplicateName, "Session (copy)")
+        XCTAssertFalse(noSessionTab.hasSessionId)
+        XCTAssertNil(noSessionTab.shortSessionId)
+
+        let accounts = DemoDataset.accounts + [
+            GodTermAccount(
+                id: "acc-7", accountNumber: 7, label: "Claude Secondary", harness: "claude",
+                email: "alt@studio.local", available: true, loggedIn: true, tabsCount: 0,
+                recommended: false, pct5hLeft: 95, pct7dLeft: 90
+            ),
+            GodTermAccount(
+                id: "acc-8", accountNumber: 8, label: "Claude Exhausted", harness: "claude",
+                email: "out@studio.local", available: false, loggedIn: true, tabsCount: 0,
+                recommended: false, pct5hLeft: 0, pct7dLeft: 0
+            ),
+        ]
+
+        XCTAssertEqual(tab.sameAccount(in: accounts)?.accountNumber, 1)
+        let others = tab.otherUsableAccounts(from: accounts)
+        XCTAssertFalse(others.contains(where: { $0.accountNumber == 1 }))
+        XCTAssertFalse(others.contains(where: { $0.accountNumber == 8 }))
+        // Same harness usable account should sort before cross-provider accounts
+        XCTAssertEqual(others.first?.accountNumber, 7)
+    }
+
+    func testTabActionPayloadBuildersMatchControlSchema() {
+        let pinnedTab = DemoDataset.initialTabs.first(where: { $0.id == "t101" })!
+        let unpinnedTab = DemoDataset.initialTabs.first(where: { $0.id == "t103" })!
+
+        let renameArgs = GodTermClient.renameTabArgs(tab: pinnedTab, name: "  New Title  ")
+        XCTAssertEqual(renameArgs["tab"] as? String, "t101")
+        XCTAssertEqual(renameArgs["name"] as? String, "New Title")
+
+        let unpinSpec = GodTermClient.pinTabToolAndArgs(tab: pinnedTab)
+        XCTAssertEqual(unpinSpec.tool, "unpin_tab")
+        XCTAssertEqual(unpinSpec.args["tab"] as? String, "t101")
+
+        let pinSpec = GodTermClient.pinTabToolAndArgs(tab: unpinnedTab)
+        XCTAssertEqual(pinSpec.tool, "pin_tab")
+        XCTAssertEqual(pinSpec.args["tab"] as? String, "t103")
+
+        let dupSame = GodTermClient.duplicateTabArgs(tab: pinnedTab, toAccount: 1, name: "Checkout API Refactor (copy)")
+        XCTAssertEqual(dupSame["tab"] as? String, "t101")
+        XCTAssertEqual(dupSame["to"] as? Int, 1)
+        XCTAssertEqual(dupSame["name"] as? String, "Checkout API Refactor (copy)")
+
+        let dupBlankName = GodTermClient.duplicateTabArgs(tab: pinnedTab, toAccount: 2, name: "   ")
+        XCTAssertEqual(dupBlankName["tab"] as? String, "t101")
+        XCTAssertEqual(dupBlankName["to"] as? Int, 2)
+        XCTAssertNil(dupBlankName["name"])
+
+        let moveArgs = GodTermClient.moveTabArgs(tab: pinnedTab, toAccount: 2)
+        XCTAssertEqual(moveArgs["tab"] as? String, "t101")
+        XCTAssertEqual(moveArgs["to"] as? Int, 2)
+        XCTAssertNil(moveArgs["copy"])
+
+        let moveCopyArgs = GodTermClient.moveTabArgs(tab: pinnedTab, toAccount: 2, copy: true, name: "Forked")
+        XCTAssertEqual(moveCopyArgs["copy"] as? Bool, true)
+        XCTAssertEqual(moveCopyArgs["name"] as? String, "Forked")
+
+        let reloadArgs = GodTermClient.reloadTabArgs(tab: pinnedTab)
+        XCTAssertEqual(reloadArgs["id"] as? String, "t101")
+        XCTAssertNil(reloadArgs["tab"])
+
+        let reopenArgs = GodTermClient.reopenTabArgs(tab: pinnedTab, name: "Restored")
+        XCTAssertEqual(reopenArgs["id"] as? String, "t101")
+        XCTAssertEqual(reopenArgs["name"] as? String, "Restored")
+
+        let escArgs = GodTermClient.pressKeyArgs(tab: pinnedTab, key: "escape")
+        XCTAssertEqual(escArgs["tab"] as? String, "t101")
+        XCTAssertEqual(escArgs["key"] as? String, "escape")
+
+        let ctrlCArgs = GodTermClient.pressKeyArgs(tab: pinnedTab, key: "ctrl_c")
+        XCTAssertEqual(ctrlCArgs["tab"] as? String, "t101")
+        XCTAssertEqual(ctrlCArgs["key"] as? String, "ctrl_c")
+    }
+
+    func testExtractResultTabIdVariants() {
+        XCTAssertEqual(GodTermClient.extractResultTabId(from: ["tab": "t201"]), "t201")
+        XCTAssertEqual(GodTermClient.extractResultTabId(from: ["new_tab": "t202"]), "t202")
+        XCTAssertEqual(GodTermClient.extractResultTabId(from: ["moved": [["from": "t101", "now": "t203"]]]), "t203")
+        XCTAssertEqual(GodTermClient.extractResultTabId(from: ["result": ["tab_id": "t204"]]), "t204")
+        XCTAssertEqual(GodTermClient.extractResultTabId(from: ["tab": 205]), "t205")
+        XCTAssertNil(GodTermClient.extractResultTabId(from: ["ok": true]))
+    }
+
+    @MainActor
+    func testDemoModeTabActionsDuplicateMovePinRenameReloadPressKey() async {
+        let client = GodTermClient()
+        client.startDemoMode()
+
+        let orig = client.tabs.first(where: { $0.id == "t101" })!
+        let initialCount = client.tabs.count
+
+        // Duplicate onto same account with custom name
+        let dupSameId = await client.duplicateTab(orig, toAccount: orig.accountNumber, name: "Checkout Copy")
+        XCTAssertNotNil(dupSameId)
+        XCTAssertEqual(client.tabs.count, initialCount + 1)
+        let dupSameTab = client.tabs.first(where: { $0.id == dupSameId })
+        XCTAssertEqual(dupSameTab?.name, "Checkout Copy")
+        XCTAssertEqual(dupSameTab?.accountNumber, orig.accountNumber)
+        XCTAssertEqual(dupSameTab?.folder, orig.folder)
+
+        // Duplicate onto a different account
+        let dupOtherId = await client.duplicateTab(orig, toAccount: 2, name: nil)
+        XCTAssertNotNil(dupOtherId)
+        let dupOtherTab = client.tabs.first(where: { $0.id == dupOtherId })
+        XCTAssertEqual(dupOtherTab?.name, orig.defaultDuplicateName)
+        XCTAssertEqual(dupOtherTab?.accountNumber, 2)
+        XCTAssertEqual(dupOtherTab?.harness, "codex")
+
+        // Move tab to account 3
+        let moveRes = await client.moveTab(dupOtherTab!, toAccount: 3)
+        XCTAssertTrue(moveRes.ok)
+        let movedTab = client.tabs.first(where: { $0.id == dupOtherId })
+        XCTAssertEqual(movedTab?.accountNumber, 3)
+        XCTAssertEqual(movedTab?.harness, "antigravity")
+
+        // Pin toggle & rename
+        await client.togglePin(tab: movedTab!)
+        XCTAssertEqual(client.tabs.first(where: { $0.id == dupOtherId })?.pinned, true)
+
+        await client.renameTab(movedTab!, to: "Moved & Renamed")
+        XCTAssertEqual(client.tabs.first(where: { $0.id == dupOtherId })?.name, "Moved & Renamed")
+
+        // Press Ctrl-C on working tab
+        let workingTab = client.tabs.first(where: { $0.id == "t102" })!
+        XCTAssertTrue(workingTab.isWorking)
+        let keyOk = await client.pressKey("ctrl_c", in: workingTab)
+        XCTAssertTrue(keyOk)
+        XCTAssertEqual(client.tabs.first(where: { $0.id == "t102" })?.isWorking, false)
+
+        // Reload & reopen
+        let reloadOk = await client.reloadTab(orig)
+        XCTAssertTrue(reloadOk)
+        let reopenedId = await client.reopenTab(orig)
+        XCTAssertEqual(reopenedId, orig.id)
+    }
 }

@@ -961,6 +961,13 @@ def tool(name, a):
         t.name = a.get("name") or t.name
         dirty()
         return {"ok": True, "result": {"say": "Renamed to %s." % t.name}}
+    if name == "duplicate_tab" and t:
+        to = int(a.get("to_account") or a.get("to") or t.account)
+        nm = (a.get("name") or "").strip() or ("%s (copy)" % t.name)
+        nt = new_tab(to, nm, t.folder, cols=t.cols, rows=t.rows)
+        dirty()
+        tid = "t%d" % nt.uid
+        return {"ok": True, "result": {"id": tid, "tab": tid, "new_tab": tid, "from": "t%d" % t.uid, "name": nt.name, "account": to, "to": acct(to)["label"], "same_account": to == t.account, "say": "Duplicated '%s' as '%s'." % (t.name, nt.name)}}
     if name == "move_tab" and t:
         to = int(a.get("to") or 1)
         if a.get("copy"):
@@ -1035,9 +1042,11 @@ def tool(name, a):
         open_tabconv(t)
         return {"ok": True, "result": {"tab": "t%d" % t.uid, "say": "Talking with %s." % t.name}}
     if name == "open_desktop":
-        return {"ok": True, "result": {"say": "GodTerm is on screen on the Mac (mock)."}}
+        return {"ok": True, "result": {"say": "GodTerm desktop is at the front (mock)."}}
     if name == "open_in_claude_desktop":
         return {"ok": True, "result": {"say": "Opened in Claude Desktop (mock)."}}
+    if name == "open_folder":
+        return {"ok": True, "result": {"opened": (t.folder if t else "/tmp"), "say": "Opened folder (mock)."}}
     if name in ("talk_to_tab", "open_path", "show_tab_loops"):
         return {"ok": True, "result": {"say": "Done (mock %s)." % name}}
     if name == "browser_status":

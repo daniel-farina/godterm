@@ -346,6 +346,20 @@ pub fn current_platform() -> &'static str {
     }
 }
 
+pub fn is_apple_silicon() -> bool {
+    current_platform() == "macos" && std::env::consts::ARCH == "aarch64"
+}
+
+pub(crate) fn hide_console_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn omlx_settings_path(home: &Path) -> PathBuf {
     home.join(".omlx").join("settings.json")
 }
@@ -433,6 +447,11 @@ fn find_bin(candidates: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
         if let Some(p) = crate::deps::which(n) {
             return Some(p);
         }
+        if cfg!(windows) {
+            if let Some(p) = crate::deps::which(&format!("{n}.cmd")) {
+                return Some(p);
+            }
+        }
     }
     None
 }
@@ -446,6 +465,10 @@ pub fn find_cli_bin(h: QwenHarness, cfg: &crate::config::Config, home: &Path) ->
                 return Some(p);
             }
             cands.push(home.join(".local/bin/claude"));
+            if cfg!(windows) {
+                cands.push(home.join(".local/bin/claude.exe"));
+                cands.push(home.join("AppData/Roaming/npm/claude.cmd"));
+            }
             cands.push(PathBuf::from("/opt/homebrew/bin/claude"));
             cands.push(PathBuf::from("/usr/local/bin/claude"));
             cands.push(home.join(".npm-global/bin/claude"));
@@ -457,6 +480,10 @@ pub fn find_cli_bin(h: QwenHarness, cfg: &crate::config::Config, home: &Path) ->
                 return Some(p);
             }
             cands.push(home.join(".local/bin/opencode"));
+            if cfg!(windows) {
+                cands.push(home.join(".local/bin/opencode.exe"));
+                cands.push(home.join("AppData/Roaming/npm/opencode.cmd"));
+            }
             cands.push(PathBuf::from("/opt/homebrew/bin/opencode"));
             cands.push(PathBuf::from("/usr/local/bin/opencode"));
             cands.push(home.join(".opencode/bin/opencode"));
@@ -471,6 +498,10 @@ pub fn find_cli_bin(h: QwenHarness, cfg: &crate::config::Config, home: &Path) ->
                 }
             }
             cands.push(home.join(".local/bin/qwen"));
+            if cfg!(windows) {
+                cands.push(home.join(".local/bin/qwen.exe"));
+                cands.push(home.join("AppData/Roaming/npm/qwen.cmd"));
+            }
             cands.push(PathBuf::from("/opt/homebrew/bin/qwen"));
             cands.push(PathBuf::from("/usr/local/bin/qwen"));
             cands.push(home.join(".npm-global/bin/qwen"));
@@ -505,7 +536,7 @@ pub fn detect_runtime(
     } else {
         app_home.join("qwen4/.venv/bin")
     };
-    for name in ["vllm", "llama-server", "sglang"] {
+    for name in ["vllm", "llama-server", "sglang", "ollama"] {
         let exe = if platform == "windows" {
             format!("{name}.exe")
         } else {
@@ -521,10 +552,10 @@ pub fn detect_runtime(
         }
     }
     RuntimeStatus {
-        name: if platform == "macos" {
+        name: if platform == "macos" && apple_silicon {
             "omlx".into()
         } else {
-            "vllm / llama-server".into()
+            "vllm / llama-server / ollama".into()
         },
         installed: false,
         path: None,
@@ -536,16 +567,34 @@ fn dir_has_weights(dir: &Path) -> bool {
         return false;
     }
     let has_cfg = dir.join("config.json").is_file();
-    let has_shards = std::fs::read_dir(dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                n.ends_with(".safetensors") || n.ends_with(".gguf") || n.ends_with(".bin")
-            })
-        })
-        .unwrap_or(false);
-    has_cfg && has_shards
+    let mut has_shards = false;
+    let mut has_gguf = false;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.ends_with(".gguf") {
+                has_gguf = true;
+                break;
+            }
+            if n.ends_with(".safetensors") || n.ends_with(".bin") {
+                has_shards = true;
+            }
+            if e.path().is_dir() {
+                if let Ok(sub) = std::fs::read_dir(e.path()) {
+                    if sub.flatten().any(|se| {
+                        se.file_name()
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .ends_with(".gguf")
+                    }) {
+                        has_gguf = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    has_gguf || (has_cfg && has_shards)
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -564,15 +613,19 @@ fn dir_size_bytes(dir: &Path) -> u64 {
 }
 
 pub fn detect_model(home: &Path, app_home: &Path) -> ModelStatus {
-    let mut candidates: Vec<PathBuf> = vec![];
-    for d in omlx_model_dirs(home) {
-        candidates.push(d.join(DEFAULT_MODEL_ID));
+    let mut base_dirs: Vec<PathBuf> = omlx_model_dirs(home);
+    for extra in [
+        home.join("models/omlx/models"),
+        home.join("qwen4/models"),
+        app_home.join("qwen4/models"),
+    ] {
+        if !base_dirs.contains(&extra) {
+            base_dirs.push(extra);
+        }
     }
-    candidates.push(home.join("models/omlx/models").join(DEFAULT_MODEL_ID));
-    candidates.push(home.join("qwen4/models").join(DEFAULT_MODEL_ID));
-    candidates.push(app_home.join("qwen4/models").join(DEFAULT_MODEL_ID));
 
-    for c in candidates {
+    for d in &base_dirs {
+        let c = d.join(DEFAULT_MODEL_ID);
         if dir_has_weights(&c) {
             let resolved = std::fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
             let bytes = dir_size_bytes(&resolved);
@@ -585,8 +638,54 @@ pub fn detect_model(home: &Path, app_home: &Path) -> ModelStatus {
             };
         }
     }
+
+    // Fallback for cross-OS GGUF / vLLM / custom models installed in standard local folders.
+    let mut fallback: Option<(String, PathBuf)> = None;
+    for d in &base_dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || !dir_has_weights(&p) {
+                continue;
+            }
+            if name.to_ascii_lowercase().contains("qwen4") {
+                fallback = Some((name, p));
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some((name, p));
+            }
+        }
+        if fallback
+            .as_ref()
+            .is_some_and(|(n, _)| n.to_ascii_lowercase().contains("qwen4"))
+        {
+            break;
+        }
+    }
+    if let Some((id, p)) = fallback {
+        let resolved = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let bytes = dir_size_bytes(&resolved);
+        let gb = ((bytes as f64 / 1_000_000_000.0) * 10.0).round() / 10.0;
+        return ModelStatus {
+            id,
+            installed: true,
+            path: Some(p.to_string_lossy().into_owned()),
+            size_gb: (gb > 0.0).then_some(gb),
+        };
+    }
+
     ModelStatus {
-        id: DEFAULT_MODEL_ID.into(),
+        id: if is_apple_silicon() {
+            DEFAULT_MODEL_ID.into()
+        } else {
+            DEFAULT_LINUX_MODEL_ID.into()
+        },
         installed: false,
         path: None,
         size_gb: None,
@@ -684,22 +783,25 @@ pub fn detect_ram_gb(platform: &str) -> u64 {
                 })
             })
             .unwrap_or(0),
-        "windows" => Command::new("powershell")
-            .args([
+        "windows" => {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
                 "-NoProfile",
                 "-Command",
                 "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
-            ])
-            .output()
-            .ok()
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map(|b| b / (1024 * 1024 * 1024))
-            .unwrap_or(0),
+            ]);
+            hide_console_window(&mut cmd);
+            cmd.output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .map(|b| b / (1024 * 1024 * 1024))
+                .unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -1343,11 +1445,69 @@ MODEL="${{QWEN4_MODEL:-{model_id}}}"
 LOG_DIR="${{HOME}}/.godterm/qwen4"
 mkdir -p "$LOG_DIR"
 
-if command -v nvidia-smi >/dev/null 2>&1; then
-  echo "[qwen4] Detected NVIDIA GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | head -n1)"
-  if command -v vllm >/dev/null 2>&1; then
-    echo "[qwen4] Starting vLLM serving $MODEL on http://$HOST:$PORT (OpenAI + Anthropic Messages API)"
-    exec vllm serve "$MODEL" \
+find_local_gguf() {{
+  local base="$1"
+  local base_lc
+  base_lc="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+  if [ -f "$base" ] && [[ "$base_lc" == *.gguf ]]; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  if [ -d "$base" ]; then
+    local found
+    found="$(find "$base" -maxdepth 2 -type f -iname '*.gguf' ! -iname '*mmproj*' 2>/dev/null | sort | head -n 1 || true)"
+    if [ -n "$found" ]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  fi
+  return 1
+}}
+
+MODEL_LC="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
+
+LOCAL_GGUF=""
+for cand in \
+  "$MODEL" \
+  "${{HOME}}/.godterm/qwen4/models/${{MODEL}}" \
+  "${{HOME}}/models/omlx/models/${{MODEL}}" \
+  "${{HOME}}/qwen4/models/${{MODEL}}"; do
+  if LOCAL_GGUF="$(find_local_gguf "$cand")"; then
+    break
+  fi
+done
+
+if [ -n "$LOCAL_GGUF" ] && command -v llama-server >/dev/null 2>&1; then
+  echo "[qwen4] Starting llama-server with local GGUF $LOCAL_GGUF on http://$HOST:$PORT"
+  exec llama-server \
+    -m "$LOCAL_GGUF" \
+    --alias "$MODEL" \
+    --host "$HOST" \
+    --port "$PORT" \
+    --ctx-size 65536 \
+    --jinja \
+    -ngl 99
+fi
+
+VLLM_TARGET="$MODEL"
+for cand in \
+  "${{HOME}}/.godterm/qwen4/models/${{MODEL}}" \
+  "${{HOME}}/models/omlx/models/${{MODEL}}" \
+  "${{HOME}}/qwen4/models/${{MODEL}}"; do
+  if [ -f "${{cand}}/config.json" ]; then
+    VLLM_TARGET="$cand"
+    break
+  fi
+done
+
+if command -v nvidia-smi >/dev/null 2>&1 || command -v rocm-smi >/dev/null 2>&1; then
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    echo "[qwen4] Detected NVIDIA GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | head -n1)"
+  fi
+  if command -v vllm >/dev/null 2>&1 && [[ "$MODEL_LC" != *gguf* ]]; then
+    echo "[qwen4] Starting vLLM serving $VLLM_TARGET on http://$HOST:$PORT (OpenAI + Anthropic Messages API)"
+    exec vllm serve "$VLLM_TARGET" \
+      --served-model-name "$MODEL" \
       --host "$HOST" \
       --port "$PORT" \
       --trust-remote-code \
@@ -1358,9 +1518,16 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 if command -v llama-server >/dev/null 2>&1; then
-  echo "[qwen4] Starting llama-server on http://$HOST:$PORT"
+  GGUF_REPO="${{QWEN4_GGUF_REPO:-}}"
+  if [ -z "$GGUF_REPO" ]; then
+    case "$MODEL_LC" in
+      */*gguf*) GGUF_REPO="$MODEL" ;;
+      *) GGUF_REPO="unsloth/Qwen4-35B-A3B-GGUF" ;;
+    esac
+  fi
+  echo "[qwen4] Starting llama-server (--hf-repo $GGUF_REPO) on http://$HOST:$PORT"
   exec llama-server \
-    --hf-repo "${{QWEN4_GGUF_REPO:-unsloth/Qwen4-35B-A3B-GGUF}}" \
+    --hf-repo "$GGUF_REPO" \
     --host "$HOST" \
     --port "$PORT" \
     --ctx-size 65536 \
@@ -1368,9 +1535,15 @@ if command -v llama-server >/dev/null 2>&1; then
     -ngl 99
 fi
 
-echo "[qwen4] Neither vllm nor llama-server found on PATH." >&2
+if command -v ollama >/dev/null 2>&1; then
+  echo "[qwen4] Starting ollama serve on http://$HOST:$PORT (OpenAI-compatible /v1)"
+  OLLAMA_HOST="${{HOST}}:${{PORT}}" exec ollama serve
+fi
+
+echo "[qwen4] Neither vllm, llama-server, nor ollama found on PATH." >&2
 echo "[qwen4] Install vLLM: pip install vllm  (CUDA/ROCm)" >&2
 echo "[qwen4] Or llama.cpp: https://github.com/ggml-org/llama.cpp" >&2
+echo "[qwen4] Or Ollama: https://ollama.com" >&2
 exit 1
 "#
     )
@@ -1384,14 +1557,60 @@ $ErrorActionPreference = "Stop"
 $HostAddr = if ($env:QWEN4_HOST) {{ $env:QWEN4_HOST }} else {{ "127.0.0.1" }}
 $Port = if ($env:QWEN4_PORT) {{ $env:QWEN4_PORT }} else {{ "{port}" }}
 $Model = if ($env:QWEN4_MODEL) {{ $env:QWEN4_MODEL }} else {{ "{model_id}" }}
+$HomeDir = if ($env:USERPROFILE) {{ $env:USERPROFILE }} else {{ $HOME }}
+
+function Find-LocalGguf([string]$BasePath) {{
+    if ([string]::IsNullOrWhiteSpace($BasePath)) {{ return $null }}
+    if ((Test-Path -LiteralPath $BasePath -PathType Leaf) -and $BasePath.ToLowerInvariant().EndsWith(".gguf")) {{
+        return $BasePath
+    }}
+    if (Test-Path -LiteralPath $BasePath -PathType Container) {{
+        $hit = Get-ChildItem -LiteralPath $BasePath -Filter "*.gguf" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+            Where-Object {{ $_.Name.ToLowerInvariant() -notlike "*mmproj*" }} |
+            Sort-Object FullName |
+            Select-Object -First 1
+        if ($hit) {{ return $hit.FullName }}
+    }}
+    return $null
+}}
+
+$LocalGguf = $null
+foreach ($cand in @(
+    $Model,
+    (Join-Path $HomeDir ".godterm\qwen4\models\$Model"),
+    (Join-Path $HomeDir "models\omlx\models\$Model"),
+    (Join-Path $HomeDir "qwen4\models\$Model")
+)) {{
+    $LocalGguf = Find-LocalGguf $cand
+    if ($LocalGguf) {{ break }}
+}}
 
 if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {{
     Write-Host "[qwen4] Detected NVIDIA GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | Select-Object -First 1)"
 }}
 
 if (Get-Command llama-server -ErrorAction SilentlyContinue) {{
-    Write-Host "[qwen4] Starting llama-server on http://${{HostAddr}}:${{Port}}"
-    & llama-server --hf-repo "unsloth/Qwen4-35B-A3B-GGUF" --host $HostAddr --port $Port --ctx-size 65536 --jinja -ngl 99
+    if ($LocalGguf) {{
+        Write-Host "[qwen4] Starting llama-server with local GGUF $LocalGguf on http://${{HostAddr}}:${{Port}}"
+        & llama-server -m $LocalGguf --alias $Model --host $HostAddr --port $Port --ctx-size 65536 --jinja -ngl 99
+        exit $LASTEXITCODE
+    }}
+    $GgufRepo = if ($env:QWEN4_GGUF_REPO) {{
+        $env:QWEN4_GGUF_REPO
+    }} elseif ($Model -match "/" -and $Model.ToLowerInvariant().Contains("gguf")) {{
+        $Model
+    }} else {{
+        "unsloth/Qwen4-35B-A3B-GGUF"
+    }}
+    Write-Host "[qwen4] Starting llama-server (--hf-repo $GgufRepo) on http://${{HostAddr}}:${{Port}}"
+    & llama-server --hf-repo $GgufRepo --host $HostAddr --port $Port --ctx-size 65536 --jinja -ngl 99
+    exit $LASTEXITCODE
+}}
+
+if (Get-Command ollama -ErrorAction SilentlyContinue) {{
+    Write-Host "[qwen4] Starting ollama serve on http://${{HostAddr}}:${{Port}}"
+    $env:OLLAMA_HOST = "${{HostAddr}}:${{Port}}"
+    & ollama serve
     exit $LASTEXITCODE
 }}
 
@@ -1401,27 +1620,44 @@ if (Get-Command wsl -ErrorAction SilentlyContinue) {{
     exit $LASTEXITCODE
 }}
 
-Write-Error "Neither llama-server nor WSL2+vLLM found. Install llama.cpp (winget install ggml.llamacpp) or vLLM in WSL2."
+Write-Error "Neither llama-server, ollama, nor WSL2+vLLM found. Install llama.cpp (winget install ggml.llamacpp), Ollama, or vLLM in WSL2."
 exit 1
 "#
     )
 }
 
-pub fn write_platform_scripts(root: &Path, port: u16) -> anyhow::Result<(PathBuf, PathBuf)> {
+pub fn write_platform_scripts_for(
+    root: &Path,
+    port: u16,
+    model_id: &str,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(root)?;
     let linux = root.join("start-linux.sh");
     let windows = root.join("start-windows.ps1");
-    std::fs::write(&linux, render_linux_script(port, DEFAULT_LINUX_MODEL_ID))?;
+    let effective = if model_id.trim().is_empty() {
+        DEFAULT_LINUX_MODEL_ID
+    } else {
+        model_id.trim()
+    };
+    std::fs::write(&linux, render_linux_script(port, effective))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&linux, std::fs::Permissions::from_mode(0o755));
     }
-    std::fs::write(
-        &windows,
-        render_windows_script(port, DEFAULT_LINUX_MODEL_ID),
-    )?;
+    std::fs::write(&windows, render_windows_script(port, effective))?;
     Ok((linux, windows))
+}
+
+pub fn write_platform_scripts(root: &Path, port: u16) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let prefs = load_prefs();
+    let model = prefs
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LINUX_MODEL_ID);
+    write_platform_scripts_for(root, port, model)
 }
 
 /// Start detached local Qwen4 server and wait briefly for `/v1/models` health.
@@ -1435,6 +1671,14 @@ pub fn start_server(cfg: &crate::config::Config) -> Result<Qwen4Status, String> 
     let _ = std::fs::create_dir_all(&root);
     let log_path = root.join("omlx_server.log");
     let pid_path = root.join("omlx_server.pid");
+    let prefs = load_prefs();
+    let selected_model = prefs
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LINUX_MODEL_ID);
+    let hf_token = crate::local_models::resolve_hf_token(None);
 
     if platform == "macos" && st.apple_silicon {
         let Some(omlx) = st.runtime.path.clone() else {
@@ -1463,7 +1707,7 @@ pub fn start_server(cfg: &crate::config::Config) -> Result<Qwen4Status, String> 
             .spawn()
             .map_err(|e| format!("failed to spawn {omlx} serve: {e}"))?;
         let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
-    } else if platform == "linux" {
+    } else if platform == "linux" || (platform == "macos" && !st.apple_silicon) {
         let (script, _) =
             write_platform_scripts(&root, DEFAULT_PORT).map_err(|e| format!("{e:#}"))?;
         let log_file = std::fs::OpenOptions::new()
@@ -1476,9 +1720,13 @@ pub fn start_server(cfg: &crate::config::Config) -> Result<Qwen4Status, String> 
             .map_err(|e| format!("cloning log handle: {e}"))?;
         let mut cmd = Command::new("bash");
         cmd.arg(&script)
+            .env("QWEN4_MODEL", selected_model)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        if let Some(ref tok) = hf_token {
+            cmd.env("HF_TOKEN", tok);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1491,12 +1739,26 @@ pub fn start_server(cfg: &crate::config::Config) -> Result<Qwen4Status, String> 
     } else if platform == "windows" {
         let (_, script) =
             write_platform_scripts(&root, DEFAULT_PORT).map_err(|e| format!("{e:#}"))?;
-        let child = Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| format!("opening {}: {e}", log_path.display()))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("cloning log handle: {e}"))?;
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
+            .env("QWEN4_MODEL", selected_model)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        if let Some(ref tok) = hf_token {
+            cmd.env("HF_TOKEN", tok);
+        }
+        hide_console_window(&mut cmd);
+        let child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {e}", script.display()))?;
         let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
@@ -1823,11 +2085,11 @@ fn run_install_pipeline(
 
         // Symlink model into omlx_dir if not already there
         let _ = std::fs::create_dir_all(&omlx_dir);
-        let link_dest = omlx_dir.join(DEFAULT_MODEL_ID);
-        if !link_dest.exists() {
-            if let Some(src) = model.path.as_deref().map(PathBuf::from) {
-                #[cfg(unix)]
-                {
+        #[cfg(unix)]
+        {
+            let link_dest = omlx_dir.join(DEFAULT_MODEL_ID);
+            if !link_dest.exists() {
+                if let Some(src) = model.path.as_deref().map(PathBuf::from) {
                     let _ = std::os::unix::fs::symlink(&src, &link_dest);
                 }
             }
@@ -2416,6 +2678,26 @@ fn stop_local_omlx_server(home: &Path, app_home: &Path) {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+    #[cfg(windows)]
+    {
+        for pid in &pids {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_console_window(&mut cmd);
+            let _ = cmd.status();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if !probe_server(&resolve_base_url_for(home)).running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (&home, &pids);
 }
 
 pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Status, String> {
@@ -2727,7 +3009,11 @@ mod tests {
 
     #[test]
     fn linux_and_windows_scripts_generate_cleanly() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let d = tmp("scripts");
+        crate::config::testing::set_home(&d);
         let (lin, win) = write_platform_scripts(&d, 8092).unwrap();
         let lin_txt = std::fs::read_to_string(&lin).unwrap();
         let win_txt = std::fs::read_to_string(&win).unwrap();
@@ -2970,5 +3256,59 @@ mod tests {
         assert_eq!(recommended_auto_compact(128, 2, false, true).0, 25);
         // Loop T=3 tightens further
         assert_eq!(recommended_auto_compact(128, 3, true, true).0, 30);
+    }
+
+    #[test]
+    fn render_scripts_support_custom_model_local_gguf_and_ollama() {
+        let custom = "HauhauCS/Qwen4-35B-A3B-Uncensored-Aggressive";
+        let lin = render_linux_script(8095, custom);
+        assert!(lin.contains(custom));
+        assert!(lin.contains("8095"));
+        assert!(lin.contains("find_local_gguf"));
+        assert!(lin.contains(".godterm/qwen4/models"));
+        assert!(lin.contains("models/omlx/models"));
+        assert!(lin.contains("llama-server"));
+        assert!(lin.contains("-m \"$LOCAL_GGUF\""));
+        assert!(lin.contains("--hf-repo \"$GGUF_REPO\""));
+        assert!(lin.contains("unsloth/Qwen4-35B-A3B-GGUF"));
+        assert!(lin.contains("ollama serve"));
+        assert!(lin.contains("vllm serve"));
+
+        let win = render_windows_script(8095, custom);
+        assert!(win.contains(custom));
+        assert!(win.contains("8095"));
+        assert!(win.contains("Find-LocalGguf"));
+        assert!(win.contains(r#".godterm\qwen4\models\$Model"#));
+        assert!(win.contains(r#"models\omlx\models\$Model"#));
+        assert!(win.contains("llama-server -m $LocalGguf"));
+        assert!(win.contains("unsloth/Qwen4-35B-A3B-GGUF"));
+        assert!(win.contains("ollama serve"));
+        assert!(win.contains("wsl bash"));
+
+        // Verify write_platform_scripts_for persists the custom model into both files
+        let d = tmp("custom-scripts");
+        let (lin_p, win_p) = write_platform_scripts_for(&d, 8092, custom).unwrap();
+        assert!(std::fs::read_to_string(&lin_p).unwrap().contains(custom));
+        assert!(std::fs::read_to_string(&win_p).unwrap().contains(custom));
+        #[cfg(unix)]
+        {
+            let chk = Command::new("bash").arg("-n").arg(&lin_p).status().unwrap();
+            assert!(chk.success(), "generated start-linux.sh must pass bash -n");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn detects_gguf_model_dir_without_config_json() {
+        let d = tmp("gguf-detect");
+        let app_home = d.join("app");
+        let mdir = app_home.join("qwen4/models/Qwen4-35B-A3B-GGUF");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::write(mdir.join("Qwen4-35B-A3B-Q4_K_M.gguf"), vec![0u8; 4096]).unwrap();
+
+        let st = detect_model(&d, &app_home);
+        assert!(st.installed);
+        assert_eq!(st.id, "Qwen4-35B-A3B-GGUF");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

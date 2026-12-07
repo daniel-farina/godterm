@@ -74,8 +74,10 @@ impl App {
                 if !p.is_dir() {
                     self.flash(format!("{} is gone", crate::config::tilde(&p)));
                 } else if !cfg!(test) && std::env::var_os("GODTERM_NO_OPEN").is_none() {
-                    let _ = std::process::Command::new("open")
-                        .args(crate::guard::finder_args(&p))
+                    let _ = crate::admin::open_folder_command(&p)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
                         .spawn();
                     self.flash(format!("Opened {}", crate::config::tilde(&p)));
                 }

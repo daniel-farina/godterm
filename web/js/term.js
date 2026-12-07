@@ -8,6 +8,7 @@ import { emailOf, setEmailsOn } from './emails.js';
 import { ownTextarea } from './textinput.js';
 import { Ebv, ebvAvailable, ebvShown, toggleEbv, openEbvUrl } from './ebv.js';
 import { TabShell, shellShown, shellRunning, toggleShell, SHELL_ICON_SVG, pillLabelFor, decoratePromptWithShellContext } from './shell.js';
+import { createTerminalLinks } from './links.js';
 import { Reader } from './reader.js';
 import { asksOf, askWhat, askWho, askAge, answerAsk } from './asks.js';
 import {
@@ -379,16 +380,18 @@ class Pane {
     const defaultScrollback = isDesk() ? 2000 : 600;
     const savedScrollback = store.get('scrollback', null);
     const scrollback = savedScrollback ? (isDesk() ? +savedScrollback : Math.min(+savedScrollback, 1000)) : defaultScrollback;
+    const links = createTerminalLinks();
     const t = new Terminal({
       fontFamily: FONT, fontSize: 13, lineHeight: 1.0, scrollback, theme: THEME,
       allowProposedApi: true, macOptionIsMeta: true, cursorBlink: false, drawBoldTextInBrightColors: false,
       minimumContrastRatio: 1, rescaleOverlappingGlyphs: true, customGlyphs: true, cols: 80, rows: 24,
+      linkHandler: links.linkHandler,
     });
     this.term = t;
     t.open(this.host);
     trueLineHeight(t);
     try { t.loadAddon(new Unicode11Addon.Unicode11Addon()); t.unicode.activeVersion = '11'; } catch {}
-    try { t.loadAddon(new WebLinksAddon.WebLinksAddon((e, uri) => window.open(uri, '_blank', 'noopener'))); } catch {}
+    links.attach(t);
     this.fit = new FitAddon.FitAddon();
     t.loadAddon(this.fit);
 

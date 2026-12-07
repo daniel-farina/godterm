@@ -212,7 +212,7 @@ impl App {
 
     pub fn copy_session_to(&mut self, slot: usize, tab: usize, target: usize) {
         self.detect_sessions();
-        match self.copy_transcript(slot, tab, target) {
+        match self.copy_transcript(slot, tab, target, true) {
             Ok(Some(id)) => self.flash(format!(
                 "Copied the session to {}; resume it there from Sessions ({})",
                 self.cfg.accounts[target].display(),
@@ -228,6 +228,7 @@ impl App {
         slot: usize,
         tab: usize,
         target: usize,
+        copy: bool,
     ) -> Result<Option<String>, String> {
         let Some(src_acct) = self.panes[slot].account else {
             return Ok(None);
@@ -239,21 +240,40 @@ impl App {
         }
         let sdir = self.cfg.accounts[src_acct].config_dir();
         let tdir = self.cfg.accounts[target].config_dir();
-        match from_h {
-            crate::harness::Harness::Claude => {
-                let Some((jsonl, id)) = self.transcript_of(slot, tab) else {
-                    return Ok(None);
-                };
-                let there = jsonl.strip_prefix(&sdir).map(|r| tdir.join(r)).ok();
-                let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                let conflict = match there {
+        let same_account = src_acct == target || sdir == tdir;
+        let claude_like = from_h == crate::harness::Harness::Claude
+            || (from_h == crate::harness::Harness::Qwen
+                && self.cfg.accounts[src_acct].qwen_harness()
+                    == crate::qwen4::QwenHarness::Claude
+                && self.cfg.accounts[target].qwen_harness()
+                    == crate::qwen4::QwenHarness::Claude);
+        if claude_like {
+            let Some((jsonl, id)) = self.transcript_of(slot, tab) else {
+                return Ok(None);
+            };
+            let there = jsonl.strip_prefix(&sdir).map(|r| tdir.join(r)).ok();
+            let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let conflict = if same_account {
+                Conflict::NewId
+            } else if copy && there.as_ref().is_some_and(|t| t.exists()) {
+                Conflict::NewId
+            } else {
+                match there {
                     Some(t) if t.exists() && size(&jsonl) > size(&t) => Conflict::Overwrite,
                     _ => Conflict::Skip,
-                };
-                session_ops::copy_session(&sdir, &jsonl, &id, &tdir, conflict)
-                    .map(|c| Some(c.id))
-                    .map_err(|e| format!("{e:#}"))
-            }
+                }
+            };
+            return session_ops::copy_session(&sdir, &jsonl, &id, &tdir, conflict)
+                .map(|c| Some(c.id))
+                .map_err(|e| format!("{e:#}"));
+        }
+        if same_account {
+            // Non-Claude harnesses (Grok, Antigravity, Cursor, Codex, OpenCode, Qwen-OpenCode/QwenCode)
+            // cannot safely share a live session DB/directory between two tabs in the same account;
+            // return Ok(None) so move_tab_now_named forks cleanly via context handoff into a fresh session.
+            return Ok(None);
+        }
+        match from_h {
             crate::harness::Harness::Grok => {
                 let Some(id) = self.panes[slot].tabs[tab].session_id.clone() else {
                     return Ok(None);
@@ -289,6 +309,30 @@ impl App {
             }
             _ => Ok(None),
         }
+    }
+
+    pub fn unique_copy_name(&self, pane: usize, base: &str) -> String {
+        let taken = |cand: &str| {
+            self.panes
+                .get(pane)
+                .map(|p| {
+                    p.tabs
+                        .iter()
+                        .any(|t| t.name().eq_ignore_ascii_case(cand))
+                })
+                .unwrap_or(false)
+        };
+        let first = format!("{base} (copy)");
+        if !taken(&first) {
+            return first;
+        }
+        for n in 2..=999 {
+            let cand = format!("{base} (copy {n})");
+            if !taken(&cand) {
+                return cand;
+            }
+        }
+        first
     }
 
     pub fn queue_move(&mut self, q: QueuedMove) {
@@ -471,17 +515,27 @@ impl App {
         copy: bool,
         same_folder: bool,
     ) {
-        let Some(src_acct) = self.panes[slot].account else {
-            return;
-        };
+        let _ = self.move_tab_now_named(slot, tab, target, copy, same_folder, None);
+    }
+
+    pub fn move_tab_now_named(
+        &mut self,
+        slot: usize,
+        tab: usize,
+        target: usize,
+        copy: bool,
+        same_folder: bool,
+        custom_name: Option<String>,
+    ) -> Option<u64> {
+        let src_acct = self.panes[slot].account?;
         if let Some(why) = self.move_refusal(slot, target) {
             self.flash(why);
-            return;
+            return None;
         }
 
         self.detect_sessions();
         let src = &self.panes[slot].tabs[tab];
-        let (cwd, name, uid) = (src.cwd.clone(), src.custom_name.clone(), src.uid);
+        let (cwd, orig_custom_name, uid) = (src.cwd.clone(), src.custom_name.clone(), src.uid);
         let cwd = if same_folder {
             cwd
         } else {
@@ -500,21 +554,27 @@ impl App {
         );
         let from_h = self.cfg.accounts[src_acct].harness();
         let to_h = self.cfg.accounts[target].harness();
+        let same_account = src_acct == target;
         let src_dir = self.cfg.accounts[src_acct].config_dir();
         let src_label = self.cfg.accounts[src_acct].display().to_string();
         let src_session = src.session_id.clone();
         let src_screen = self.tab_screen(slot, tab);
         let (kind, handoff_prompt) = if from_h == to_h {
-            match self.copy_transcript(slot, tab, target) {
+            match self.copy_transcript(slot, tab, target, copy) {
                 Ok(Some(id)) => (LaunchKind::Resume(id), None),
                 Err(e) => {
                     self.flash(format!("Could not copy the session: {e}"));
-                    return;
+                    return None;
                 }
                 Ok(None) => {
-                    if !from_h.integrated()
-                        && (src_session.is_some() || !src_screen.trim().is_empty())
-                    {
+                    let want_handoff = (!from_h.integrated()
+                        && (src_session.is_some() || !src_screen.trim().is_empty()))
+                        || (same_account
+                            && copy
+                            && ((from_h == crate::harness::Harness::Grok
+                                && (src_session.is_some() || !src_screen.trim().is_empty()))
+                                || src_session.is_some()));
+                    if want_handoff {
                         match crate::handoff::create_handoff(
                             &crate::handoff::SourceContext {
                                 harness: from_h,
@@ -554,14 +614,14 @@ impl App {
                 Ok(h) => Some(h),
                 Err(e) => {
                     self.flash(format!("Could not prepare handoff context: {e:#}"));
-                    return;
+                    return None;
                 }
             };
             (LaunchKind::Normal, h)
         };
         let is_handoff = handoff_prompt.is_some();
         crate::log::info(&format!(
-            "move tab {label} from {} ({}) to {} ({}) ({kind:?}, copy {copy}, handoff {is_handoff})",
+            "move tab {label} from {} ({}) to {} ({}) ({kind:?}, copy {copy}, same_account {same_account}, handoff {is_handoff})",
             self.cfg.accounts[src_acct].name,
             from_h.name(),
             self.cfg.accounts[target].name,
@@ -573,7 +633,16 @@ impl App {
         }
         let p = self.pane_for_account(target);
         self.panes[p].hidden = false;
-        let ti = if self.panes[p].tabs.len() == 1
+        let explicit_name = custom_name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+        let final_custom_name = match explicit_name {
+            Some(n) => Some(n),
+            None if copy && same_account => Some(self.unique_copy_name(p, &label)),
+            None => orig_custom_name,
+        };
+        let ti = if p != slot
+            && self.panes[p].tabs.len() == 1
             && !self.panes[p].cur().is_running()
             && self.panes[p].cur().pending.is_none()
         {
@@ -582,7 +651,7 @@ impl App {
         } else {
             self.panes[p].add_tab(cwd.clone())
         };
-        self.panes[p].tabs[ti].custom_name = name;
+        self.panes[p].tabs[ti].custom_name = final_custom_name;
         self.panes[p].tabs[ti].set_session(
             match &kind {
                 LaunchKind::Resume(id) => Some(id.clone()),
@@ -604,6 +673,7 @@ impl App {
         self.focus = p;
         self.view = View::Grid;
         let target_uid = self.panes[p].tabs[ti].uid;
+        let final_label = self.panes[p].tabs[ti].name();
         if let Some(h) = handoff_prompt {
             crate::log::info(&format!(
                 "move: queued cross-provider handoff for t{target_uid} ({} turns, {})",
@@ -636,10 +706,11 @@ impl App {
             copy,
             handoff: is_handoff,
             since: Instant::now(),
-            name: label,
+            name: final_label,
             target,
         });
         self.state_dirty = true;
+        Some(target_uid)
     }
 
     pub fn tabmove_tick(&mut self) {
@@ -840,5 +911,184 @@ mod tests {
 
         assert_eq!(order, vec![2, 0, 1, 4, 5, 3]);
         assert!(t(5, Some(100.0), Some(0.0), false).exhausted());
+    }
+
+    #[test]
+    fn duplicate_tab_same_account_with_custom_name_clones_independent_session() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (mut app, home) = crate::confirm_click_tests::test_app("dup-same");
+        let work = home.join("work/proj");
+        std::fs::create_dir_all(&work).unwrap();
+        app.panes[0].tabs[0].cwd = work.clone();
+        app.panes[0].tabs[0].custom_name = Some("Alpha".into());
+        let orig_uid = app.panes[0].tabs[0].uid;
+        let orig_tid = crate::control::tab_id(orig_uid);
+
+        let orig_sid = "11111111-2222-4333-8444-555555555555";
+        let cfg_dir = app.cfg.accounts[0].config_dir();
+        let proj_dir = cfg_dir
+            .join("projects")
+            .join(crate::state::encode_project_dir(&work));
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let orig_jsonl = proj_dir.join(format!("{orig_sid}.jsonl"));
+        let orig_content = format!(
+            "{{\"sessionId\":\"{orig_sid}\",\"cwd\":\"{}\",\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n",
+            work.display()
+        );
+        std::fs::write(&orig_jsonl, &orig_content).unwrap();
+        app.panes[0].tabs[0].session_id = Some(orig_sid.into());
+
+        // Single idle tab on account 0 must NOT be overwritten on same-account duplicate!
+        assert_eq!(app.panes[0].tabs.len(), 1);
+        let v = app.control_call(
+            "duplicate_tab",
+            &json!({"tab": orig_tid, "to_account": 1, "name": "Alpha Fork"}),
+        );
+        assert_eq!(v["ok"], json!(true), "{v}");
+        let res = &v["result"];
+        assert_eq!(res["same_account"], json!(true), "{v}");
+        assert_eq!(res["name"], json!("Alpha Fork"), "{v}");
+        assert_eq!(res["id"], res["tab"], "{v}");
+        assert_eq!(res["id"], res["new_tab"], "{v}");
+        assert_ne!(res["id"].as_str(), Some(orig_tid.as_str()), "{v}");
+        assert_eq!(app.panes[0].tabs.len(), 2, "must add a new tab, not overwrite");
+        assert_eq!(app.panes[0].tabs[0].uid, orig_uid);
+        assert_eq!(app.panes[0].tabs[0].name(), "Alpha");
+        assert_eq!(app.panes[0].tabs[0].session_id.as_deref(), Some(orig_sid));
+
+        let new_sid = res["session_id"].as_str().expect("cloned session id");
+        assert_ne!(new_sid, orig_sid, "cloned session must get a new UUID");
+        let new_jsonl = proj_dir.join(format!("{new_sid}.jsonl"));
+        assert!(new_jsonl.is_file(), "cloned jsonl should exist on disk");
+        let cloned_content = std::fs::read_to_string(&new_jsonl).unwrap();
+        assert!(cloned_content.contains(&format!("\"sessionId\":\"{new_sid}\"")));
+        assert!(!cloned_content.contains(&format!("\"sessionId\":\"{orig_sid}\"")));
+        assert_eq!(
+            std::fs::read_to_string(&orig_jsonl).unwrap(),
+            orig_content,
+            "original transcript must stay untouched"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn duplicate_tab_default_unique_names_no_session_and_cross_account() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (mut app, home) = crate::confirm_click_tests::test_app("dup-edge");
+        let work = home.join("work/blank");
+        std::fs::create_dir_all(&work).unwrap();
+        app.panes[0].tabs[0].cwd = work.clone();
+        app.panes[0].tabs[0].custom_name = Some("Scratch".into());
+        let orig_tid = crate::control::tab_id(app.panes[0].tabs[0].uid);
+
+        // Same-account duplicate without session or explicit name -> "Scratch (copy)"
+        let v1 = app.control_call("duplicate_tab", &json!({"tab": orig_tid}));
+        assert_eq!(v1["ok"], json!(true), "{v1}");
+        assert_eq!(v1["result"]["name"], json!("Scratch (copy)"), "{v1}");
+        assert_eq!(v1["result"]["same_account"], json!(true), "{v1}");
+
+        // Second same-account duplicate -> "Scratch (copy 2)"
+        let v2 = app.control_call("duplicate_tab", &json!({"tab": orig_tid}));
+        assert_eq!(v2["ok"], json!(true), "{v2}");
+        assert_eq!(v2["result"]["name"], json!("Scratch (copy 2)"), "{v2}");
+        assert_eq!(app.panes[0].tabs.len(), 3);
+
+        // Cross-account duplicate with custom name
+        let v3 = app.control_call(
+            "duplicate_tab",
+            &json!({"tab": orig_tid, "to_account": 2, "name": "Scratch on Two"}),
+        );
+        assert_eq!(v3["ok"], json!(true), "{v3}");
+        assert_eq!(v3["result"]["same_account"], json!(false), "{v3}");
+        assert_eq!(v3["result"]["name"], json!("Scratch on Two"), "{v3}");
+
+        // Missing target account returns error cleanly
+        let bad = app.control_call(
+            "duplicate_tab",
+            &json!({"tab": orig_tid, "to_account": 99}),
+        );
+        assert_eq!(bad["ok"], json!(false), "{bad}");
+
+        // move_tab with copy=true on same account also works
+        let mv = app.control_call(
+            "move_tab",
+            &json!({"tab": orig_tid, "to": 1, "copy": true, "name": "Via Move Copy"}),
+        );
+        assert_eq!(mv["ok"], json!(true), "{mv}");
+        assert_eq!(mv["result"]["moved"].as_array().unwrap().len(), 1, "{mv}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn open_folder_validates_paths_and_reopen_running_tab_is_friendly() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (mut app, home) = crate::confirm_click_tests::test_app("open-folder");
+        let base = std::env::temp_dir().join(format!(
+            "godterm-openfolder-proj-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("proj-a");
+        let file = work.join("README.md");
+        let outside = base.join("outside-dir");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(&file, "hi").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        app.panes[0].tabs[0].cwd = work.clone();
+        let tid = crate::control::tab_id(app.panes[0].tabs[0].uid);
+
+        // Valid tab folder succeeds
+        let ok_res = app.control_call("open_folder", &json!({"tab": tid}));
+        assert_eq!(ok_res["ok"], json!(true), "{ok_res}");
+        assert_eq!(app.opened_paths.len(), 1);
+
+        // Missing directory fails cleanly
+        let missing = app.control_call(
+            "open_folder",
+            &json!({"tab": tid, "path": work.join("does-not-exist")}),
+        );
+        assert_eq!(missing["ok"], json!(false), "{missing}");
+        assert!(
+            missing["error"].as_str().unwrap_or("").contains("does not exist"),
+            "{missing}"
+        );
+
+        // Regular file fails cleanly
+        let not_dir = app.control_call("open_folder", &json!({"tab": tid, "path": file}));
+        assert_eq!(not_dir["ok"], json!(false), "{not_dir}");
+        assert!(
+            not_dir["error"].as_str().unwrap_or("").contains("not a folder"),
+            "{not_dir}"
+        );
+
+        // Directory outside tab roots fails cleanly
+        let out = app.control_call("open_folder", &json!({"tab": tid, "path": outside}));
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert!(
+            out["error"].as_str().unwrap_or("").contains("outside"),
+            "{out}"
+        );
+
+        // Private GodTerm home dir is refused
+        let priv_res = app.control_call("open_folder", &json!({"tab": tid, "path": home}));
+        assert_eq!(priv_res["ok"], json!(false), "{priv_res}");
+        assert!(
+            priv_res["error"].as_str().unwrap_or("").contains("private"),
+            "{priv_res}"
+        );
+
+        // Reopen on an already-running tab does not error with "no tab history record"
+        app.panes[0].tabs[0].state = crate::pane::PaneState::Running;
+        let ro = app.control_call("reopen_tab", &json!({"id": tid}));
+        assert_eq!(ro["ok"], json!(true), "{ro}");
+        assert_eq!(ro["result"]["already_running"], json!(true), "{ro}");
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(home);
     }
 }

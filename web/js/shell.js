@@ -1,6 +1,7 @@
 import { h, on, icon, store, uidOf, toast } from './util.js';
 import { send, sendShellInput, KIND } from './conn.js';
 import { S } from './state.js';
+import { createTerminalLinks } from './links.js';
 
 const FONT = 'ui-monospace, "SF Mono", Menlo, "Cascadia Mono", "DejaVu Sans Mono", monospace';
 const MAX_SHELLS = 4;
@@ -285,6 +286,7 @@ export class TabShell {
 
   ensureTerm() {
     if (this.term) return;
+    const links = createTerminalLinks();
     const t = new Terminal({
       fontFamily: FONT,
       fontSize: 12.5,
@@ -296,11 +298,12 @@ export class TabShell {
       cursorBlink: true,
       cols: 100,
       rows: 18,
+      linkHandler: links.linkHandler,
     });
     this.term = t;
     t.open(this.xt);
     try { t.loadAddon(new Unicode11Addon.Unicode11Addon()); t.unicode.activeVersion = '11'; } catch {}
-    try { t.loadAddon(new WebLinksAddon.WebLinksAddon((e, uri) => window.open(uri, '_blank', 'noopener'))); } catch {}
+    links.attach(t);
     this.fit = new FitAddon.FitAddon();
     t.loadAddon(this.fit);
     t.onData((d) => {

@@ -17,6 +17,7 @@ FILES.push('js/remoteui.js?v=' + BUILD);
 FILES.push('js/apps.js?v=' + BUILD);
 FILES.push('js/qr.js?v=' + BUILD);
 FILES.push('js/reader.js?v=' + BUILD, 'js/themes_ui.js?v=' + BUILD, 'js/assistant_ui.js?v=' + BUILD);
+FILES.push('js/links.js?v=' + BUILD);
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();

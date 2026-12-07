@@ -591,8 +591,8 @@ $('#b-mac')?.addEventListener('click', async () => {
     return;
   }
   const r = await tool('open_desktop', {});
-  if (r.ok === false || r.error) toast(r.error || 'Could not open GodTerm on the Mac', 'warn');
-  else toast(r.result?.say || 'GodTerm is at the front on the Mac', 'ok');
+  if (r.ok === false || r.error) toast(r.error || 'Could not open GodTerm desktop', 'warn');
+  else toast(r.result?.say || 'GodTerm desktop is at the front', 'ok');
 });
 
 let myBuild = new URL(import.meta.url).searchParams.get('v'), swReg = null;

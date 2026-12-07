@@ -270,6 +270,16 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "open_folder",
+        description: "Open a tab's project folder (or a validated directory inside a tab's workspace) in the system file manager (Finder on macOS, file manager on Linux, Explorer on Windows).",
+        schema: || {
+            props(
+                json!({"tab": tab_prop(), "path": {"type": "string"}}),
+                &[],
+            )
+        },
+    },
+    Tool {
         name: "sessions",
         description: "Every Claude Code and Grok coding session on this Mac (what the user means by \"my sessions\"): every account (Claude Code and Grok) and the main ~/.claude and ~/.grok. Main sessions only (subagents roll up into their parent) unless include_subagents. Filters: text (the session's name, title, prompts and folder together; misheard names are fine, \"varion refactor\" finds VARIUM REFACTOR), harness (claude, grok, all), source (an account, \"main\" or all), since and until (\"today\", \"yesterday\", \"last week\", \"3 days\", 2026-10-01), project (folder: a substring, a path, or \"~\" for sessions run in the home folder itself; a location the user mentions (\"it's in the home directory\", \"in dockyard\") is a project filter, not text), state (active: open in a tab or written to in the last minutes; recent; all), sort (the Sessions view's columns: modified (default), created, messages, tokens, context (largest single turn), project, source, title; oldest = modified reversed) and reverse, limit (10). Scripted runs (claude -p, the SDK, grok headless) and sessions in temp folders are left out unless include_headless; the reply's headless_hidden says how many. Results are grouped Claude first, then Grok. When nothing matches, did_you_mean lists the closest sessions: offer those, never invent others. If the reply says indexing: true, the first scan is still running: say it is still indexing (a few seconds) and call again.",
         schema: || {
@@ -522,12 +532,17 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "open_desktop",
-        description: "The web app's \"Open on Mac\" button: brings the GodTerm app's own window to the front on the Mac (open -a GodTerm). With tab (a tab id) it also shows that tab in the Mac's GodTerm. Only the user's own press in the web app; refused for anyone else.",
+        description: "The web app's \"Open in GodTerm desktop\" button: brings the GodTerm desktop app window to the front. With tab (a tab id) it also focuses that tab in GodTerm. Only the user's own press in the web app; refused for anyone else.",
         schema: || props(json!({"tab": {"type": "string"}}), &[]),
     },
     Tool {
+        name: "open_url",
+        description: "The web app's terminal link click handler: opens a validated http(s) URL in the OS default browser (macOS open, Linux xdg-open/gio/sensible-browser, Windows rundll32 url.dll). Only the user's own click in the web app; refused for anyone else.",
+        schema: || props(json!({"url": {"type": "string"}}), &["url"]),
+    },
+    Tool {
         name: "open_in_claude_desktop",
-        description: "The web app's \"Open in Claude Desktop\" tab menu item: opens a Claude tab's conversation in the Claude Desktop app on the Mac (claude --desktop --resume <session id>, run in the tab's folder and account). Only Claude tabs; a tab with no conversation yet only brings Claude Desktop to the front. Only the user's own press in the web app; refused for anyone else.",
+        description: "The web app's \"Open in Claude Desktop\" tab menu item: opens a Claude tab's conversation in the Claude Desktop app (claude --desktop --resume <session id>, run in the tab's folder and account). Only Claude tabs; a tab with no conversation yet only brings Claude Desktop to the front. Only the user's own press in the web app; refused for anyone else.",
         schema: || props(json!({"tab": {"type": "string"}}), &["tab"]),
     },
     Tool {
@@ -730,11 +745,21 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "move_tab",
-        description: "Move tabs (one, a list, \"all\", or a whole group by its name) to another account (number, label or \"best\") and continue their conversations there, in one call; copy=true keeps the originals. Groups come along. Returns each tab's new id.",
+        description: "Move tabs (one, a list, \"all\", or a whole group by its name) to another account (number, label or \"best\") and continue their conversations there, in one call; copy=true keeps the originals (and also works on the same account). Groups come along. Returns each tab's new id.",
         schema: || {
             props(
-                json!({"tab": tab_prop(), "group": {"type": "string"}, "to": account_prop(), "copy": {"type": "boolean"}}),
+                json!({"tab": tab_prop(), "group": {"type": "string"}, "to": account_prop(), "copy": {"type": "boolean"}, "name": {"type": "string"}}),
                 &["to"],
+            )
+        },
+    },
+    Tool {
+        name: "duplicate_tab",
+        description: "Duplicate/fork a tab onto the same account (default) or another account/provider, keeping the original tab open and cloning its conversation to an independent session. Optional name sets the duplicated tab's name (defaults to '<name> (copy)' on the same account).",
+        schema: || {
+            props(
+                json!({"tab": tab_prop(), "to_account": account_prop(), "to": account_prop(), "name": {"type": "string"}}),
+                &[],
             )
         },
     },
@@ -4513,8 +4538,7 @@ impl App {
                         continue;
                     }
                     if !cfg!(test) && std::env::var_os("GODTERM_NO_OPEN").is_none() {
-                        let _ = std::process::Command::new("open")
-                            .arg(o)
+                        let _ = crate::admin::open_path_command(o)
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -4531,6 +4555,77 @@ impl App {
                     ),
                 };
                 ok(json!({"opened": opened, "refused": refused, "say": say}))
+            }
+            "open_folder" => {
+                let base = match args.get("tab").or_else(|| args.get("id")).filter(|v| !v.is_null()) {
+                    Some(_) => {
+                        let a = crate::app_claude_desktop::tab_args(args)
+                            .unwrap_or_else(|| args.clone());
+                        let (sl, t) = self.one_tab(&a)?;
+                        self.panes[sl].tabs[t].cwd.clone()
+                    }
+                    None => self
+                        .panes
+                        .get(self.focus)
+                        .map(|p| p.cur().cwd.clone())
+                        .ok_or("no active tab")?,
+                };
+                let target = match s("path").filter(|p| !p.trim().is_empty()) {
+                    Some(raw_s) => {
+                        let raw = crate::config::expand_tilde(raw_s.trim());
+                        if raw.is_absolute() {
+                            raw
+                        } else {
+                            base.join(raw)
+                        }
+                    }
+                    None => base,
+                };
+                if !target.exists() {
+                    return Err(format!(
+                        "folder does not exist: {}",
+                        crate::config::tilde(&target)
+                    ));
+                }
+                if !target.is_dir() {
+                    return Err(format!(
+                        "not a folder: {}",
+                        crate::config::tilde(&target)
+                    ));
+                }
+                let canonical = target
+                    .canonicalize()
+                    .map_err(|e| format!("could not resolve folder: {e}"))?;
+                if let Some(why) = crate::guard::denied(&canonical, &self.workspaces()) {
+                    return Err(format!("refused to open folder: {why}"));
+                }
+                let mut roots = self.tab_roots();
+                roots.extend(
+                    self.project_roots()
+                        .into_iter()
+                        .map(|r| r.canonicalize().unwrap_or(r)),
+                );
+                if !roots.iter().any(|r| canonical.starts_with(r)) {
+                    return Err("folder is outside every tab's folder and known project".into());
+                }
+                let path_str = canonical.to_string_lossy().into_owned();
+                crate::log::info(&format!(
+                    "control: open_folder {}",
+                    crate::admin::safe_target(&path_str)
+                ));
+                if !cfg!(test) && std::env::var_os("GODTERM_NO_OPEN").is_none() {
+                    crate::admin::open_folder_command(&canonical)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .map_err(|e| format!("could not open folder: {e}"))?;
+                }
+                self.opened_paths.push(path_str.clone());
+                ok(json!({
+                    "opened": path_str,
+                    "say": format!("Opened folder {}.", crate::config::tilde(&canonical))
+                }))
             }
             "read_file" => {
                 let p = self.path_in_tab(args)?;
@@ -4824,7 +4919,10 @@ impl App {
             "local_models_search" => {
                 let q = s("query").unwrap_or_default();
                 let sort = s("sort").unwrap_or_else(|| "trendingScore".to_string());
-                let mlx_only = args.get("mlx_only").and_then(Value::as_bool).unwrap_or(true);
+                let mlx_only = args
+                    .get("mlx_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(crate::qwen4::is_apple_silicon);
                 let limit = args
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -4944,6 +5042,7 @@ impl App {
             }
             "tab_browser" => return self.tab_browser_tool(args),
             "open_desktop" => return self.open_desktop_tool(args),
+            "open_url" => return self.open_url_tool(args),
             "open_in_claude_desktop" => return self.open_in_claude_desktop_tool(args),
             "link_browser" => return self.link_browser_tool(args),
             "run_job_now" => return self.run_job_now_tool(args),
@@ -5122,67 +5221,216 @@ impl App {
                 let target = self.account_arg(args.get("account").ok_or("account is required")?)?;
 
                 self.kick_index(false);
-                let r = {
+                let found = {
                     let ix = self.session_index.lock().unwrap_or_else(|e| e.into_inner());
                     let building = ix.building && ix.built.is_none();
-                    match ix
+                    let hit = ix
                         .rows
                         .iter()
                         .find(|r| {
                             r.info.parent.is_none()
                                 && (r.info.id == sid || r.info.id.starts_with(&sid))
                         })
-                        .cloned()
-                    {
-                        Some(r) => r,
-                        None if building => {
-                            return Err("still indexing sessions (a few seconds); try again".into());
-                        }
-                        None => {
-                            return Err("no session with that id; call sessions to find it".into());
-                        }
-                    }
+                        .cloned();
+                    (hit, building)
                 };
-                if self.cfg.accounts[target].harness() != r.harness {
-                    return Err(format!(
-                        "that is a {} session; copy it to a {} account",
-                        r.harness.name(),
-                        r.harness.name()
-                    ));
-                }
-                let (from, to) = (self.src_dir(r.src), self.cfg.accounts[target].config_dir());
-                if from == to {
-                    return Err("it is already on that account".into());
-                }
-                let (copied, id) = match r.harness {
-                    crate::harness::Harness::Claude => {
-                        let c = crate::session_ops::copy_session(
-                            &from,
-                            &r.info.path,
-                            &r.info.id,
-                            &to,
-                            crate::session_ops::Conflict::Skip,
-                        )
-                        .map_err(|e| format!("{e:#}"))?;
-                        (!c.skipped, c.id)
+                if let (Some(r), _) = found {
+                    if self.cfg.accounts[target].harness() != r.harness {
+                        return Err(format!(
+                            "that is a {} session; copy it to a {} account",
+                            r.harness.name(),
+                            r.harness.name()
+                        ));
                     }
-                    crate::harness::Harness::Grok => {
-                        crate::harness::grok::copy_session(
-                            &r.info.path,
-                            &from,
-                            &to,
-                            false,
-                            &crate::config::app_home().join("trash"),
-                        )
-                        .map_err(|e| format!("{e:#}"))?;
-                        (true, r.info.id.clone())
+                    let (from, to) = (self.src_dir(r.src), self.cfg.accounts[target].config_dir());
+                    if from == to {
+                        return Err("it is already on that account".into());
                     }
-
-                    _ => return Err("No transcript adapter for this CLI".into()),
+                    let (copied, id) = match r.harness {
+                        crate::harness::Harness::Claude => {
+                            let c = crate::session_ops::copy_session(
+                                &from,
+                                &r.info.path,
+                                &r.info.id,
+                                &to,
+                                crate::session_ops::Conflict::Skip,
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            (!c.skipped, c.id)
+                        }
+                        crate::harness::Harness::Grok => {
+                            crate::harness::grok::copy_session(
+                                &r.info.path,
+                                &from,
+                                &to,
+                                false,
+                                &crate::config::app_home().join("trash"),
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            (true, r.info.id.clone())
+                        }
+                        crate::harness::Harness::Antigravity => {
+                            crate::antigravity::copy_conversation(&from, &to, &r.info.id)?;
+                            (true, r.info.id.clone())
+                        }
+                        crate::harness::Harness::Cursor => {
+                            crate::cursor::copy_session(&from, &to, &r.info.id)?;
+                            (true, r.info.id.clone())
+                        }
+                        _ => return Err("No transcript adapter for this CLI".into()),
+                    };
+                    ok(
+                        json!({"copied": copied, "id": id, "from": r.source, "to": self.cfg.accounts[target].display()}),
+                    )
+                } else {
+                    // Fallback: check open tabs in case the session was just created and isn't in session_index yet
+                    self.detect_sessions();
+                    let open_match = self.panes.iter().enumerate().find_map(|(sl, p)| {
+                        p.tabs.iter().enumerate().find_map(|(t, tab)| {
+                            let tab_sid = tab.session_id.as_deref()?;
+                            if tab_sid == sid || tab_sid.starts_with(&sid) {
+                                Some((sl, t, tab_sid.to_string()))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some((sl, t, full_id)) = open_match {
+                        let src_acct = self.panes[sl]
+                            .account
+                            .ok_or("that tab has no account")?;
+                        let from_h = self.cfg.accounts[src_acct].harness();
+                        if self.cfg.accounts[target].harness() != from_h {
+                            return Err(format!(
+                                "that is a {} session; copy it to a {} account",
+                                from_h.name(),
+                                from_h.name()
+                            ));
+                        }
+                        let (from, to) = (
+                            self.cfg.accounts[src_acct].config_dir(),
+                            self.cfg.accounts[target].config_dir(),
+                        );
+                        if from == to {
+                            return Err("it is already on that account".into());
+                        }
+                        let (copied, id) = match from_h {
+                            crate::harness::Harness::Claude => {
+                                let (jsonl, jid) = self
+                                    .transcript_of(sl, t)
+                                    .ok_or("this tab has no saved conversation file yet")?;
+                                let c = crate::session_ops::copy_session(
+                                    &from,
+                                    &jsonl,
+                                    &jid,
+                                    &to,
+                                    crate::session_ops::Conflict::Skip,
+                                )
+                                .map_err(|e| format!("{e:#}"))?;
+                                (!c.skipped, c.id)
+                            }
+                            crate::harness::Harness::Grok => {
+                                let dir = crate::handoff::find_grok_session_dir(&from, &full_id)
+                                    .ok_or("this tab has no saved conversation file yet")?;
+                                crate::harness::grok::copy_session(
+                                    &dir,
+                                    &from,
+                                    &to,
+                                    false,
+                                    &crate::config::app_home().join("trash"),
+                                )
+                                .map_err(|e| format!("{e:#}"))?;
+                                (true, full_id)
+                            }
+                            crate::harness::Harness::Antigravity => {
+                                crate::antigravity::copy_conversation(&from, &to, &full_id)?;
+                                (true, full_id)
+                            }
+                            crate::harness::Harness::Cursor => {
+                                crate::cursor::copy_session(&from, &to, &full_id)?;
+                                (true, full_id)
+                            }
+                            _ => return Err("No transcript adapter for this CLI".into()),
+                        };
+                        return Ok(ok(json!({
+                            "copied": copied,
+                            "id": id,
+                            "from": self.cfg.accounts[src_acct].display(),
+                            "to": self.cfg.accounts[target].display()
+                        })));
+                    }
+                    if found.1 {
+                        return Err("still indexing sessions (a few seconds); try again".into());
+                    }
+                    return Err("no session with that id; call sessions to find it".into());
+                }
+            }
+            "duplicate_tab" => {
+                let tab_args = crate::app_claude_desktop::tab_args(args)
+                    .unwrap_or_else(|| args.clone());
+                let (sl, t) = self.one_tab(&tab_args)?;
+                let src_acct = self.panes[sl].account.ok_or("this tab has no account")?;
+                let target = match args
+                    .get("to_account")
+                    .or_else(|| args.get("to"))
+                    .filter(|v| !v.is_null())
+                {
+                    Some(Value::String(x)) if x.eq_ignore_ascii_case("same") => src_acct,
+                    Some(v) => self.account_arg(v)?,
+                    None => src_acct,
                 };
-                ok(
-                    json!({"copied": copied, "id": id, "from": r.source, "to": self.cfg.accounts[target].display()}),
-                )
+                if let Some(why) = self.move_refusal(sl, target) {
+                    return Err(why);
+                }
+                let orig_uid = self.panes[sl].tabs[t].uid;
+                let orig_name = self.panes[sl].tabs[t].name();
+                let group = self.panes[sl]
+                    .group_of(t)
+                    .map(|g| self.panes[sl].groups[g].clone());
+                let custom_name = s("name");
+                let new_uid = self
+                    .move_tab_now_named(sl, t, target, true, true, custom_name)
+                    .ok_or_else(|| "could not duplicate tab".to_string())?;
+                if let Some(g) = group {
+                    self.regroup_moved(&g, &[new_uid]);
+                }
+                self.last_target = Some(new_uid);
+                let (new_name, new_session) = self
+                    .find_tab(new_uid)
+                    .map(|(ns, nt)| {
+                        (
+                            self.panes[ns].tabs[nt].name(),
+                            self.panes[ns].tabs[nt].session_id.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (format!("{orig_name} (copy)"), None));
+                let is_handoff = self
+                    .pending_moves
+                    .last()
+                    .is_some_and(|m| m.target_uid == new_uid && m.handoff);
+                let same_account = target == src_acct;
+                let label = self.cfg.accounts[target].display().to_string();
+                let warning = self.out_warning(target);
+                let new_id = tab_id(new_uid);
+                let say = if same_account {
+                    format!("Duplicated '{orig_name}' as '{new_name}'.")
+                } else {
+                    format!("Duplicated '{orig_name}' as '{new_name}' in {label}.")
+                };
+                ok(json!({
+                    "id": new_id,
+                    "tab": new_id,
+                    "new_tab": new_id,
+                    "from": tab_id(orig_uid),
+                    "name": new_name,
+                    "account": target,
+                    "to": label,
+                    "same_account": same_account,
+                    "session_id": new_session,
+                    "handoff": is_handoff,
+                    "warning": warning,
+                    "say": say,
+                }))
             }
             "move_tab" => {
                 let many = args.get("group").is_some()
@@ -5213,6 +5461,11 @@ impl App {
                     None => return Err("to is required".into()),
                 };
                 let copy = args.get("copy").and_then(Value::as_bool).unwrap_or(false);
+                let custom_name = if copy && tabs.len() == 1 {
+                    s("name")
+                } else {
+                    None
+                };
                 let uids: Vec<u64> = tabs
                     .iter()
                     .map(|&(sl, t)| self.panes[sl].tabs[t].uid)
@@ -5232,7 +5485,7 @@ impl App {
                     let Some((sl, t)) = self.find_tab(uid) else {
                         continue;
                     };
-                    if self.panes[sl].account == Some(to) {
+                    if !copy && self.panes[sl].account == Some(to) {
                         there.push(tab_id(uid));
                         continue;
                     }
@@ -5241,7 +5494,7 @@ impl App {
                         refused.push(json!({"tab": tab_id(uid), "why": why}));
                         continue;
                     }
-                    if self.tab_has_running_work(sl, t) {
+                    if !copy && self.tab_has_running_work(sl, t) {
                         let why = self
                             .tab_busy_why(sl, t)
                             .unwrap_or_else(|| "it is busy".into());
@@ -5255,13 +5508,16 @@ impl App {
                         waits.push(json!({"tab": tab_id(uid), "name": self.panes[sl].tabs[t].name(), "why": why}));
                         continue;
                     }
-                    self.move_tab_now(sl, t, to, copy, true);
-                    let new = self.moved_ids.get(&uid).copied().or_else(|| {
-                        self.pending_moves
-                            .last()
-                            .filter(|m| m.source_uid == uid)
-                            .map(|m| m.target_uid)
-                    });
+                    let new = self
+                        .move_tab_now_named(sl, t, to, copy, true, custom_name.clone())
+                        .or_else(|| {
+                            self.moved_ids.get(&uid).copied().or_else(|| {
+                                self.pending_moves
+                                    .last()
+                                    .filter(|m| m.source_uid == uid)
+                                    .map(|m| m.target_uid)
+                            })
+                        });
                     moved.push(json!({"from": tab_id(uid), "now": new.map(tab_id)}));
                     if let (Some(n), Some((_, g))) = (new, groups.iter().find(|(u, _)| *u == uid)) {
                         self.regroup_moved(&g.clone(), &[n]);
@@ -5470,6 +5726,7 @@ impl App {
                     .and_then(|n| n.parse::<u64>().ok())
                     .and_then(|u| self.locate_uid(u))
                     .ok_or_else(|| format!("no open tab {}", id.trim()))?;
+                self.detect_sessions();
                 let kind = self.panes[sl].tabs[t].relaunch_kind();
                 self.panes[sl].tabs[t].kill();
                 self.launch_tab(sl, t, kind);
@@ -5485,12 +5742,21 @@ impl App {
                     .trim()
                     .strip_prefix('t')
                     .and_then(|n| n.parse::<u64>().ok())
-                    .and_then(|u| self.locate_uid(u))
-                    .filter(|&(sl, t)| !self.panes[sl].tabs[t].is_running());
+                    .and_then(|u| self.locate_uid(u));
                 if let Some((sl, t)) = open {
+                    let name = self.panes[sl].tabs[t].name();
+                    if self.panes[sl].tabs[t].is_running() {
+                        self.jump_to(sl, t);
+                        return Ok(ok(json!({
+                            "reopened": false,
+                            "already_running": true,
+                            "tab": id.trim(),
+                            "say": format!("'{name}' is already running. Use Reload tab to restart it.")
+                        })));
+                    }
+                    self.detect_sessions();
                     let kind = self.panes[sl].tabs[t].relaunch_kind();
                     self.launch_tab(sl, t, kind);
-                    let name = self.panes[sl].tabs[t].name();
                     return Ok(ok(
                         json!({"reopened": true, "tab": id.trim(), "say": format!("Started '{name}' again.")}),
                     ));

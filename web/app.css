@@ -565,6 +565,9 @@ label.li{cursor:pointer}label.li input[type=checkbox]{width:18px;height:18px;mar
 #pop{position:fixed;z-index:22;width:320px;max-height:calc(100vh - 16px);overflow-y:auto;overscroll-behavior:contain;padding:8px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow)}
 #pop .mbody{gap:7px}
 #pop .mhead{padding:2px 4px 0}#pop .mhead .mt{font-size:14px}#pop .mhead .mm{font-size:12px}
+#pop .quick{gap:6px}
+#pop .quick button{min-height:48px;padding:5px 2px;border-radius:9px;gap:3px;font-size:11.5px}
+#pop .quick button svg{width:16px;height:16px}
 #pop .list{border-radius:9px}
 #pop .li{min-height:32px;padding:0 10px;gap:10px;font-size:13.5px}
 #pop .li svg{width:16px;height:16px}
@@ -1102,6 +1105,20 @@ body.hf #b-ptt[data-voice=muted]::before{animation:none}
 #tp-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 10px 14px}
 #tabpanel .mbody{gap:7px}
 #tabpanel .mhead{padding:2px 4px 0}#tabpanel .mhead .mt{font-size:14px}#tabpanel .mhead .mm{font-size:12px}
+#tabpanel .quick{gap:6px}
+#tabpanel .quick button{min-height:48px;padding:5px 2px;border-radius:9px;gap:3px;font-size:11.5px}
+#tabpanel .quick button svg{width:16px;height:16px}
+.quick button.on{border-color:color-mix(in srgb,var(--accent) 55%,var(--line));background:color-mix(in srgb,var(--accent) 12%,var(--bg));color:var(--accent)}
+.quick button.on svg{color:var(--accent)}
+.dup-name{display:flex;flex-direction:column;gap:8px}
+.dup-name .acts .btn.pri{width:100%;justify-content:center}
+#pop .dup-name input,#tabpanel .dup-name input{height:34px;font-size:13.5px}
+.li.dup-same{background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.li.dup-same:hover:not(:disabled){background:color-mix(in srgb,var(--accent) 16%,var(--panel2))}
+.li.dup-same>span:first-child{color:var(--accent)}
+.li.dup-same .lh{color:var(--accent);font-weight:600}
+.mc-seg{width:100%}
+.mc-seg button{flex:1}
 #tabpanel .tp-x{margin-left:auto;min-width:28px;height:28px;color:var(--dim)}#tabpanel .tp-x svg{width:15px;height:15px}
 #tabpanel .list{border-radius:9px}
 #tabpanel .li{min-height:32px;padding:0 10px;gap:10px;font-size:13.5px}

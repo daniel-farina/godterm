@@ -163,4 +163,64 @@ final class GodTermUITests: XCTestCase {
         sessionsSeg.tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Squadron X'")).firstMatch.waitForExistence(timeout: 4))
     }
+
+    func testDashboardTabActionsSheetAndDuplicateSessionFlow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo"]
+        app.launch()
+
+        // Tap the Tab Actions button on Checkout API Refactor (t101)
+        let actionsBtn = app.buttons["tabActionsButton_t101"]
+        XCTAssertTrue(actionsBtn.waitForExistence(timeout: 6))
+        actionsBtn.tap()
+
+        // Verify Tab Actions sheet opens with full parity controls
+        XCTAssertTrue(app.navigationBars["Tab Actions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["tabActionQuickRename"].exists)
+        XCTAssertTrue(app.buttons["tabActionQuickPin"].exists)
+        XCTAssertTrue(app.buttons["tabActionQuickDuplicate"].exists)
+        XCTAssertTrue(app.buttons["tabActionQuickMove"].exists)
+        XCTAssertTrue(app.buttons["tabActionEscButton"].exists)
+        XCTAssertTrue(app.buttons["tabActionCtrlCButton"].exists)
+        XCTAssertTrue(app.buttons["tabActionCopyFolderRow"].exists)
+        XCTAssertTrue(app.buttons["tabActionCopySessionRow"].exists)
+
+        // Tap Copy Folder Path and verify subtle toast confirmation banner appears
+        app.buttons["tabActionCopyFolderRow"].tap()
+        XCTAssertTrue(app.staticTexts["Copied folder path"].waitForExistence(timeout: 3))
+
+        // Open Duplicate Session sheet
+        app.buttons["tabActionQuickDuplicate"].tap()
+        XCTAssertTrue(app.navigationBars["Duplicate Session"].waitForExistence(timeout: 5))
+
+        let nameField = app.textFields["duplicateSessionNameField"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 4))
+        XCTAssertEqual(nameField.value as? String, "Checkout API Refactor (copy)")
+
+        // Prominent "Same account" option is visible at top alongside other accounts
+        XCTAssertTrue(app.buttons["duplicateSameAccountButton"].exists)
+        XCTAssertTrue(app.staticTexts["Same account (Claude Pro)"].exists)
+        XCTAssertTrue(app.buttons["duplicateAccount_2"].exists)
+
+        // Confirm duplicate -> navigates directly to the duplicated tab
+        app.buttons["duplicateConfirmButton"].tap()
+        XCTAssertTrue(app.staticTexts["Checkout API Refactor (copy)"].waitForExistence(timeout: 6))
+    }
+
+    func testWorkspaceTabActionsAndMoveToAccountSheet() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-tab", "t101", "-open-tab-actions"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Tab Actions"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["tabActionReloadRow"].exists)
+        XCTAssertTrue(app.buttons["tabActionReopenRow"].exists)
+
+        app.buttons["tabActionMoveRow"].tap()
+        XCTAssertTrue(app.navigationBars["Move to Account"].waitForExistence(timeout: 5))
+        // Current account (acc 1) is excluded; Codex Team (acc 2) is shown with Move button
+        XCTAssertFalse(app.buttons["moveAccount_1"].exists)
+        XCTAssertTrue(app.buttons["moveAccount_2"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["moveConfirmButton"].exists)
+    }
 }

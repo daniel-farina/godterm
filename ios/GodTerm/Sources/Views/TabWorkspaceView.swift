@@ -29,6 +29,11 @@ struct TabWorkspaceView: View {
 
     @State private var showGitSheet = false
     @State private var showQwenOptionsSheet = false
+    @State private var showTabActionsSheet = false
+    @State private var showDuplicateSheet = false
+    @State private var showMoveSheet = false
+    @State private var showReloadConfirm = false
+    @State private var showCloseConfirm = false
     @State private var showQuickKeys = false
     @State private var showSlashCommands = false
     @State private var showLiveTerminalPeek = false
@@ -100,6 +105,35 @@ struct TabWorkspaceView: View {
         .sheet(isPresented: $showQwenOptionsSheet) {
             Qwen4OptionsSheet()
         }
+        .sheet(isPresented: $showTabActionsSheet) {
+            TabActionsSheet(
+                tabId: activeTabId,
+                onOpenTab: { newId in
+                    switchActiveTab(to: newId)
+                },
+                onTabRemoved: {
+                    dismiss()
+                }
+            )
+        }
+        .sheet(isPresented: $showDuplicateSheet) {
+            if let tab {
+                DuplicateTabSheet(tab: tab) { newId in
+                    if let newId, !newId.isEmpty {
+                        switchActiveTab(to: newId)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showMoveSheet) {
+            if let tab {
+                MoveTabSheet(tab: tab) { newId in
+                    if let newId, !newId.isEmpty, newId != activeTabId {
+                        switchActiveTab(to: newId)
+                    }
+                }
+            }
+        }
         .alert("Rename Tab", isPresented: $showRenameAlert) {
             TextField("Tab name", text: $renameDraft)
             Button("Save") {
@@ -108,6 +142,29 @@ struct TabWorkspaceView: View {
                 }
             }
             Button("Cancel", role: .cancel) {}
+        }
+        .alert("Reload Working Tab?", isPresented: $showReloadConfirm) {
+            Button("Reload Tab", role: .destructive) {
+                if let tab {
+                    Task { _ = await client.reloadTab(tab) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This tab is currently working. Reloading stops its current turn and restarts the session here.")
+        }
+        .alert("Close Pinned Tab?", isPresented: $showCloseConfirm) {
+            Button("Close Tab", role: .destructive) {
+                if let tab {
+                    Task {
+                        await client.closeTab(tab)
+                        dismiss()
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\"\(tab?.name ?? "This tab")\" is pinned. Are you sure you want to close it?")
         }
         .alert("Archive Working Tab?", isPresented: $showForceArchiveAlert) {
             Button("Archive Anyway", role: .destructive) {
@@ -150,6 +207,16 @@ struct TabWorkspaceView: View {
                         showQwenOptionsSheet = true
                     }
                 }
+                if ProcessInfo.processInfo.arguments.contains("-open-tab-actions") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        showTabActionsSheet = true
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-open-duplicate") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        showDuplicateSheet = true
+                    }
+                }
             }
             loadDraft()
             if tab?.isQwen == true && client.qwen4Options == nil {
@@ -186,6 +253,15 @@ struct TabWorkspaceView: View {
             selectedPhotos = []
             Task { await handlePickedPhotos(items, for: tab) }
         }
+    }
+
+    private func switchActiveTab(to newId: String) {
+        Haptics.light()
+        activeTabId = newId
+        client.activeWorkspaceTabId = newId
+        showLiveTerminalPeek = false
+        isNearBottom = true
+        hasUnreadOutput = false
     }
 
     private func shortModelSubtitle(for tab: GodTermTab) -> String {
@@ -353,57 +429,130 @@ struct TabWorkspaceView: View {
                 Menu {
                     Button {
                         Haptics.light()
-                        mode = (mode == .chat ? .terminal : .chat)
+                        showTabActionsSheet = true
                     } label: {
-                        Label(mode == .chat ? "Open Live Terminal" : "Back to Clean Chat", systemImage: mode == .chat ? "terminal" : "bubble.left")
+                        Label("All Tab Actions…", systemImage: "slider.horizontal.3")
                     }
 
-                    Button {
-                        Haptics.light()
-                        scrollBottomNonce &+= 1
-                    } label: {
-                        Label("Scroll to Bottom", systemImage: "arrow.down.to.line.compact")
-                    }
+                    Divider()
 
-                    if tab.isQwen {
+                    Section("Workspace") {
                         Button {
-                            showQwenOptionsSheet = true
+                            Haptics.light()
+                            mode = (mode == .chat ? .terminal : .chat)
                         } label: {
-                            Label("Qwen4 MLX Options", systemImage: "cpu")
+                            Label(mode == .chat ? "Open Live Terminal" : "Back to Clean Chat", systemImage: mode == .chat ? "terminal" : "bubble.left")
+                        }
+
+                        Button {
+                            Haptics.light()
+                            scrollBottomNonce &+= 1
+                        } label: {
+                            Label("Scroll to Bottom", systemImage: "arrow.down.to.line.compact")
+                        }
+
+                        if tab.isQwen {
+                            Button {
+                                showQwenOptionsSheet = true
+                            } label: {
+                                Label("Qwen4 MLX Options", systemImage: "cpu")
+                            }
+                        }
+
+                        Button {
+                            Task { await reloadTranscript() }
+                        } label: {
+                            Label("Refresh Transcript", systemImage: "arrow.clockwise")
+                        }
+
+                        Button {
+                            showGitSheet = true
+                        } label: {
+                            Label("Git Status & Changes", systemImage: "arrow.triangle.branch")
                         }
                     }
 
-                    Button {
-                        Task { await reloadTranscript() }
-                    } label: {
-                        Label("Refresh Transcript", systemImage: "arrow.clockwise")
-                    }
-
-                    Button {
-                        showGitSheet = true
-                    } label: {
-                        Label("Git Status & Changes", systemImage: "arrow.triangle.branch")
-                    }
-
-                    Button {
-                        Task { await client.togglePin(tab: tab) }
-                    } label: {
-                        Label(tab.pinned ? "Unpin Tab" : "Pin Tab", systemImage: tab.pinned ? "pin.slash" : "pin")
-                    }
-
-                    Button {
-                        renameDraft = tab.name
-                        showRenameAlert = true
-                    } label: {
-                        Label("Rename Tab", systemImage: "pencil")
-                    }
-
-                    if tab.isWorking {
+                    Section("Tab & Session") {
                         Button {
-                            Task { await client.interruptTab(tab) }
+                            renameDraft = tab.name
+                            showRenameAlert = true
                         } label: {
-                            Label("Interrupt (Esc)", systemImage: "stop.circle")
+                            Label("Rename Tab", systemImage: "pencil")
                         }
+
+                        Button {
+                            Task { await client.togglePin(tab: tab) }
+                        } label: {
+                            Label(tab.pinned ? "Unpin Tab" : "Pin Tab", systemImage: tab.pinned ? "pin.slash" : "pin")
+                        }
+
+                        Button {
+                            Haptics.light()
+                            showDuplicateSheet = true
+                        } label: {
+                            Label("Duplicate Session…", systemImage: "doc.on.doc")
+                        }
+
+                        if !tab.otherUsableAccounts(from: client.accounts).isEmpty {
+                            Button {
+                                Haptics.light()
+                                showMoveSheet = true
+                            } label: {
+                                Label("Move to Account…", systemImage: "arrow.right.arrow.left")
+                            }
+                        }
+
+                        Button {
+                            if tab.isWorking {
+                                showReloadConfirm = true
+                            } else {
+                                Task { _ = await client.reloadTab(tab) }
+                            }
+                        } label: {
+                            Label("Reload Tab", systemImage: "arrow.clockwise.circle")
+                        }
+
+                        Button {
+                            Task {
+                                if let reopened = await client.reopenTab(tab), reopened != tab.id {
+                                    switchActiveTab(to: reopened)
+                                }
+                            }
+                        } label: {
+                            Label("Reopen Tab", systemImage: "arrow.counterclockwise.circle")
+                        }
+                    }
+
+                    Menu {
+                        Button {
+                            Task { _ = await client.pressKey("escape", in: tab) }
+                        } label: {
+                            Label("Esc (Interrupt)", systemImage: "stop.circle")
+                        }
+                        Button {
+                            Task { _ = await client.pressKey("ctrl_c", in: tab) }
+                        } label: {
+                            Label("Ctrl-C", systemImage: "bolt.slash.circle")
+                        }
+                    } label: {
+                        Label("Send Keys", systemImage: "keyboard")
+                    }
+
+                    Menu {
+                        Button {
+                            client.copyFolderPath(of: tab)
+                        } label: {
+                            Label("Copy Folder Path", systemImage: "folder")
+                        }
+                        if tab.hasSessionId {
+                            Button {
+                                client.copySessionId(of: tab)
+                            } label: {
+                                Label("Copy Session ID", systemImage: "number.square")
+                            }
+                        }
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.clipboard")
                     }
 
                     Divider()
@@ -423,9 +572,13 @@ struct TabWorkspaceView: View {
                     }
 
                     Button(role: .destructive) {
-                        Task {
-                            await client.closeTab(tab)
-                            dismiss()
+                        if tab.pinned {
+                            showCloseConfirm = true
+                        } else {
+                            Task {
+                                await client.closeTab(tab)
+                                dismiss()
+                            }
                         }
                     } label: {
                         Label("Close Tab", systemImage: "xmark.circle")
@@ -437,6 +590,8 @@ struct TabWorkspaceView: View {
                         .frame(width: 44, height: 42)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Tab Actions Menu")
+                .accessibilityIdentifier("workspaceMoreMenu")
             }
             .background(GodTermTheme.glassFill, in: Capsule())
             .overlay(Capsule().stroke(GodTermTheme.border, lineWidth: 1))

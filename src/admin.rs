@@ -609,6 +609,44 @@ pub fn url_on_screen(screen: &str) -> Option<String> {
     None
 }
 
+pub fn open_path_command(target: &str) -> std::process::Command {
+    if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    } else if cfg!(windows) {
+        if std::path::Path::new(target).is_dir() {
+            let mut c = std::process::Command::new("explorer");
+            c.arg(target);
+            c
+        } else {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "start", "", target]);
+            c
+        }
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    }
+}
+
+pub fn open_folder_command(dir: &std::path::Path) -> std::process::Command {
+    if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(dir);
+        c
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(dir);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    }
+}
+
 pub fn open_url(url: &str) {
     #[cfg(test)]
     {
