@@ -59,11 +59,14 @@ struct RootView: View {
             didInitLaunch = true
             let args = ProcessInfo.processInfo.arguments
 
-            if let idx = args.firstIndex(of: "-tab"),
-               idx + 1 < args.count,
-               let tabIndex = Int(args[idx + 1]) {
-                client.selectedMainTab = tabIndex
-            }
+            let requestedTabIndex: Int? = {
+                if let idx = args.firstIndex(of: "-tab"),
+                   idx + 1 < args.count,
+                   let tabIndex = Int(args[idx + 1]) {
+                    return tabIndex
+                }
+                return nil
+            }()
             if let idx = args.firstIndex(of: "-openMode"), idx + 1 < args.count {
                 client.pendingOpenMode = args[idx + 1].lowercased()
             }
@@ -86,6 +89,9 @@ struct RootView: View {
                 client.connect(to: host)
             } else {
                 client.attemptAutoReconnectIfEnabled()
+            }
+            if let requestedTabIndex {
+                client.selectedMainTab = requestedTabIndex
             }
         }
     }

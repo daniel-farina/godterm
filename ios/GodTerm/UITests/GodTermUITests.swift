@@ -273,4 +273,82 @@ final class GodTermUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Re-login Account"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["reloginOpenSignInButton"].waitForExistence(timeout: 4))
     }
+
+    func testChatImageGallerySheetAndSenderFilterToggle() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-tab", "qwen4_demo"]
+        app.launch()
+
+        // Open Session Images gallery via header button
+        let galleryBtn = app.buttons["openImageGalleryButton"]
+        XCTAssertTrue(galleryBtn.waitForExistence(timeout: 6))
+        galleryBtn.tap()
+
+        XCTAssertTrue(app.navigationBars["Session Images"].waitForExistence(timeout: 5))
+        let allBtn = app.buttons["imageFilter_all"]
+        let youBtn = app.buttons["imageFilter_user"]
+        let agentBtn = app.buttons["imageFilter_agent"]
+        XCTAssertTrue(allBtn.waitForExistence(timeout: 4))
+        XCTAssertTrue(youBtn.exists)
+        XCTAssertTrue(agentBtn.exists)
+
+        // Toggle to "You" filter -> shows only user-shared images
+        youBtn.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'island-reference-sunset.jpg' OR label CONTAINS 'wireframe.jpg'")).firstMatch.waitForExistence(timeout: 4))
+
+        // Toggle to "Agent" filter -> shows agent-shared images
+        agentBtn.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'island-volumetric-t2.png' OR label CONTAINS 'latency-benchmark-chart.png'")).firstMatch.waitForExistence(timeout: 4))
+
+        // Switch back to All and close
+        allBtn.tap()
+        let closeBtn = app.buttons["galleryCloseButton"]
+        XCTAssertTrue(closeBtn.exists)
+        closeBtn.tap()
+        XCTAssertTrue(app.buttons["openImageGalleryButton"].waitForExistence(timeout: 4))
+    }
+
+    func testSettingsDisplaysAll7ProvidersAndOpensAddProviderAccountSheet() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-tab", "3"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 6))
+
+        // Scroll down to All Providers section and verify greyed-out Cursor CLI row appears
+        let cursorRow = app.buttons["settingsProviderRow_cursor"]
+        for _ in 0..<8 where !cursorRow.exists || !cursorRow.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(cursorRow.waitForExistence(timeout: 5))
+        cursorRow.tap()
+
+        // AddProviderAccountSheet opens for Cursor CLI
+        XCTAssertTrue(app.navigationBars["Add Cursor CLI"].waitForExistence(timeout: 5))
+        let submitBtn = app.buttons["addAccountSubmitButton"]
+        XCTAssertTrue(submitBtn.waitForExistence(timeout: 4))
+        submitBtn.tap()
+
+        // Transitions directly into Sign-In sheet with Safari URL & paste-code controls
+        XCTAssertTrue(app.buttons["reloginOpenSignInButton"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["reloginCodeField"].exists)
+    }
+
+    func testNewTabSheetShowsMoreProvidersAndOpensAddAccount() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-open-new-tab"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["New Tab"].waitForExistence(timeout: 6))
+
+        // Scroll down to More Providers section where greyed-out Cursor CLI is shown
+        let inactiveCursor = app.buttons["newTabInactiveProvider_cursor"]
+        for _ in 0..<5 where !inactiveCursor.exists {
+            app.swipeUp()
+        }
+        XCTAssertTrue(inactiveCursor.waitForExistence(timeout: 5))
+        inactiveCursor.tap()
+
+        XCTAssertTrue(app.navigationBars["Add Cursor CLI"].waitForExistence(timeout: 5))
+    }
 }

@@ -1040,7 +1040,11 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(&file, "hi").unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        app.panes[0].tabs[0].cwd = work.clone();
+        for p in &mut app.panes {
+            for t in &mut p.tabs {
+                t.cwd = work.clone();
+            }
+        }
         let tid = crate::control::tab_id(app.panes[0].tabs[0].uid);
 
         // Valid tab folder succeeds

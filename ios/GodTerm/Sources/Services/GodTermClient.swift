@@ -23,6 +23,7 @@ final class GodTermClient: ObservableObject {
     @Published var serverVersion: String = ""
     @Published var tabs: [GodTermTab] = []
     @Published var accounts: [GodTermAccount] = []
+    @Published var agentStatuses: [GodTermAgentStatus] = []
     @Published var approvals: [GodTermApproval] = []
     @Published var assistantMessages: [AssistantMessage] = []
     @Published var assistantLiveText: String = ""
@@ -70,6 +71,22 @@ final class GodTermClient: ObservableObject {
     private var reconnectAttempt = 0
     /// Signatures of pre-relogin expired transcript/preview content cleared after a successful re-login.
     private var reloginClearedTurnSignature: [String: String] = [:]
+    private let chatImageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 64
+        c.totalCostLimit = 40 * 1024 * 1024
+        return c
+    }()
+    private var failedChatImageKeys: Set<String> = []
+    private var demoUploadedImages: [String: [GodTermChatImage]] = [:]
+
+    var sortedProviders: [GodTermProviderEntry] {
+        GodTermProviderInfo.sortedProviders(
+            accounts: accounts,
+            agentStatuses: agentStatuses,
+            qwenRunning: qwen4Options?.serverRunning ?? false
+        )
+    }
 
     init() {
         savedHosts = KeychainStore.loadHosts()
@@ -93,6 +110,7 @@ final class GodTermClient: ObservableObject {
 
     func handleMemoryWarning() {
         MarkdownParser.clearCache()
+        chatImageCache.removeAllObjects()
         trimTranscriptMemory(keepingActive: activeWorkspaceTabId ?? transcriptLRU.last, maxCachedTabs: 1, maxInactiveTurns: 0)
         if !isDemo {
             screenTails.removeAll()
@@ -257,6 +275,12 @@ final class GodTermClient: ObservableObject {
         serverVersion = "demo-2.0"
         tabs = DemoDataset.initialTabs
         accounts = DemoDataset.accounts
+        agentStatuses = GodTermProviderInfo.allProviders.map {
+            GodTermAgentStatus(id: $0.id, name: $0.displayName, sub: $0.blurb, installed: true, how: nil)
+        }
+        demoUploadedImages.removeAll()
+        failedChatImageKeys.removeAll()
+        chatImageCache.removeAllObjects()
         approvals = DemoDataset.initialApprovals
         transcripts = DemoDataset.initialTranscripts
         screenTails = [
@@ -342,6 +366,7 @@ final class GodTermClient: ObservableObject {
         status = .disconnected
         tabs = []
         accounts = []
+        agentStatuses = []
         approvals = []
         assistantMessages = []
         assistantLiveText = ""
@@ -356,6 +381,9 @@ final class GodTermClient: ObservableObject {
         liveStatuses = [:]
         qwenActivities = [:]
         reloginClearedTurnSignature = [:]
+        chatImageCache.removeAllObjects()
+        failedChatImageKeys.removeAll()
+        demoUploadedImages.removeAll()
         MarkdownParser.clearCache()
         activeCookies = []
         cookieHeader = ""
@@ -594,6 +622,7 @@ final class GodTermClient: ObservableObject {
             status = .connected
             hasConnectedCurrentHost = true
             reconnectAttempt = 0
+            failedChatImageKeys.removeAll()
             serverVersion = json["version"] as? String ?? ""
             if let st = json["state"] as? [String: Any] {
                 applyState(st)
@@ -912,6 +941,12 @@ final class GodTermClient: ObservableObject {
     // MARK: - Accounts View, Auth Expiry Detection & Re-login Flow
 
     func applyAccountsView(_ view: [String: Any]) {
+        if let rawAgents = view["agents"] as? [[String: Any]] {
+            let parsedAgents = rawAgents.compactMap(GodTermAgentStatus.parse)
+            if !parsedAgents.isEmpty && parsedAgents != agentStatuses {
+                agentStatuses = parsedAgents
+            }
+        }
         guard let rawAccounts = view["accounts"] as? [[String: Any]] else { return }
         let existingByNumber = Dictionary(uniqueKeysWithValues: accounts.map { ($0.accountNumber, $0) })
         var newlyCompletedAccounts: [Int] = []
@@ -1213,6 +1248,80 @@ final class GodTermClient: ObservableObject {
         let said = (resp["said"] as? String) ?? (trimmed.isEmpty ? "Cleared nickname" : "Renamed to \(trimmed)")
         showToast(said)
         return (true, nil)
+    }
+
+    func addAccount(
+        harness: String,
+        label: String,
+        color: String,
+        folder: String
+    ) async -> (ok: Bool, accountNumber: Int?, message: String) {
+        let canonical = GodTermProviderInfo.canonicalHarnessId(harness)
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedFolder = trimmedFolder.isEmpty ? "~" : trimmedFolder
+        let resolvedColor = GodTermProviderInfo.swatchNames.contains(color.lowercased()) ? color.lowercased() : "sage"
+        Haptics.medium()
+
+        if isDemo {
+            let nextNum = (accounts.map(\.accountNumber).max() ?? 0) + 1
+            let provider = GodTermProviderInfo.info(for: canonical)
+            let finalLabel = trimmedLabel.isEmpty ? "\(provider.displayName) \(nextNum)" : trimmedLabel
+            let isDefault = trimmedLabel.isEmpty || GodTermAccount.isAutoGeneratedLabel(finalLabel)
+            let demoFlow = GodTermLoginFlow(
+                kind: "login",
+                stage: "code",
+                note: "Open the sign-in page in Safari and paste the code below to connect \(provider.displayName).",
+                url: "https://godterm.com/auth/\(canonical)?demo=1",
+                openOnMac: true,
+                userCode: "DEMO-\(1000 + nextNum)",
+                wantsCode: true,
+                seconds: 1
+            )
+            let newAcc = GodTermAccount(
+                id: "acc-\(nextNum)",
+                accountNumber: nextNum,
+                label: finalLabel,
+                harness: canonical,
+                email: "\(canonical)@studio.local",
+                available: false,
+                loggedIn: false,
+                tabsCount: 0,
+                recommended: false,
+                pct5hLeft: nil,
+                pct7dLeft: nil,
+                loginState: "logged_out",
+                authExpired: true,
+                authFlow: demoFlow,
+                isDefaultLabel: isDefault
+            )
+            accounts.append(newAcc)
+            let msg = "Added \(provider.displayName); sign-in started"
+            showToast(msg)
+            return (true, nextNum, msg)
+        }
+
+        watchAccounts(true)
+        let resp = await sendAccountsOp(
+            "add",
+            extra: [
+                "harness": canonical,
+                "label": trimmedLabel,
+                "color": resolvedColor,
+                "folder": resolvedFolder,
+            ],
+            timeoutSeconds: 20
+        )
+        if resp["ok"] as? Bool == false {
+            let err = (resp["error"] as? String) ?? "Could not add account"
+            showToast(err)
+            return (false, nil, err)
+        }
+        let accNum = (resp["account"] as? NSNumber)?.intValue
+            ?? accounts.last(where: { GodTermProviderInfo.canonicalHarnessId($0.harness) == canonical })?.accountNumber
+        let said = (resp["said"] as? String) ?? "Added account; sign-in started"
+        showToast(said)
+        return (true, accNum, said)
     }
 
     // MARK: - Generic Request / Tool Helpers
@@ -1525,13 +1634,19 @@ final class GodTermClient: ObservableObject {
                     detail: tc["detail"] as? String
                 )
             }
+            let rawUserImages = item["user_images"] as? [[String: Any]] ?? []
+            let parsedUserImages = rawUserImages.compactMap { GodTermChatImage.parse($0, defaultSender: "user") }
+            let rawAssistantImages = item["assistant_images"] as? [[String: Any]] ?? []
+            let parsedAssistantImages = rawAssistantImages.compactMap { GodTermChatImage.parse($0, defaultSender: "agent") }
             return TranscriptTurn(
                 id: "\(tabId)-\(startIndex + idx)",
                 user: item["user"] as? String ?? "",
                 assistant: item["assistant"] as? String ?? "",
                 thinking: item["thinking"] as? String ?? "",
                 tools: item["tools"] as? [String] ?? [],
-                toolCalls: toolCalls
+                toolCalls: toolCalls,
+                userImages: parsedUserImages,
+                assistantImages: parsedAssistantImages
             )
         }
     }
@@ -1637,8 +1752,18 @@ final class GodTermClient: ObservableObject {
             let imgNote = imagePaths.isEmpty ? "" : " (with \(imagePaths.count) attached image\(imagePaths.count == 1 ? "" : "s"))"
             let modeTag = mode == .now ? " (sent immediately)" : (mode == .interrupt ? " (interrupted & sent)" : "")
             let reply = "Received instantaneously via GodTerm's zero-lag composer\(modeTag)\(imgNote)! In a live Mac session, this dispatches atomically to \(GodTermTheme.harnessDisplayName(tab.harness)) in `\(tab.folder)` without per-keystroke network latency."
+            let attachedModels = imagePaths.map { GodTermChatImage.fromPath($0, sender: "user", caption: trimmed.isEmpty ? nil : trimmed) }
+            if !attachedModels.isEmpty {
+                demoUploadedImages[tab.id, default: []].append(contentsOf: attachedModels)
+            }
             transcripts[tab.id] = existing + [
-                TranscriptTurn(id: turnId, user: trimmed.isEmpty ? "[Attached image]" : trimmed, assistant: reply, tools: ["read_file", "edit_file"])
+                TranscriptTurn(
+                    id: turnId,
+                    user: trimmed.isEmpty ? "[Attached image]" : trimmed,
+                    assistant: reply,
+                    tools: ["read_file", "edit_file"],
+                    userImages: attachedModels
+                )
             ]
             if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
                 tabs[idx].preview = reply
@@ -2574,6 +2699,216 @@ final class GodTermClient: ObservableObject {
         }
         sendJSON(["t": "input", "tab": tab.uid, "data": payload])
         showToast("Image path pasted into \(tab.name)")
+    }
+
+    // MARK: - Chat Image Previews & Full-Session Gallery
+
+    func cachedChatImage(for image: GodTermChatImage) -> UIImage? {
+        chatImageCache.object(forKey: image.url as NSString)
+    }
+
+    func fetchChatImage(for image: GodTermChatImage) async -> UIImage? {
+        let cacheKey = image.url as NSString
+        if let cached = chatImageCache.object(forKey: cacheKey) {
+            return cached
+        }
+        if isDemo {
+            let rendered = Self.renderDemoChatImage(for: image)
+            let cost = Int(rendered.size.width * rendered.size.height * 4)
+            chatImageCache.setObject(rendered, forKey: cacheKey, cost: cost)
+            return rendered
+        }
+        if failedChatImageKeys.contains(image.url) {
+            return nil
+        }
+        guard let host = activeHost else { return nil }
+        let fullURLString: String
+        if image.url.hasPrefix("http://") || image.url.hasPrefix("https://") {
+            fullURLString = image.url
+        } else if image.url.hasPrefix("/") {
+            fullURLString = host.baseURL + image.url
+        } else {
+            fullURLString = host.baseURL + GodTermChatImage.apiURL(forPath: image.path)
+        }
+        guard let reqURL = URL(string: fullURLString) else {
+            failedChatImageKeys.insert(image.url)
+            return nil
+        }
+
+        var req = URLRequest(url: reqURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        if !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+        if !host.token.isEmpty && !host.token.hasPrefix("cookie:") && !host.token.hasPrefix("pair:") {
+            req.setValue("Bearer \(host.token)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let uiImage = UIImage(data: data) else {
+                failedChatImageKeys.insert(image.url)
+                return nil
+            }
+            let cost = max(data.count, Int(uiImage.size.width * uiImage.size.height * 4))
+            chatImageCache.setObject(uiImage, forKey: cacheKey, cost: cost)
+            return uiImage
+        } catch {
+            return nil
+        }
+    }
+
+    func fetchTabImages(tabId: String) async -> [GodTermChatImage] {
+        if isDemo {
+            var base = DemoDataset.demoTabImages(for: tabId)
+            if let extra = demoUploadedImages[tabId], !extra.isEmpty {
+                var seen = Set(base.map(\.path))
+                for item in extra where seen.insert(item.path).inserted {
+                    base.append(item)
+                }
+            }
+            return base
+        }
+
+        let resp = await callTool("tab_images", args: ["tab": tabId], timeoutSeconds: 15)
+        let payload = (resp["result"] as? [String: Any]) ?? resp
+        let rawImages = payload["images"] as? [[String: Any]] ?? []
+        return rawImages.compactMap { GodTermChatImage.parse($0) }
+    }
+
+    /// Generates crisp procedural demo images (sunset render, benchmark chart, wireframe, etc.) with zero network calls.
+    nonisolated static func renderDemoChatImage(for image: GodTermChatImage) -> UIImage {
+        let size = CGSize(width: 640, height: 420)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let lowerName = image.filename.lowercased()
+
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+
+            if lowerName.contains("chart") || lowerName.contains("benchmark") {
+                // Dark analytics benchmark chart
+                UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1).setFill()
+                cg.fill(rect)
+
+                // Grid lines
+                UIColor.white.withAlphaComponent(0.08).setStroke()
+                cg.setLineWidth(1)
+                for row in 1...4 {
+                    let y = 76 + CGFloat(row) * 64
+                    cg.move(to: CGPoint(x: 48, y: y))
+                    cg.addLine(to: CGPoint(x: size.width - 36, y: y))
+                }
+                cg.strokePath()
+
+                // Bars
+                let bars: [(CGFloat, UIColor, String)] = [
+                    (0.54, UIColor(red: 0.55, green: 0.66, blue: 0.77, alpha: 0.9), "T=1"),
+                    (0.82, UIColor(red: 0.55, green: 0.42, blue: 0.96, alpha: 0.95), "T=2"),
+                    (0.92, UIColor(red: 0.58, green: 0.75, blue: 0.62, alpha: 0.95), "T=2+CD"),
+                    (0.76, UIColor(red: 0.88, green: 0.71, blue: 0.48, alpha: 0.9), "T=3"),
+                ]
+                for (i, bar) in bars.enumerated() {
+                    let x = 86 + CGFloat(i) * 126
+                    let h = bar.0 * 220
+                    let barRect = CGRect(x: x, y: 332 - h, width: 68, height: h)
+                    let path = UIBezierPath(roundedRect: barRect, cornerRadius: 10)
+                    bar.1.setFill()
+                    path.fill()
+
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.monospacedSystemFont(ofSize: 15, weight: .semibold),
+                        .foregroundColor: UIColor.white.withAlphaComponent(0.85),
+                    ]
+                    bar.2.draw(at: CGPoint(x: x + 10, y: 344), withAttributes: attrs)
+                }
+
+                let titleAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+                    .foregroundColor: UIColor.white,
+                ]
+                "Decode & Cache Hit Benchmark".draw(at: CGPoint(x: 48, y: 34), withAttributes: titleAttrs)
+            } else if lowerName.contains("wireframe") {
+                // Dark UI wireframe screenshot
+                UIColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1).setFill()
+                cg.fill(rect)
+
+                UIColor(red: 0.15, green: 0.16, blue: 0.20, alpha: 1).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 34, y: 32, width: 572, height: 52), cornerRadius: 14).fill()
+                UIBezierPath(roundedRect: CGRect(x: 34, y: 102, width: 170, height: 286), cornerRadius: 16).fill()
+                UIBezierPath(roundedRect: CGRect(x: 220, y: 102, width: 386, height: 174), cornerRadius: 16).fill()
+                UIBezierPath(roundedRect: CGRect(x: 220, y: 292, width: 386, height: 96), cornerRadius: 16).fill()
+
+                UIColor(red: 0.58, green: 0.75, blue: 0.62, alpha: 0.9).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 52, y: 48, width: 110, height: 20), cornerRadius: 8).fill()
+                UIBezierPath(roundedRect: CGRect(x: 242, y: 126, width: 220, height: 18), cornerRadius: 6).fill()
+                UIColor.white.withAlphaComponent(0.24).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 242, y: 158, width: 320, height: 12), cornerRadius: 5).fill()
+                UIBezierPath(roundedRect: CGRect(x: 242, y: 182, width: 280, height: 12), cornerRadius: 5).fill()
+
+                let labelAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedSystemFont(ofSize: 15, weight: .semibold),
+                    .foregroundColor: UIColor.white.withAlphaComponent(0.75),
+                ]
+                "UI Layout Mockup · iOS + Desktop".draw(at: CGPoint(x: 242, y: 328), withAttributes: labelAttrs)
+            } else {
+                // Atmospheric sunset / island coastal render
+                let colors: [CGColor] = image.isUser
+                    ? [
+                        UIColor(red: 0.14, green: 0.11, blue: 0.28, alpha: 1).cgColor,
+                        UIColor(red: 0.85, green: 0.45, blue: 0.30, alpha: 1).cgColor,
+                        UIColor(red: 0.95, green: 0.73, blue: 0.44, alpha: 1).cgColor,
+                    ]
+                    : [
+                        UIColor(red: 0.08, green: 0.14, blue: 0.28, alpha: 1).cgColor,
+                        UIColor(red: 0.32, green: 0.24, blue: 0.62, alpha: 1).cgColor,
+                        UIColor(red: 0.90, green: 0.56, blue: 0.38, alpha: 1).cgColor,
+                    ]
+                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: [0.0, 0.58, 1.0]) {
+                    cg.drawLinearGradient(gradient, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: 280), options: [])
+                }
+
+                // Sun glow
+                UIColor(red: 1.0, green: 0.86, blue: 0.58, alpha: 0.92).setFill()
+                cg.fillEllipse(in: CGRect(x: 256, y: 120, width: 128, height: 128))
+
+                // Island silhouette
+                let hill = UIBezierPath()
+                hill.move(to: CGPoint(x: 0, y: 284))
+                hill.addCurve(to: CGPoint(x: 340, y: 240), controlPoint1: CGPoint(x: 110, y: 190), controlPoint2: CGPoint(x: 220, y: 175))
+                hill.addCurve(to: CGPoint(x: 640, y: 284), controlPoint1: CGPoint(x: 440, y: 268), controlPoint2: CGPoint(x: 540, y: 230))
+                hill.addLine(to: CGPoint(x: 640, y: 420))
+                hill.addLine(to: CGPoint(x: 0, y: 420))
+                hill.close()
+                UIColor(red: 0.09, green: 0.10, blue: 0.16, alpha: 0.95).setFill()
+                hill.fill()
+
+                // Water reflection bands
+                UIColor(red: 0.10, green: 0.16, blue: 0.28, alpha: 0.92).setFill()
+                cg.fill(CGRect(x: 0, y: 284, width: 640, height: 136))
+                UIColor(red: 0.98, green: 0.78, blue: 0.48, alpha: 0.42).setFill()
+                for row in 0..<5 {
+                    let w = CGFloat(140 - row * 18)
+                    let y = CGFloat(300 + row * 18)
+                    UIBezierPath(roundedRect: CGRect(x: 320 - w / 2, y: y, width: w, height: 6), cornerRadius: 3).fill()
+                }
+            }
+
+            // Corner badge pill
+            let pillRect = CGRect(x: 20, y: size.height - 46, width: 150, height: 28)
+            UIColor.black.withAlphaComponent(0.55).setFill()
+            UIBezierPath(roundedRect: pillRect, cornerRadius: 14).fill()
+            let badgeAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13, weight: .bold),
+                .foregroundColor: UIColor.white,
+            ]
+            let badgeText = image.isUser ? "Shared by You" : "Shared by Agent"
+            badgeText.draw(at: CGPoint(x: 34, y: size.height - 40), withAttributes: badgeAttrs)
+        }
     }
 
     // MARK: - Approvals & Assistant

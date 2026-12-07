@@ -8,7 +8,9 @@ struct ReloginAccountSheet: View {
 
     let accountNumber: Int
     var tab: GodTermTab? = nil
+    var sheetTitle: String = "Re-login Account"
     var onSwitchToTerminal: (() -> Void)? = nil
+    var onCompleted: (() -> Void)? = nil
 
     @State private var codeInput: String = ""
     @State private var isStarting = false
@@ -67,11 +69,12 @@ struct ReloginAccountSheet: View {
                     if isDone {
                         Button {
                             Haptics.success()
+                            onCompleted?()
                             dismiss()
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.circle.fill")
-                                Text("Return to Chat")
+                                Text(tab != nil ? "Return to Chat" : "Done")
                                     .font(.headline)
                             }
                             .frame(maxWidth: .infinity)
@@ -106,13 +109,16 @@ struct ReloginAccountSheet: View {
                 .padding(16)
                 .padding(.bottom, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(GodTermTheme.bg.ignoresSafeArea())
-            .navigationTitle("Re-login Account")
+            .navigationTitle(sheetTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(isDone ? "Done" : "Cancel") {
-                        if !isDone && flow?.isActive == true {
+                        if isDone {
+                            onCompleted?()
+                        } else if flow?.isActive == true {
                             Task { await client.cancelAccountLogin(accountNumber: accountNumber) }
                         }
                         dismiss()

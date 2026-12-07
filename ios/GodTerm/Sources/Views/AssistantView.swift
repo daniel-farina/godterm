@@ -72,7 +72,12 @@ struct AssistantView: View {
                             }
                             .padding(.horizontal, 18)
                             .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                dismissKeyboard()
+                            }
                         }
+                        .scrollDismissesKeyboard(.interactively)
                         .defaultScrollAnchor(.bottom)
                         .onAppear {
                             proxy.scrollTo("assistant-bottom", anchor: .bottom)

@@ -9,6 +9,11 @@ private struct UploadedImageAttachment: Identifiable {
     let macPath: String
 }
 
+private struct ChatImageGalleryPresentation: Identifiable {
+    let id = UUID()
+    let initialImagePath: String?
+}
+
 struct TabWorkspaceView: View {
     @EnvironmentObject private var client: GodTermClient
     @EnvironmentObject private var voice: VoiceManager
@@ -33,6 +38,7 @@ struct TabWorkspaceView: View {
     @State private var showDuplicateSheet = false
     @State private var showMoveSheet = false
     @State private var showReloginSheet = false
+    @State private var galleryPresentation: ChatImageGalleryPresentation? = nil
     @State private var showReloadConfirm = false
     @State private var showCloseConfirm = false
     @State private var showQuickKeys = false
@@ -73,6 +79,33 @@ struct TabWorkspaceView: View {
     private var tabApprovals: [GodTermApproval] {
         guard let tab else { return [] }
         return client.approvals.filter { $0.matches(tabUid: tab.uid) }
+    }
+
+    private var inlineSessionImages: [GodTermChatImage] {
+        var list: [GodTermChatImage] = []
+        var seen = Set<String>()
+        for turn in turns {
+            for img in turn.resolvedUserImages where seen.insert(img.path).inserted {
+                list.append(img)
+            }
+            for img in turn.resolvedAssistantImages where seen.insert(img.path).inserted {
+                list.append(img)
+            }
+        }
+        return list
+    }
+
+    private func dismissComposerKeyboard() {
+        if composerFocused {
+            composerFocused = false
+        }
+        dismissKeyboard()
+    }
+
+    private func openImageGallery(initialPath: String? = nil) {
+        dismissComposerKeyboard()
+        Haptics.light()
+        galleryPresentation = ChatImageGalleryPresentation(initialImagePath: initialPath)
     }
 
     private var canSend: Bool {
@@ -155,6 +188,14 @@ struct TabWorkspaceView: View {
                 }
             }
         }
+        .sheet(item: $galleryPresentation) { presentation in
+            ChatImageGallerySheet(
+                tabId: activeTabId,
+                tabName: tab?.name ?? "Session",
+                initialInlineImages: inlineSessionImages,
+                initialSelectedPath: presentation.initialImagePath
+            )
+        }
         .alert("Rename Tab", isPresented: $showRenameAlert) {
             TextField("Tab name", text: $renameDraft)
             Button("Save") {
@@ -207,6 +248,9 @@ struct TabWorkspaceView: View {
             if newStatus == .connected, mode == .chat {
                 Task { await reloadTranscript(showSpinner: turns.isEmpty) }
             }
+        }
+        .onChange(of: mode) { _, _ in
+            dismissComposerKeyboard()
         }
         .task(id: "\(activeTabId)-\(mode.rawValue)") {
             client.activeWorkspaceTabId = activeTabId
@@ -277,6 +321,7 @@ struct TabWorkspaceView: View {
     }
 
     private func switchActiveTab(to newId: String) {
+        dismissComposerKeyboard()
         Haptics.light()
         activeTabId = newId
         client.activeWorkspaceTabId = newId
@@ -418,29 +463,43 @@ struct TabWorkspaceView: View {
 
             Spacer(minLength: 4)
 
-            // Right fused 2-icon Liquid-Glass capsule (Terminal/Chat switch + More menu)
+            // Right fused Liquid-Glass capsule (Session Images + Terminal/Chat switch + More menu)
             HStack(spacing: 0) {
+                Button {
+                    openImageGallery(initialPath: nil)
+                } label: {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(GodTermTheme.fg)
+                        .frame(width: 40, height: 42)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Session Images")
+                .accessibilityIdentifier("openImageGalleryButton")
+
                 if mode == .terminal {
                     Button {
+                        dismissComposerKeyboard()
                         Haptics.light()
                         toggleShellNonce &+= 1
                     } label: {
                         Image(systemName: "rectangle.bottomhalf.inset.filled")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(GodTermTheme.fg)
-                            .frame(width: 44, height: 42)
+                            .frame(width: 42, height: 42)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Toggle Shared Shell")
                 } else {
                     Button {
+                        dismissComposerKeyboard()
                         Haptics.light()
                         mode = .terminal
                     } label: {
                         Image(systemName: "terminal")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(GodTermTheme.fg)
-                            .frame(width: 44, height: 42)
+                            .frame(width: 42, height: 42)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Switch to Live Terminal")
@@ -487,6 +546,13 @@ struct TabWorkspaceView: View {
                         }
 
                         Button {
+                            openImageGallery(initialPath: nil)
+                        } label: {
+                            Label("Shared Images Gallery", systemImage: "photo.on.rectangle.angled")
+                        }
+
+                        Button {
+                            dismissComposerKeyboard()
                             showGitSheet = true
                         } label: {
                             Label("Git Status & Changes", systemImage: "arrow.triangle.branch")
@@ -631,6 +697,10 @@ struct TabWorkspaceView: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .background(GodTermTheme.bg)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            dismissComposerKeyboard()
+        }
     }
 
     private func chatStreamView(tab: GodTermTab) -> some View {
@@ -726,8 +796,12 @@ struct TabWorkspaceView: View {
                                     harness: tab.harness,
                                     onSpeak: { text in voice.speak(text) },
                                     onOpenTerminal: {
+                                        dismissComposerKeyboard()
                                         Haptics.light()
                                         mode = .terminal
+                                    },
+                                    onTapImage: { img in
+                                        openImageGallery(initialPath: img.path)
                                     }
                                 )
                                 .equatable()
@@ -765,7 +839,12 @@ struct TabWorkspaceView: View {
                     .padding(.horizontal, 18)
                     .padding(.top, 10)
                     .padding(.bottom, 6)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        dismissComposerKeyboard()
+                    }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .defaultScrollAnchor(.bottom)
                 .onAppear {
                     if !turns.isEmpty {
@@ -1636,6 +1715,7 @@ private struct TurnView: View, Equatable {
     let harness: String
     let onSpeak: (String) -> Void
     let onOpenTerminal: () -> Void
+    let onTapImage: (GodTermChatImage) -> Void
     @State private var showThinking = false
     @State private var showTools = false
     @State private var expandedUser = false
@@ -1659,37 +1739,51 @@ private struct TurnView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if !turn.user.isEmpty {
-                HStack {
-                    Spacer(minLength: 48)
-                    ZStack(alignment: .bottomTrailing) {
-                        Text(turn.user)
-                            .font(.system(size: 16, weight: .regular))
-                            .lineSpacing(4)
-                            .foregroundStyle(GodTermTheme.fg)
-                            .lineLimit(isLongUserPrompt && !expandedUser ? 4 : nil)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .padding(.bottom, isLongUserPrompt && !expandedUser ? 10 : 0)
+            if !turn.user.isEmpty || !turn.resolvedUserImages.isEmpty {
+                VStack(alignment: .trailing, spacing: 8) {
+                    if !turn.user.isEmpty {
+                        HStack {
+                            Spacer(minLength: 48)
+                            ZStack(alignment: .bottomTrailing) {
+                                Text(turn.user)
+                                    .font(.system(size: 16, weight: .regular))
+                                    .lineSpacing(4)
+                                    .foregroundStyle(GodTermTheme.fg)
+                                    .lineLimit(isLongUserPrompt && !expandedUser ? 4 : nil)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .padding(.bottom, isLongUserPrompt && !expandedUser ? 10 : 0)
 
-                        if isLongUserPrompt {
-                            Button {
-                                Haptics.light()
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    expandedUser.toggle()
+                                if isLongUserPrompt {
+                                    Button {
+                                        Haptics.light()
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            expandedUser.toggle()
+                                        }
+                                    } label: {
+                                        Image(systemName: expandedUser ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(GodTermTheme.dim)
+                                            .frame(width: 26, height: 26)
+                                            .background(GodTermTheme.surfaceElevated.opacity(0.9), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(8)
                                 }
-                            } label: {
-                                Image(systemName: expandedUser ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(GodTermTheme.dim)
-                                    .frame(width: 26, height: 26)
-                                    .background(GodTermTheme.surfaceElevated.opacity(0.9), in: Circle())
                             }
-                            .buttonStyle(.plain)
-                            .padding(8)
+                            .background(GodTermTheme.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                         }
                     }
-                    .background(GodTermTheme.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+                    let userImgs = turn.resolvedUserImages
+                    if !userImgs.isEmpty {
+                        ChatImageThumbStrip(
+                            images: userImgs,
+                            alignTrailing: true,
+                            onSelect: onTapImage
+                        )
+                        .padding(.leading, 48)
+                    }
                 }
             }
 
@@ -1801,11 +1895,22 @@ private struct TurnView: View, Equatable {
                 }
             }
 
-            if !turn.assistant.isEmpty {
+            if !turn.assistant.isEmpty || !turn.resolvedAssistantImages.isEmpty {
                 // Bubble-less, airy Gemini-style reading flow with full native Markdown + Code blocks
                 VStack(alignment: .leading, spacing: 12) {
-                    MarkdownMessageView(text: turn.assistant, fontSize: 16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !turn.assistant.isEmpty {
+                        MarkdownMessageView(text: turn.assistant, fontSize: 16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    let assistantImgs = turn.resolvedAssistantImages
+                    if !assistantImgs.isEmpty {
+                        ChatImageThumbStrip(
+                            images: assistantImgs,
+                            alignTrailing: false,
+                            onSelect: onTapImage
+                        )
+                    }
 
                     // Subtle Gemini-style action bar right underneath each reply
                     HStack(spacing: 22) {

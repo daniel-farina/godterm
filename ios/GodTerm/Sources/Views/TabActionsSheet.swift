@@ -42,6 +42,7 @@ struct TabActionsSheet: View {
                         .padding(16)
                         .padding(.bottom, 12)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                     .background(GodTermTheme.bg.ignoresSafeArea())
                     .alert("Rename Tab", isPresented: $showRenameAlert) {
                         TextField("Tab name", text: $renameDraft)
@@ -638,7 +639,10 @@ struct DuplicateTabSheet: View {
                     duplicatePrimaryButton
                 }
                 .padding(16)
+                .contentShape(Rectangle())
+                .onTapGesture { dismissKeyboard() }
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(GodTermTheme.bg.ignoresSafeArea())
             .navigationTitle("Duplicate Session")
             .navigationBarTitleDisplayMode(.inline)
@@ -941,6 +945,7 @@ struct MoveTabSheet: View {
                 }
                 .padding(16)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(GodTermTheme.bg.ignoresSafeArea())
             .navigationTitle("Move to Account")
             .navigationBarTitleDisplayMode(.inline)

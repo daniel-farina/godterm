@@ -609,6 +609,404 @@ struct ToolCallItem: Identifiable, Equatable {
     }
 }
 
+struct GodTermChatImage: Identifiable, Equatable, Hashable {
+    let id: String
+    let path: String
+    let url: String
+    let filename: String
+    let sender: String // "user" | "agent"
+    let timestamp: String?
+    let caption: String?
+    let sizeBytes: Int64
+
+    init(
+        id: String? = nil,
+        path: String,
+        url: String? = nil,
+        filename: String? = nil,
+        sender: String,
+        timestamp: String? = nil,
+        caption: String? = nil,
+        sizeBytes: Int64 = 0
+    ) {
+        let normalizedSender = sender.lowercased() == "user" ? "user" : "agent"
+        self.path = path
+        self.url = (url?.isEmpty == false) ? url! : Self.apiURL(forPath: path)
+        self.filename = (filename?.isEmpty == false) ? filename! : Self.extractFilename(from: path)
+        self.sender = normalizedSender
+        self.timestamp = timestamp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? timestamp : nil
+        self.caption = caption?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? caption : nil
+        self.sizeBytes = sizeBytes
+        self.id = id ?? "\(normalizedSender):\(path)"
+    }
+
+    var isUser: Bool { sender == "user" }
+    var isAgent: Bool { sender != "user" }
+
+    var senderDisplayLabel: String {
+        isUser ? "You" : "Agent"
+    }
+
+    var formattedTimestamp: String? {
+        guard let raw = timestamp, !raw.isEmpty else { return nil }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        guard let date = isoFrac.date(from: raw) ?? iso.date(from: raw) else {
+            return raw
+        }
+        let fmt = DateFormatter()
+        fmt.doesRelativeDateFormatting = true
+        fmt.dateStyle = .short
+        fmt.timeStyle = .short
+        return fmt.string(from: date)
+    }
+
+    var formattedSize: String? {
+        guard sizeBytes > 0 else { return nil }
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: sizeBytes)
+    }
+
+    static func percentEncodeQuery(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_.~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    static func apiURL(forPath path: String) -> String {
+        "/api/chat-image?path=\(percentEncodeQuery(path))"
+    }
+
+    static func extractFilename(from path: String) -> String {
+        let parts = path.split { $0 == "/" || $0 == "\\" }
+        return parts.last.map(String.init) ?? path
+    }
+
+    static func fromPath(
+        _ path: String,
+        sender: String,
+        caption: String? = nil,
+        timestamp: String? = nil,
+        sizeBytes: Int64 = 0
+    ) -> GodTermChatImage {
+        GodTermChatImage(
+            path: path,
+            url: apiURL(forPath: path),
+            filename: extractFilename(from: path),
+            sender: sender,
+            timestamp: timestamp,
+            caption: caption,
+            sizeBytes: sizeBytes
+        )
+    }
+
+    static func parse(_ dict: [String: Any], defaultSender: String = "agent") -> GodTermChatImage? {
+        guard let path = dict["path"] as? String, !path.isEmpty else { return nil }
+        let url = dict["url"] as? String
+        let filename = dict["filename"] as? String
+        let sender = (dict["sender"] as? String) ?? defaultSender
+        let timestamp = dict["timestamp"] as? String
+        let caption = dict["caption"] as? String
+        let sizeBytes = (dict["size_bytes"] as? NSNumber)?.int64Value ?? 0
+        return GodTermChatImage(
+            path: path,
+            url: url,
+            filename: filename,
+            sender: sender,
+            timestamp: timestamp,
+            caption: caption,
+            sizeBytes: sizeBytes
+        )
+    }
+}
+
+enum GodTermImageExtractor {
+    private static let allowedExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+    private static let trailingPunctuation = CharacterSet(charactersIn: ".,)]};:!?\"'`>")
+
+    /// Extract unique local image paths from chat / transcript text, matching `src/chat_images.rs`.
+    static func extractPaths(from text: String) -> [String] {
+        guard !text.isEmpty, containsImageExtension(text) else { return [] }
+
+        var out: [String] = []
+        var seen = Set<String>()
+        let scalars = Array(text.utf8)
+        let n = scalars.count
+        var i = 0
+
+        func sliceString(_ start: Int, _ end: Int) -> String {
+            String(decoding: scalars[start..<end], as: UTF8.self)
+        }
+
+        func pushUnique(_ raw: String) {
+            if let norm = normalizeCandidate(raw), seen.insert(norm).inserted {
+                out.append(norm)
+            }
+        }
+
+        while i < n {
+            // 1. Skip remote http:// / https:// URLs completely
+            if startsWithASCII(scalars, at: i, prefix: "http://") || startsWithASCII(scalars, at: i, prefix: "https://") {
+                while i < n && !isURLStopByte(scalars[i]) {
+                    i += 1
+                }
+                continue
+            }
+
+            // 2. Markdown image or link: ![alt](target) or [label](target)
+            if scalars[i] == UInt8(ascii: "[") || (scalars[i] == UInt8(ascii: "!") && i + 1 < n && scalars[i + 1] == UInt8(ascii: "[")) {
+                let bracketStart = scalars[i] == UInt8(ascii: "!") ? i + 1 : i
+                if let close = findByte(UInt8(ascii: "]"), in: scalars, from: bracketStart + 1),
+                   close + 1 < n,
+                   scalars[close + 1] == UInt8(ascii: "("),
+                   let targetEnd = findByte(UInt8(ascii: ")"), in: scalars, from: close + 2) {
+                    let rawTarget = sliceString(close + 2, targetEnd).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rawTarget.contains("\n") {
+                        let target: String
+                        if rawTarget.hasPrefix("<"), let gt = rawTarget.firstIndex(of: ">") {
+                            target = String(rawTarget[rawTarget.index(after: rawTarget.startIndex)..<gt])
+                        } else if let r = rawTarget.range(of: " \"") {
+                            target = String(rawTarget[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        } else if let r = rawTarget.range(of: " '") {
+                            target = String(rawTarget[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        } else {
+                            target = rawTarget
+                        }
+                        if normalizeCandidate(target) != nil {
+                            pushUnique(target)
+                            i = targetEnd + 1
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // 3. file:// URI
+            if startsWithASCII(scalars, at: i, prefix: "file://") {
+                let start = i
+                i += 7
+                while i < n && !isURLStopByte(scalars[i]) {
+                    i += 1
+                }
+                pushUnique(sliceString(start, i))
+                continue
+            }
+
+            // 4. Quoted / backticked path (allows spaces inside)
+            let b = scalars[i]
+            if b == UInt8(ascii: "\"") || b == UInt8(ascii: "'") || b == UInt8(ascii: "`") {
+                let innerStart = i + 1
+                if innerStart < n && (scalars[innerStart] == UInt8(ascii: "/") || isWinDriveAt(scalars, innerStart)) {
+                    if let innerEnd = findByte(b, in: scalars, from: innerStart) {
+                        let candidate = sliceString(innerStart, innerEnd)
+                        if !candidate.contains("\n"), normalizeCandidate(candidate) != nil {
+                            pushUnique(candidate)
+                            i = innerEnd + 1
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // 5. Bare absolute POSIX path (/.../img.ext)
+            if b == UInt8(ascii: "/") && isValidBoundaryBefore(scalars, i) {
+                if i + 1 < n && scalars[i + 1] == UInt8(ascii: "/") {
+                    // Skip protocol-relative URLs like //cdn.example.com/a.png
+                    while i < n && !isASCIIWhitespace(scalars[i]) {
+                        i += 1
+                    }
+                    continue
+                }
+                let start = i
+                i += 1
+                while i < n {
+                    if scalars[i] == UInt8(ascii: "\\") && i + 1 < n && scalars[i + 1] == UInt8(ascii: " ") {
+                        i += 2
+                        continue
+                    }
+                    if isPathStopByte(scalars[i]) {
+                        break
+                    }
+                    i += 1
+                }
+                pushUnique(sliceString(start, i))
+                continue
+            }
+
+            // 6. Bare Windows path (C:\...\img.ext or C:/...\img.ext)
+            if isWinDriveAt(scalars, i) && isValidBoundaryBefore(scalars, i) {
+                let start = i
+                i += 3
+                while i < n && !isPathStopByte(scalars[i]) {
+                    i += 1
+                }
+                pushUnique(sliceString(start, i))
+                continue
+            }
+
+            i += 1
+        }
+
+        return out
+    }
+
+    private static func containsImageExtension(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        for ext in allowedExtensions {
+            if lower.contains(".\(ext)") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasAllowedExtension(_ path: String) -> Bool {
+        guard let dot = path.lastIndex(of: ".") else { return false }
+        let ext = path[path.index(after: dot)...].lowercased()
+        return allowedExtensions.contains(ext)
+    }
+
+    private static func trimTrailingPunct(_ s: String) -> String {
+        var result = s
+        while let last = result.unicodeScalars.last, trailingPunctuation.contains(last) {
+            result.unicodeScalars.removeLast()
+        }
+        return result
+    }
+
+    private static func normalizeFileURI(_ raw: String) -> String? {
+        let lower = raw.lowercased()
+        let rest: String
+        if lower.hasPrefix("file://localhost/") {
+            rest = "/" + String(raw.dropFirst("file://localhost/".count))
+        } else if lower.hasPrefix("file://") {
+            rest = String(raw.dropFirst("file://".count))
+        } else {
+            return nil
+        }
+        let decoded = rest.removingPercentEncoding ?? rest
+        let bytes = Array(decoded.utf8)
+        if bytes.count >= 4,
+           bytes[0] == UInt8(ascii: "/"),
+           isASCIIAlpha(bytes[1]),
+           bytes[2] == UInt8(ascii: ":"),
+           (bytes[3] == UInt8(ascii: "/") || bytes[3] == UInt8(ascii: "\\")) {
+            return String(decoded.dropFirst())
+        }
+        return decoded
+    }
+
+    private static func normalizeCandidate(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let low = s.lowercased()
+        if low.hasPrefix("http://")
+            || low.hasPrefix("https://")
+            || low.hasPrefix("data:")
+            || low.hasPrefix("mailto:")
+            || low.hasPrefix("ftp://")
+            || s.hasPrefix("//") {
+            return nil
+        }
+
+        let cleaned: String
+        if low.hasPrefix("file://") {
+            guard let uriPath = normalizeFileURI(trimTrailingPunct(s)) else { return nil }
+            cleaned = uriPath
+        } else {
+            let trimmedQuotes = s.trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'`"))
+            cleaned = trimTrailingPunct(trimmedQuotes)
+        }
+
+        let unescaped = cleaned.contains("\\ ") ? cleaned.replacingOccurrences(of: "\\ ", with: " ") : cleaned
+        guard !unescaped.isEmpty, !unescaped.contains("\0") else { return nil }
+
+        let isPosix = unescaped.hasPrefix("/") && !unescaped.hasPrefix("//")
+        let bytes = Array(unescaped.utf8)
+        let isWin = bytes.count >= 4
+            && isASCIIAlpha(bytes[0])
+            && bytes[1] == UInt8(ascii: ":")
+            && (bytes[2] == UInt8(ascii: "\\") || bytes[2] == UInt8(ascii: "/"))
+        guard isPosix || isWin else { return nil }
+        guard hasAllowedExtension(unescaped) else { return nil }
+        return unescaped
+    }
+
+    private static func startsWithASCII(_ bytes: [UInt8], at idx: Int, prefix: String) -> Bool {
+        let pBytes = Array(prefix.utf8)
+        guard idx + pBytes.count <= bytes.count else { return false }
+        for k in 0..<pBytes.count {
+            let a = bytes[idx + k]
+            let lowerA = (a >= 65 && a <= 90) ? (a + 32) : a
+            if lowerA != pBytes[k] { return false }
+        }
+        return true
+    }
+
+    private static func findByte(_ target: UInt8, in bytes: [UInt8], from start: Int) -> Int? {
+        var idx = start
+        while idx < bytes.count {
+            if bytes[idx] == target { return idx }
+            idx += 1
+        }
+        return nil
+    }
+
+    private static func isASCIIAlpha(_ b: UInt8) -> Bool {
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    }
+
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 32 || b == 9 || b == 10 || b == 13
+    }
+
+    private static func isWinDriveAt(_ bytes: [UInt8], _ i: Int) -> Bool {
+        i + 2 < bytes.count
+            && isASCIIAlpha(bytes[i])
+            && bytes[i + 1] == UInt8(ascii: ":")
+            && (bytes[i + 2] == UInt8(ascii: "\\") || bytes[i + 2] == UInt8(ascii: "/"))
+    }
+
+    private static func isValidBoundaryBefore(_ bytes: [UInt8], _ i: Int) -> Bool {
+        if i == 0 { return true }
+        switch bytes[i - 1] {
+        case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"),
+             UInt8(ascii: "("), UInt8(ascii: "["), UInt8(ascii: "{"), UInt8(ascii: "<"),
+             UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`"), UInt8(ascii: "="),
+             UInt8(ascii: ":"), UInt8(ascii: ","), UInt8(ascii: ";"):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isURLStopByte(_ b: UInt8) -> Bool {
+        switch b {
+        case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"),
+             UInt8(ascii: ")"), UInt8(ascii: "]"), UInt8(ascii: ">"),
+             UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`"):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isPathStopByte(_ b: UInt8) -> Bool {
+        switch b {
+        case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"),
+             UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`"),
+             UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "|"):
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 struct TranscriptTurn: Identifiable, Equatable {
     let id: String
     let user: String
@@ -616,6 +1014,8 @@ struct TranscriptTurn: Identifiable, Equatable {
     let thinking: String
     let tools: [String]
     let toolCalls: [ToolCallItem]
+    let userImages: [GodTermChatImage]
+    let assistantImages: [GodTermChatImage]
 
     init(
         id: String,
@@ -623,7 +1023,9 @@ struct TranscriptTurn: Identifiable, Equatable {
         assistant: String,
         thinking: String = "",
         tools: [String] = [],
-        toolCalls: [ToolCallItem] = []
+        toolCalls: [ToolCallItem] = [],
+        userImages: [GodTermChatImage] = [],
+        assistantImages: [GodTermChatImage] = []
     ) {
         self.id = id
         self.user = user
@@ -631,6 +1033,22 @@ struct TranscriptTurn: Identifiable, Equatable {
         self.thinking = thinking
         self.tools = tools
         self.toolCalls = toolCalls
+        self.userImages = userImages
+        self.assistantImages = assistantImages
+    }
+
+    var resolvedUserImages: [GodTermChatImage] {
+        if !userImages.isEmpty { return userImages }
+        return GodTermImageExtractor.extractPaths(from: user).map {
+            GodTermChatImage.fromPath($0, sender: "user")
+        }
+    }
+
+    var resolvedAssistantImages: [GodTermChatImage] {
+        if !assistantImages.isEmpty { return assistantImages }
+        return GodTermImageExtractor.extractPaths(from: assistant).map {
+            GodTermChatImage.fromPath($0, sender: "agent")
+        }
     }
 }
 
@@ -838,6 +1256,135 @@ struct Qwen4OptionsStatus: Equatable {
         restartNeeded: false,
         liveActivity: .demoPrefill
     )
+}
+
+struct GodTermAgentStatus: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let sub: String
+    let installed: Bool
+    let how: String?
+
+    static func parse(_ dict: [String: Any]) -> GodTermAgentStatus? {
+        guard let id = dict["id"] as? String, !id.isEmpty else { return nil }
+        return GodTermAgentStatus(
+            id: id.lowercased(),
+            name: dict["name"] as? String ?? GodTermTheme.harnessDisplayName(id),
+            sub: dict["sub"] as? String ?? "",
+            installed: dict["installed"] as? Bool ?? true,
+            how: (dict["how"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        )
+    }
+}
+
+struct GodTermProviderInfo: Identifiable, Equatable, Hashable {
+    let id: String          // "claude" | "qwen" | "grok" | "antigravity" | "cursor" | "codex" | "opencode"
+    let displayName: String // "Claude Code", "Qwen4 Local", ...
+    let blurb: String
+    let isLocal: Bool
+
+    static let allProviders: [GodTermProviderInfo] = [
+        GodTermProviderInfo(id: "claude", displayName: "Claude Code", blurb: "Anthropic subscription login", isLocal: false),
+        GodTermProviderInfo(id: "qwen", displayName: "Qwen4 Local", blurb: "Local Apple Silicon MLX (Claude / OpenCode / Qwen Code)", isLocal: true),
+        GodTermProviderInfo(id: "grok", displayName: "Grok Build", blurb: "xAI Grok Build login", isLocal: false),
+        GodTermProviderInfo(id: "antigravity", displayName: "Antigravity", blurb: "Google login for each account", isLocal: false),
+        GodTermProviderInfo(id: "cursor", displayName: "Cursor CLI", blurb: "Cursor login for each account", isLocal: false),
+        GodTermProviderInfo(id: "codex", displayName: "Codex CLI", blurb: "OpenAI login for each account", isLocal: false),
+        GodTermProviderInfo(id: "opencode", displayName: "OpenCode", blurb: "Shared login on host machine", isLocal: false),
+    ]
+
+    static let swatchNames: [String] = [
+        "sage", "sand", "slate", "clay", "mauve", "stone", "moss", "teal", "rose", "dusk",
+    ]
+
+    static func info(for harness: String) -> GodTermProviderInfo {
+        let key = canonicalHarnessId(harness)
+        return allProviders.first(where: { $0.id == key })
+            ?? GodTermProviderInfo(id: key, displayName: GodTermTheme.harnessDisplayName(key), blurb: "CLI agent", isLocal: false)
+    }
+
+    static func canonicalHarnessId(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "qwen4", "qwen-claude": return "qwen"
+        case "openai": return "codex"
+        case "gemini": return "antigravity"
+        default: return lower
+        }
+    }
+
+    static func sortedProviders(
+        accounts: [GodTermAccount],
+        agentStatuses: [GodTermAgentStatus] = [],
+        qwenRunning: Bool = false
+    ) -> [GodTermProviderEntry] {
+        let statusById = Dictionary(uniqueKeysWithValues: agentStatuses.map { ($0.id.lowercased(), $0) })
+        let entries: [GodTermProviderEntry] = allProviders.map { provider in
+            let matching = accounts.filter { canonicalHarnessId($0.harness) == provider.id }
+            let status = statusById[provider.id]
+            let installed = status?.installed ?? true
+            let installHint = status?.how
+            let hasUsable = matching.contains(where: \.isUsable) || (provider.id == "qwen" && qwenRunning && !matching.isEmpty)
+            return GodTermProviderEntry(
+                info: provider,
+                accounts: matching,
+                installed: installed,
+                installHint: installHint,
+                isActive: hasUsable
+            )
+        }
+
+        // Active / logged-in providers FIRST (in canonical order),
+        // then logged-out / unconfigured providers LAST (in canonical order).
+        let active = entries.filter(\.isActive)
+        let inactive = entries.filter { !$0.isActive }
+        return active + inactive
+    }
+}
+
+struct GodTermProviderEntry: Identifiable, Equatable {
+    var id: String { info.id }
+    let info: GodTermProviderInfo
+    let accounts: [GodTermAccount]
+    let installed: Bool
+    let installHint: String?
+    let isActive: Bool
+
+    var isGreyedOut: Bool { !isActive }
+    var hasAnyAccount: Bool { !accounts.isEmpty }
+    var firstLoggedOutAccount: GodTermAccount? { accounts.first(where: { !$0.isUsable }) }
+    var usableAccounts: [GodTermAccount] { accounts.filter(\.isUsable) }
+
+    var ctaTitle: String {
+        if info.isLocal {
+            return isActive ? "Options" : "Set up"
+        }
+        if firstLoggedOutAccount != nil {
+            return "Sign in"
+        }
+        if isActive {
+            return "Add account"
+        }
+        return "Sign in"
+    }
+
+    var statusSubtitle: String {
+        if isActive {
+            let count = usableAccounts.count
+            if count > 1 { return "\(count) accounts connected" }
+            if let primary = usableAccounts.first {
+                return primary.displayTitle
+            }
+            return "Connected"
+        }
+        if !installed {
+            return "CLI not installed on host"
+        }
+        if let loggedOut = firstLoggedOutAccount {
+            return loggedOut.loginState == "expired" ? "Session expired — sign in" : "Signed out — tap to sign in"
+        }
+        return "Not added yet · \(info.blurb)"
+    }
 }
 
 struct HarnessModelOption: Identifiable, Equatable {
@@ -1218,6 +1765,26 @@ struct LoopedDepthConfig {
                     ToolCallItem(id: "tc-1", name: "Read", detail: "src/scene.ts"),
                     ToolCallItem(id: "tc-2", name: "Edit", detail: "src/waterShader.glsl"),
                     ToolCallItem(id: "tc-3", name: "Bash", detail: "npm run build && npm test"),
+                ],
+                userImages: [
+                    GodTermChatImage(
+                        path: "/Users/dan/.godterm/assistant/images/island-reference-sunset.jpg",
+                        filename: "island-reference-sunset.jpg",
+                        sender: "user",
+                        timestamp: "2026-12-07T06:15:00Z",
+                        caption: "Target warm sunset rim-lighting reference",
+                        sizeBytes: 284_100
+                    )
+                ],
+                assistantImages: [
+                    GodTermChatImage(
+                        path: "/Users/dan/code/local-ai/renders/island-volumetric-t2.png",
+                        filename: "island-volumetric-t2.png",
+                        sender: "agent",
+                        timestamp: "2026-12-07T06:18:30Z",
+                        caption: "Updated coastal water shader + volumetric fog pass (Looped-Qwen4 T=2)",
+                        sizeBytes: 612_400
+                    )
                 ]
             )
         ],
@@ -1303,6 +1870,43 @@ export const hudUniforms = {
                 GitCommitItem(id: "c2", hash: "7b2e801", subject: "Refactor ledger credit transaction helpers", author: "You", when: "2h ago", unpushed: false),
             ]
         )
+    }
+
+    static func demoTabImages(for tabId: String) -> [GodTermChatImage] {
+        [
+            GodTermChatImage(
+                path: "/Users/dan/.godterm/assistant/images/20261207-012711-wireframe.jpg",
+                filename: "20261207-012711-wireframe.jpg",
+                sender: "user",
+                timestamp: "2026-12-07T05:42:10Z",
+                caption: "Earlier layout mockup shared before buffer trimmed",
+                sizeBytes: 198_420
+            ),
+            GodTermChatImage(
+                path: "/Users/dan/code/local-ai/renders/latency-benchmark-chart.png",
+                filename: "latency-benchmark-chart.png",
+                sender: "agent",
+                timestamp: "2026-12-07T05:55:04Z",
+                caption: "Decode throughput & prefix cache hit rate benchmark",
+                sizeBytes: 342_880
+            ),
+            GodTermChatImage(
+                path: "/Users/dan/.godterm/assistant/images/island-reference-sunset.jpg",
+                filename: "island-reference-sunset.jpg",
+                sender: "user",
+                timestamp: "2026-12-07T06:15:00Z",
+                caption: "Target warm sunset rim-lighting reference",
+                sizeBytes: 284_100
+            ),
+            GodTermChatImage(
+                path: "/Users/dan/code/local-ai/renders/island-volumetric-t2.png",
+                filename: "island-volumetric-t2.png",
+                sender: "agent",
+                timestamp: "2026-12-07T06:18:30Z",
+                caption: "Updated coastal water shader + volumetric fog pass (Looped-Qwen4 T=2)",
+                sizeBytes: 612_400
+            ),
+        ]
     }
 }
 

@@ -56,7 +56,10 @@ struct LocalModelsSheet: View {
                     }
                 }
                 .padding(16)
+                .contentShape(Rectangle())
+                .onTapGesture { dismissKeyboard() }
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(GodTermTheme.bg.ignoresSafeArea())
             .navigationTitle("Local Model Manager")
             .navigationBarTitleDisplayMode(.inline)

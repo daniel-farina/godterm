@@ -8,8 +8,26 @@ struct SettingsView: View {
     @AppStorage("godterm.autoReconnect") private var autoReconnect = true
     @State private var showQwenSheet = false
     @State private var reloginAccountNumber: Int? = nil
+    @State private var addingProvider: GodTermProviderInfo? = nil
     @State private var editingAccount: GodTermAccount? = nil
     @State private var nicknameDraft: String = ""
+
+    private var sortedAccounts: [GodTermAccount] {
+        let active = client.accounts.filter(\.isUsable)
+        let inactive = client.accounts.filter { !$0.isUsable }
+        return active + inactive
+    }
+
+    private func handleProviderTap(_ entry: GodTermProviderEntry) {
+        Haptics.light()
+        if entry.info.isLocal {
+            showQwenSheet = true
+        } else if let loggedOut = entry.firstLoggedOutAccount, !entry.isActive {
+            reloginAccountNumber = loggedOut.accountNumber
+        } else {
+            addingProvider = entry.info
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -64,18 +82,20 @@ struct SettingsView: View {
                     }
                 }
 
-                if !client.accounts.isEmpty {
+                if !sortedAccounts.isEmpty {
                     Section("Connected Accounts & Quotas") {
-                        ForEach(client.accounts) { acc in
+                        ForEach(sortedAccounts) { acc in
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 10) {
                                     HarnessBadgeView(harness: acc.harness, boxSize: 28, cornerRadius: 8)
+                                        .saturation(acc.isUsable ? 1.0 : 0.2)
+                                        .opacity(acc.isUsable ? 1.0 : 0.65)
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
                                             Text(acc.displayTitle)
                                                 .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(GodTermTheme.fg)
+                                                .foregroundStyle(acc.isUsable ? GodTermTheme.fg : GodTermTheme.dim)
                                                 .lineLimit(1)
                                             if acc.isAuthExpired {
                                                 Text("Sign in needed")
@@ -89,7 +109,7 @@ struct SettingsView: View {
                                         HStack(spacing: 6) {
                                             Text(GodTermTheme.harnessDisplayName(acc.harness))
                                                 .font(.caption2.weight(.medium))
-                                                .foregroundStyle(GodTermTheme.harnessColor(acc.harness))
+                                                .foregroundStyle(acc.isUsable ? GodTermTheme.harnessColor(acc.harness) : GodTermTheme.faint)
                                             if let sub = acc.displaySubtitle {
                                                 Text("· \(sub)")
                                                     .font(.caption2)
@@ -166,6 +186,74 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    ForEach(client.sortedProviders) { entry in
+                        Button {
+                            handleProviderTap(entry)
+                        } label: {
+                            HStack(spacing: 10) {
+                                HarnessBadgeView(harness: entry.info.id, boxSize: 30, cornerRadius: 8)
+                                    .saturation(entry.isGreyedOut ? 0.15 : 1.0)
+                                    .opacity(entry.isGreyedOut ? 0.55 : 1.0)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.info.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(entry.isGreyedOut ? GodTermTheme.dim : GodTermTheme.fg)
+                                            .lineLimit(1)
+                                        if entry.isActive {
+                                            Text("Connected")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(GodTermTheme.sage)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(GodTermTheme.sage.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    Text(entry.statusSubtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(entry.isGreyedOut ? GodTermTheme.faint : GodTermTheme.dim)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 6)
+
+                                Text(entry.isGreyedOut ? (entry.hasAnyAccount ? "Sign in" : "Add & Sign In") : (entry.info.isLocal ? "Options" : "+ Add"))
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(
+                                        entry.isGreyedOut
+                                            ? (entry.hasAnyAccount ? Color.black : GodTermTheme.fg)
+                                            : GodTermTheme.sage
+                                    )
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        entry.isGreyedOut
+                                            ? (entry.hasAnyAccount ? GodTermTheme.sand : GodTermTheme.surfaceElevated)
+                                            : GodTermTheme.sage.opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(
+                                            entry.isGreyedOut && !entry.hasAnyAccount ? GodTermTheme.border : Color.clear,
+                                            lineWidth: 1
+                                        )
+                                    )
+                            }
+                            .padding(.vertical, 2)
+                            .opacity(entry.isGreyedOut ? 0.72 : 1.0)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("settingsProviderRow_\(entry.info.id)")
+                    }
+                } header: {
+                    Text("All Providers (\(client.sortedProviders.count))")
+                } footer: {
+                    Text("Connected providers appear first. Tap any greyed-out provider to add an account and sign in from iOS.")
+                }
+
                 Section("Local MLX / oMLX") {
                     Button {
                         Haptics.light()
@@ -230,11 +318,18 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(GodTermTheme.bg.ignoresSafeArea())
             .navigationTitle("Settings")
             .sheet(isPresented: $showQwenSheet) {
                 Qwen4OptionsSheet()
+            }
+            .sheet(item: $addingProvider) { provider in
+                AddProviderAccountSheet(
+                    provider: provider,
+                    agentStatus: client.agentStatuses.first(where: { $0.id == provider.id })
+                )
             }
             .sheet(isPresented: Binding(
                 get: { reloginAccountNumber != nil },

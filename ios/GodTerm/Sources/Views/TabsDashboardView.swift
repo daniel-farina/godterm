@@ -18,6 +18,9 @@ struct TabsDashboardView: View {
 
     @State private var showNewTabSheet = false
     @State private var showSessionsSheet = false
+    @State private var showQwenSheet = false
+    @State private var addingProvider: GodTermProviderInfo? = nil
+    @State private var reloginAccountNumber: Int? = nil
     @State private var newTabPresetDir: String? = nil
     @State private var actionSheetTab: GodTermTab? = nil
     @State private var reloginTab: GodTermTab? = nil
@@ -31,33 +34,38 @@ struct TabsDashboardView: View {
     @State private var forceArchiveReason: String = ""
 
     private var harnessRingItems: [HarnessFilterRingBar.HarnessRingItem] {
-        var order: [String] = []
-        var accountsByH: [String: [GodTermAccount]] = [:]
         var tabsByH: [String: [GodTermTab]] = [:]
-
-        for acc in client.accounts {
-            let k = acc.harness.lowercased()
-            if !order.contains(k) { order.append(k) }
-            accountsByH[k, default: []].append(acc)
-        }
         for tab in client.tabs {
-            let k = tab.harness.lowercased()
-            if !order.contains(k) { order.append(k) }
+            let k = GodTermProviderInfo.canonicalHarnessId(tab.harness)
             tabsByH[k, default: []].append(tab)
         }
 
-        return order.map { k in
-            let accts = accountsByH[k] ?? []
+        return client.sortedProviders.map { entry in
+            let k = entry.info.id
             let tabs = tabsByH[k] ?? []
-            let bestLeft = accts.compactMap(\.bestLeftPct).max()
+            let bestLeft = entry.accounts.compactMap(\.bestLeftPct).max()
+            let hasLivePresence = entry.isActive || !tabs.isEmpty
             return HarnessFilterRingBar.HarnessRingItem(
                 id: k,
                 harness: k,
                 tabCount: tabs.count,
                 bestLeftPct: bestLeft,
                 isWorking: tabs.contains(where: \.isWorking),
-                needsAttention: tabs.contains(where: \.needsAttention)
+                needsAttention: tabs.contains(where: \.needsAttention),
+                isInactive: !hasLivePresence
             )
+        }
+    }
+
+    private func handleInactiveProviderTap(_ harnessId: String) {
+        let canonical = GodTermProviderInfo.canonicalHarnessId(harnessId)
+        guard let entry = client.sortedProviders.first(where: { $0.info.id == canonical }) else { return }
+        if entry.info.isLocal {
+            showQwenSheet = true
+        } else if let loggedOut = entry.firstLoggedOutAccount {
+            reloginAccountNumber = loggedOut.accountNumber
+        } else {
+            addingProvider = entry.info
         }
     }
 
@@ -261,6 +269,23 @@ struct TabsDashboardView: View {
                 }
             )
         }
+        .sheet(item: $addingProvider) { provider in
+            AddProviderAccountSheet(
+                provider: provider,
+                agentStatus: client.agentStatuses.first(where: { $0.id == provider.id })
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { reloginAccountNumber != nil },
+            set: { if !$0 { reloginAccountNumber = nil } }
+        )) {
+            if let accNum = reloginAccountNumber {
+                ReloginAccountSheet(accountNumber: accNum)
+            }
+        }
+        .sheet(isPresented: $showQwenSheet) {
+            Qwen4OptionsSheet()
+        }
         .sheet(item: $duplicatingTab) { tab in
             DuplicateTabSheet(tab: tab) { openedId in
                 if let openedId, !openedId.isEmpty {
@@ -371,7 +396,10 @@ struct TabsDashboardView: View {
                         items: harnessRingItems,
                         totalTabs: client.tabs.count,
                         anyNeedsAttention: client.tabs.contains(where: \.needsAttention),
-                        selectedHarness: $selectedHarness
+                        selectedHarness: $selectedHarness,
+                        onTapInactive: { harness in
+                            handleInactiveProviderTap(harness)
+                        }
                     )
                 }
 
@@ -489,6 +517,7 @@ struct TabsDashboardView: View {
             .padding(.top, 8)
             .padding(.bottom, 28)
         }
+        .scrollDismissesKeyboard(.interactively)
         .background(GodTermTheme.bg.ignoresSafeArea())
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -521,6 +550,26 @@ struct TabsDashboardView: View {
                             ForEach(TabSort.allCases) { s in
                                 Text(s.rawValue).tag(s)
                             }
+                        }
+                    }
+                    Section("Accounts & Providers") {
+                        Menu {
+                            ForEach(client.sortedProviders) { entry in
+                                Button {
+                                    if entry.info.isLocal {
+                                        showQwenSheet = true
+                                    } else {
+                                        addingProvider = entry.info
+                                    }
+                                } label: {
+                                    Label(
+                                        entry.isActive ? "\(entry.info.displayName) (Add another)" : "\(entry.info.displayName) (Sign in)",
+                                        systemImage: entry.isActive ? "checkmark.circle" : "plus.circle"
+                                    )
+                                }
+                            }
+                        } label: {
+                            Label("Add Account / Provider…", systemImage: "person.badge.plus")
                         }
                     }
                 } label: {

@@ -7,6 +7,23 @@ copies the section for a tag into the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-07
+
+Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64), Windows (x64), and iOS (TestFlight Build 13).
+
+### Added
+- **Local Model Manager & Hugging Face Hub Search (macOS, Linux, Windows, iOS)**: switch active local models from a dropdown in **Qwen4 Options**, browse platform-aware curated catalogs (MLX on Apple Silicon; GGUF/vLLM on Linux & Windows), search Hugging Face Hub live ranked by trending/downloads/likes with RAM-fit badges and 1-click download/delete, configure an optional private (`0600`) Hugging Face Read Token with direct `Create Read Token` link, and track per-model usage history & reliability scorecards (success %, OOM aborts, tok/s, cache hits).
+- **Cross-OS Clickable CLI Terminal Links**: plain click on any plain URL or OSC-8 hyperlink in the agent terminal or shell drawer opens a confirmation popover (`Open` / `Copy URL` / `Cancel`); `⌘+Click` (macOS) or `Ctrl+Click` (Linux/Windows) opens immediately in the OS default browser via a validated, non-shell `open_url` backend (plus native `WKWebView` bridge on macOS).
+- **Compact Tab Menu & Reliable Same-Account Duplicate / Fork**: streamlined the ~25-row tab menu into a compact 13-row menu with a 4-action quick bar and submenus (`Appearance`, `Move / Copy`, `Reload / Reopen`, `Browser & Route`, `Open & Copy`), added cross-OS `open_folder` / `open_desktop`, and fixed same-account & cross-account duplication with a custom session name prompt, independent UUID session cloning, and automatic focus on the new tab.
+- **Session-Expiry Detection & 1-Click Re-login (Desktop & iOS)**: detects expired/logged-out CLI sessions (`Login reached its time limit · Please run /login`, expired OAuth tokens, etc.) and shows an actionable **Re-login** banner & sidebar/card badges with guided OAuth flow and `/login` fallback.
+- **Email-First Account Identifiers (Desktop & iOS)**: displays account email directly as the primary identifier when no custom nickname is set, making account nicknames optional while preserving screen-sharing privacy mode (`Hide emails`).
+- **Chat Image Previews & Full-Session History Gallery (Desktop & iOS)**: renders inline thumbnail previews for user- and agent-shared images inside chat bubbles via an authenticated, root-validated `/api/chat-image` endpoint, plus a full-screen lightbox & session gallery (`tab_images`) with **`All` | `User` | `Agent`** filter toggle, zoom, and filmstrip navigation.
+- **iOS Full Parity (Build 13)**: brings `TabActionsSheet` (Duplicate with name & same/other account picker, Move, Pin/Unpin, Reload/Reopen, Send Esc/Ctrl-C, Copy Path/Session ID), **all 7 providers** displayed (logged-out/unconfigured sorted last & greyed out with in-app **Add Account & Sign-In**), inline image previews & gallery, session-expiry re-login, and tap-away / interactive scroll keyboard dismissal.
+
+### Fixed
+- **Cross-OS Qwen4 readiness**: propagated active selected model (`QWEN4_MODEL`) and optional `HF_TOKEN` to Linux/Windows launcher scripts, added `.gguf` local model detection and `ollama` fallback, silenced Windows console windows (`CREATE_NO_WINDOW`) with file logging, and fixed Windows `-Dwarnings` compilation.
+- **Same-account duplicate & `reopen_tab` edge cases**: fixed single-tab overwrite in `move_tab_now`, allowed `Conflict::NewId` same-directory session cloning in `session_ops::copy_session`, and made `reopen_tab` focus already-running tabs cleanly.
+
 ## [0.5.9] - 2026-12-06
 
 Platforms: macOS (Apple silicon and Intel, universal), Linux (x86_64 and aarch64) and Windows (x64; built on GitHub Actions). The Windows installer and zip are not code signed, so SmartScreen will warn: click More info, then Run anyway.

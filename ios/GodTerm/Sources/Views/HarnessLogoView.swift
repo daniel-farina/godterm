@@ -103,12 +103,14 @@ struct HarnessFilterRingBar: View {
         let bestLeftPct: Int?
         let isWorking: Bool
         let needsAttention: Bool
+        var isInactive: Bool = false
     }
 
     let items: [HarnessRingItem]
     let totalTabs: Int
     let anyNeedsAttention: Bool
     @Binding var selectedHarness: String?
+    var onTapInactive: ((String) -> Void)? = nil
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -165,17 +167,22 @@ struct HarnessFilterRingBar: View {
     }
 
     private func harnessRingButton(_ item: HarnessRingItem) -> some View {
-        let active = selectedHarness == item.harness
-        let dimmed = selectedHarness != nil && !active
+        let active = selectedHarness == item.harness && !item.isInactive
+        let dimmed = (selectedHarness != nil && !active) || item.isInactive
         let brand = GodTermTheme.harnessColor(item.harness)
         let pct = Double(max(0, min(100, item.bestLeftPct ?? 100))) / 100.0
         let arcColor: Color = {
+            if item.isInactive { return GodTermTheme.border }
             if let left = item.bestLeftPct, left <= 15 { return GodTermTheme.coral }
             return brand
         }()
 
         return Button {
             Haptics.light()
+            if item.isInactive {
+                onTapInactive?(item.harness)
+                return
+            }
             withAnimation(.easeInOut(duration: 0.16)) {
                 if selectedHarness == item.harness {
                     selectedHarness = nil
@@ -187,27 +194,39 @@ struct HarnessFilterRingBar: View {
             VStack(spacing: 4) {
                 ZStack(alignment: .topTrailing) {
                     ZStack {
-                        Circle()
-                            .stroke(brand.opacity(0.18), lineWidth: 2.5)
-                            .frame(width: 42, height: 42)
+                        if item.isInactive {
+                            Circle()
+                                .stroke(GodTermTheme.border, style: StrokeStyle(lineWidth: 1.5, dash: [3.5, 3]))
+                                .frame(width: 42, height: 42)
+                        } else {
+                            Circle()
+                                .stroke(brand.opacity(0.18), lineWidth: 2.5)
+                                .frame(width: 42, height: 42)
 
-                        Circle()
-                            .trim(from: 0, to: pct)
-                            .stroke(
-                                arcColor,
-                                style: StrokeStyle(lineWidth: active ? 3.0 : 2.4, lineCap: .round)
-                            )
-                            .rotationEffect(.degrees(-90))
-                            .frame(width: 42, height: 42)
+                            Circle()
+                                .trim(from: 0, to: pct)
+                                .stroke(
+                                    arcColor,
+                                    style: StrokeStyle(lineWidth: active ? 3.0 : 2.4, lineCap: .round)
+                                )
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 42, height: 42)
+                        }
 
                         Circle()
                             .fill(active ? brand.opacity(0.22) : GodTermTheme.surface)
                             .frame(width: 35, height: 35)
 
                         HarnessLogoView(harness: item.harness, size: 17)
+                            .saturation(item.isInactive ? 0.12 : 1.0)
                     }
 
-                    if item.needsAttention {
+                    if item.isInactive {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(GodTermTheme.dim, GodTermTheme.bg)
+                            .offset(x: 2, y: -2)
+                    } else if item.needsAttention {
                         Circle()
                             .fill(GodTermTheme.sand)
                             .frame(width: 9, height: 9)
@@ -225,14 +244,19 @@ struct HarnessFilterRingBar: View {
                 HStack(spacing: 2) {
                     Text(GodTermTheme.harnessDisplayName(item.harness))
                         .font(.system(size: 10, weight: active ? .bold : .medium))
-                        .foregroundStyle(active ? GodTermTheme.fg : GodTermTheme.dim)
+                        .foregroundStyle(item.isInactive ? GodTermTheme.faint : (active ? GodTermTheme.fg : GodTermTheme.dim))
                         .lineLimit(1)
                 }
             }
-            .opacity(dimmed ? 0.48 : 1.0)
+            .opacity(item.isInactive ? 0.56 : (dimmed ? 0.48 : 1.0))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(GodTermTheme.harnessDisplayName(item.harness)), \(item.tabCount) tabs")
+        .accessibilityLabel(
+            item.isInactive
+                ? "\(GodTermTheme.harnessDisplayName(item.harness)), not signed in, tap to add or sign in"
+                : "\(GodTermTheme.harnessDisplayName(item.harness)), \(item.tabCount) tabs"
+        )
+        .accessibilityIdentifier("harnessRing_\(item.harness)")
     }
 }
 

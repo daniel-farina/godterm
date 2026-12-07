@@ -73,6 +73,28 @@ enum GodTermTheme {
         if leftPct <= 35 { return sand }
         return sage
     }
+
+    /// Account accent swatch colors matching `src/theme.rs` `SWATCHES`
+    static func swatchColor(_ name: String) -> Color {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "sage", "green": return sage
+        case "sand", "yellow": return sand
+        case "slate", "blue": return slate
+        case "clay", "red": return coral
+        case "mauve", "purple": return mauve
+        case "stone", "gray", "grey": return Color(red: 0.620, green: 0.635, blue: 0.675)
+        case "moss": return Color(red: 143.0 / 255.0, green: 154.0 / 255.0, blue: 106.0 / 255.0)
+        case "teal": return Color(red: 122.0 / 255.0, green: 156.0 / 255.0, blue: 152.0 / 255.0)
+        case "rose": return Color(red: 180.0 / 255.0, green: 140.0 / 255.0, blue: 146.0 / 255.0)
+        case "dusk": return Color(red: 138.0 / 255.0, green: 140.0 / 255.0, blue: 174.0 / 255.0)
+        default: return sage
+        }
+    }
+}
+
+@MainActor
+func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
 enum Haptics {

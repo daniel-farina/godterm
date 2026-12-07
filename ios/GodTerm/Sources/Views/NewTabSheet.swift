@@ -17,18 +17,22 @@ struct NewTabSheet: View {
     @State private var useWorktree: Bool = false
     @State private var worktreeBranch: String = ""
     @State private var isCreating: Bool = false
+    @State private var addingProvider: GodTermProviderInfo? = nil
+    @State private var reloginAccountNumber: Int? = nil
+    @State private var showQwenOptions = false
+
+    private var activeProviders: [GodTermProviderEntry] {
+        client.sortedProviders.filter(\.isActive)
+    }
+
+    private var inactiveProviders: [GodTermProviderEntry] {
+        client.sortedProviders.filter(\.isGreyedOut)
+    }
 
     private var availableHarnesses: [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for acc in client.accounts {
-            let k = acc.harness.lowercased()
-            if seen.insert(k).inserted {
-                out.append(k)
-            }
-        }
-        // Always offer Qwen4 (local MLX) so users can launch Qwen4 via Claude Code / OpenCode / Qwen Code
-        if !out.contains(where: { $0.hasPrefix("qwen") }) {
+        var out = activeProviders.map(\.info.id)
+        // Always keep Qwen4 selectable if already active or in demo/configured accounts
+        if !out.contains("qwen") && client.accounts.contains(where: { GodTermProviderInfo.canonicalHarnessId($0.harness) == "qwen" }) {
             out.append("qwen")
         }
         return out.isEmpty ? ["claude"] : out
@@ -72,9 +76,17 @@ struct NewTabSheet: View {
                     }
                     folderSection
                     detailsSection
+                    if !inactiveProviders.isEmpty {
+                        moreProvidersSection
+                    }
                 }
                 .padding(16)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismissKeyboard()
+                }
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(GodTermTheme.bg.ignoresSafeArea())
             .navigationTitle("New Tab")
             .navigationBarTitleDisplayMode(.inline)
@@ -99,6 +111,31 @@ struct NewTabSheet: View {
             .onAppear {
                 initializeDefaults()
             }
+            .sheet(item: $addingProvider) { provider in
+                AddProviderAccountSheet(
+                    provider: provider,
+                    agentStatus: client.agentStatuses.first(where: { $0.id == provider.id })
+                ) { accNum in
+                    selectedHarness = provider.id
+                    selectedAccountNumber = accNum
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { reloginAccountNumber != nil },
+                set: { if !$0 { reloginAccountNumber = nil } }
+            )) {
+                if let accNum = reloginAccountNumber {
+                    ReloginAccountSheet(accountNumber: accNum) {
+                        if let acc = client.accounts.first(where: { $0.accountNumber == accNum }) {
+                            selectedHarness = GodTermProviderInfo.canonicalHarnessId(acc.harness)
+                            selectedAccountNumber = accNum
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showQwenOptions) {
+                Qwen4OptionsSheet()
+            }
         }
     }
 
@@ -115,6 +152,7 @@ struct NewTabSheet: View {
                         let active = selectedHarness.lowercased() == h.lowercased()
                         let brand = GodTermTheme.harnessColor(h)
                         Button {
+                            dismissKeyboard()
                             Haptics.light()
                             selectedHarness = h
                             pickBestAccount(for: h)
@@ -139,8 +177,106 @@ struct NewTabSheet: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("providerPill_\(h.lowercased())")
                     }
+
+                    ForEach(inactiveProviders) { entry in
+                        Button {
+                            dismissKeyboard()
+                            openInactiveProvider(entry)
+                        } label: {
+                            HStack(spacing: 7) {
+                                HarnessLogoView(harness: entry.info.id, size: 15)
+                                    .saturation(0.15)
+                                Text(GodTermTheme.harnessDisplayName(entry.info.id))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(GodTermTheme.dim)
+                                Image(systemName: "plus.circle")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(GodTermTheme.faint)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .background(GodTermTheme.surface.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(GodTermTheme.borderSubtle, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            )
+                            .opacity(0.68)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("providerPill_\(entry.info.id)")
+                    }
                 }
             }
+        }
+    }
+
+    private var moreProvidersSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("More Providers (Sign In to Add)")
+                .font(.caption.weight(.bold))
+                .textCase(.uppercase)
+                .foregroundStyle(GodTermTheme.faint)
+
+            VStack(spacing: 8) {
+                ForEach(inactiveProviders) { entry in
+                    Button {
+                        dismissKeyboard()
+                        openInactiveProvider(entry)
+                    } label: {
+                        HStack(spacing: 10) {
+                            HarnessBadgeView(harness: entry.info.id, boxSize: 28, cornerRadius: 8)
+                                .saturation(0.15)
+                                .opacity(0.55)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.info.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(GodTermTheme.dim)
+                                    .lineLimit(1)
+                                Text(entry.statusSubtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(GodTermTheme.faint)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Text(entry.hasAnyAccount ? "Sign in" : "Add & Sign In")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(entry.hasAnyAccount ? Color.black : GodTermTheme.fg)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    entry.hasAnyAccount ? GodTermTheme.sand : GodTermTheme.surfaceElevated,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(entry.hasAnyAccount ? Color.clear : GodTermTheme.border, lineWidth: 1)
+                                )
+                        }
+                        .padding(12)
+                        .background(GodTermTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(GodTermTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .opacity(0.76)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("newTabInactiveProvider_\(entry.info.id)")
+                }
+            }
+        }
+    }
+
+    private func openInactiveProvider(_ entry: GodTermProviderEntry) {
+        Haptics.light()
+        if entry.info.isLocal {
+            showQwenOptions = true
+        } else if let loggedOut = entry.firstLoggedOutAccount {
+            reloginAccountNumber = loggedOut.accountNumber
+        } else {
+            addingProvider = entry.info
         }
     }
 
@@ -199,12 +335,19 @@ struct NewTabSheet: View {
                 ForEach(accountsForSelectedHarness) { acc in
                     let active = acc.accountNumber == selectedAccountNumber
                     Button {
+                        dismissKeyboard()
+                        if acc.isAuthExpired {
+                            Haptics.medium()
+                            reloginAccountNumber = acc.accountNumber
+                            return
+                        }
                         guard acc.isUsable else { return }
                         Haptics.light()
                         selectedAccountNumber = acc.accountNumber
                     } label: {
                         HStack(spacing: 10) {
                             HarnessBadgeView(harness: acc.harness, boxSize: 28, cornerRadius: 8)
+                                .saturation(acc.isUsable ? 1.0 : 0.2)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -222,7 +365,7 @@ struct NewTabSheet: View {
                                     }
                                 }
                                 Text(
-                                    acc.isAuthExpired ? "Sign in needed"
+                                    acc.isAuthExpired ? "Sign in needed — tap to sign in"
                                         : !acc.available ? "Out of quota"
                                         : (acc.displaySubtitle ?? "Ready")
                                 )
@@ -233,7 +376,14 @@ struct NewTabSheet: View {
 
                             Spacer()
 
-                            if let left = acc.bestLeftPct {
+                            if acc.isAuthExpired {
+                                Text("Sign in")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(Color.black)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(GodTermTheme.sand, in: Capsule())
+                            } else if let left = acc.bestLeftPct {
                                 VStack(alignment: .trailing, spacing: 3) {
                                     Text("\(left)% left")
                                         .font(.caption2.monospacedDigit().weight(.semibold))
@@ -246,22 +396,24 @@ struct NewTabSheet: View {
                                     .foregroundStyle(GodTermTheme.sage)
                             }
 
-                            Image(systemName: active ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(active ? GodTermTheme.sage : GodTermTheme.faint)
+                            if !acc.isAuthExpired {
+                                Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(active ? GodTermTheme.sage : GodTermTheme.faint)
+                            }
                         }
                         .padding(12)
                         .background(
-                            active ? GodTermTheme.sage.opacity(0.12) : GodTermTheme.surface,
+                            active && acc.isUsable ? GodTermTheme.sage.opacity(0.12) : GodTermTheme.surface,
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(active ? GodTermTheme.sage.opacity(0.55) : GodTermTheme.border, lineWidth: 1)
+                                .stroke(active && acc.isUsable ? GodTermTheme.sage.opacity(0.55) : GodTermTheme.border, lineWidth: 1)
                         )
-                        .opacity(acc.isUsable ? 1.0 : 0.5)
+                        .opacity(acc.isUsable ? 1.0 : 0.68)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!acc.isUsable)
+                    .disabled(!acc.isUsable && !acc.isAuthExpired)
                 }
             }
         }

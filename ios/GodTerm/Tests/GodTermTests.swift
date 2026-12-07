@@ -500,4 +500,123 @@ final class GodTermTests: XCTestCase {
         XCTAssertEqual(parsedAcc.authFlow?.url, "https://claude.ai/login")
         XCTAssertTrue(parsedAcc.authFlow?.openOnMac == true)
     }
+
+    func testImageExtractorParsesLocalPathsMarkdownAndFileURIsAndSkipsRemote() {
+        let sample = """
+        Check out /Users/dan/.godterm/assistant/images/20261207-012711-7.jpg.
+        Also see ![chart](/tmp/renders/perf_chart.png) and ![shot](file:///Users/dan/My%20Shots/ui.webp).
+        Quoted path: "/Users/dan/Screen Shot 1.jpeg" and Windows C:\\Users\\dan\\diagram.gif.
+        Skip remote https://example.com/banner.png and http://cdn.test/logo.jpg and //cdn.test/a.png.
+        Skip non-image /Users/dan/code/main.rs and /tmp/notes.txt and /tmp/fake.png.bak.
+        Duplicate mention: /tmp/renders/perf_chart.png
+        """
+
+        let paths = GodTermImageExtractor.extractPaths(from: sample)
+        XCTAssertEqual(paths, [
+            "/Users/dan/.godterm/assistant/images/20261207-012711-7.jpg",
+            "/tmp/renders/perf_chart.png",
+            "/Users/dan/My Shots/ui.webp",
+            "/Users/dan/Screen Shot 1.jpeg",
+            "C:\\Users\\dan\\diagram.gif",
+        ])
+
+        // TranscriptTurn falls back to extracting paths when explicit arrays are empty
+        let turn = TranscriptTurn(
+            id: "t-img-1",
+            user: "Look at /Users/dan/.godterm/assistant/images/user-shot.jpg",
+            assistant: "Here is the render: ![out](/tmp/agent-out.png)"
+        )
+        XCTAssertEqual(turn.resolvedUserImages.map(\.path), ["/Users/dan/.godterm/assistant/images/user-shot.jpg"])
+        XCTAssertTrue(turn.resolvedUserImages.first?.isUser == true)
+        XCTAssertEqual(turn.resolvedAssistantImages.map(\.path), ["/tmp/agent-out.png"])
+        XCTAssertTrue(turn.resolvedAssistantImages.first?.isAgent == true)
+    }
+
+    func testProviderCatalogCoversAll7AndSortsInactiveLast() {
+        XCTAssertEqual(GodTermProviderInfo.allProviders.count, 7)
+        let ids = Set(GodTermProviderInfo.allProviders.map(\.id))
+        XCTAssertEqual(ids, ["claude", "qwen", "grok", "antigravity", "cursor", "codex", "opencode"])
+
+        // Only Codex & Claude are logged in; Grok is logged out; the remaining 4 are unconfigured
+        let sampleAccounts: [GodTermAccount] = [
+            GodTermAccount(
+                id: "acc-1", accountNumber: 1, label: "Claude", harness: "claude",
+                email: "c@dev.io", available: true, loggedIn: true, tabsCount: 1,
+                recommended: true, pct5hLeft: 80, pct7dLeft: 70
+            ),
+            GodTermAccount(
+                id: "acc-2", accountNumber: 2, label: "Grok", harness: "grok",
+                email: "g@dev.io", available: false, loggedIn: false, tabsCount: 0,
+                recommended: false, pct5hLeft: nil, pct7dLeft: nil,
+                loginState: "logged_out", authExpired: true
+            ),
+            GodTermAccount(
+                id: "acc-3", accountNumber: 3, label: "Codex", harness: "codex",
+                email: "x@dev.io", available: true, loggedIn: true, tabsCount: 2,
+                recommended: true, pct5hLeft: 90, pct7dLeft: 85
+            ),
+        ]
+        let statuses = [
+            GodTermAgentStatus(id: "cursor", name: "Cursor CLI", sub: "Cursor login", installed: false, how: "brew install cursor-cli")
+        ]
+
+        let sorted = GodTermProviderInfo.sortedProviders(accounts: sampleAccounts, agentStatuses: statuses)
+        XCTAssertEqual(sorted.count, 7)
+
+        // Active providers first in canonical order: claude, codex
+        XCTAssertEqual(Array(sorted.prefix(2).map(\.info.id)), ["claude", "codex"])
+        XCTAssertTrue(sorted[0].isActive && !sorted[0].isGreyedOut)
+        XCTAssertTrue(sorted[1].isActive && !sorted[1].isGreyedOut)
+
+        // Remaining 5 providers are last and greyed out
+        let inactive = Array(sorted.dropFirst(2))
+        XCTAssertEqual(inactive.count, 5)
+        XCTAssertTrue(inactive.allSatisfy(\.isGreyedOut))
+        let cursorEntry = inactive.first(where: { $0.info.id == "cursor" })
+        XCTAssertEqual(cursorEntry?.installed, false)
+        XCTAssertEqual(cursorEntry?.installHint, "brew install cursor-cli")
+        let grokEntry = inactive.first(where: { $0.info.id == "grok" })
+        XCTAssertEqual(grokEntry?.firstLoggedOutAccount?.accountNumber, 2)
+    }
+
+    @MainActor
+    func testDemoFetchTabImagesAndAddAccount() async {
+        let client = GodTermClient()
+        client.startDemoMode()
+
+        // Demo tab images include both User and Agent items and render crisp UIImages
+        let images = await client.fetchTabImages(tabId: "t107")
+        XCTAssertGreaterThanOrEqual(images.count, 4)
+        XCTAssertTrue(images.contains(where: \.isUser))
+        XCTAssertTrue(images.contains(where: \.isAgent))
+
+        let rendered = await client.fetchChatImage(for: images[0])
+        XCTAssertNotNil(rendered)
+        XCTAssertGreaterThan(rendered?.size.width ?? 0, 100)
+
+        // Demo sortedProviders has 7 providers with cursor greyed out last
+        let providersBefore = client.sortedProviders
+        XCTAssertEqual(providersBefore.count, 7)
+        XCTAssertEqual(providersBefore.last?.info.id, "cursor")
+        XCTAssertTrue(providersBefore.last?.isGreyedOut == true)
+
+        // Adding a Cursor account in demo mode creates it and starts a sign-in flow
+        let addRes = await client.addAccount(harness: "cursor", label: "Work Cursor", color: "mauve", folder: "~/code")
+        XCTAssertTrue(addRes.ok)
+        XCTAssertNotNil(addRes.accountNumber)
+        let added = client.accounts.first(where: { $0.accountNumber == addRes.accountNumber })
+        XCTAssertEqual(added?.harness, "cursor")
+        XCTAssertEqual(added?.label, "Work Cursor")
+        XCTAssertEqual(added?.authFlow?.stage, "code")
+
+        // Verify view.agents parsing
+        client.applyAccountsView([
+            "agents": [
+                ["id": "cursor", "name": "Cursor CLI", "sub": "A login for each account", "installed": false, "how": "curl cursor.sh"]
+            ],
+            "accounts": [],
+        ])
+        XCTAssertEqual(client.agentStatuses.first(where: { $0.id == "cursor" })?.installed, false)
+        XCTAssertEqual(client.agentStatuses.first(where: { $0.id == "cursor" })?.how, "curl cursor.sh")
+    }
 }
