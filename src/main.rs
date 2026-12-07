@@ -132,6 +132,7 @@ mod grok_logins;
 mod guard;
 mod handoff;
 mod harness;
+mod local_models;
 #[cfg(test)]
 mod harness_tests;
 #[cfg(test)]

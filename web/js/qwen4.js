@@ -205,6 +205,51 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
       pct != null ? h('div.qw-live-bar', {}, h('i', { style: `width:${pct}%` })) : null));
   }
 
+  // 0b. Active Local Model Dropdown (multi-model selector + Model Manager shortcut)
+  const instModels = Array.isArray(st?.installed_models) ? st.installed_models : [];
+  const curModelId = st?.active_model || st?.server?.active_model || 'Qwen4-35B-A3B-oQ6e-mtp';
+  const modelChoices = instModels.length
+    ? instModels
+    : [{ id: curModelId, size_gb: 0, quant: 'MLX', active: true }];
+  if (!modelChoices.some((m) => m.id === curModelId)) {
+    modelChoices.unshift({ id: curModelId, size_gb: 0, quant: 'MLX', active: true });
+  }
+  const modelSelect = h('select.qw-msel', {
+    disabled: busy,
+    'aria-label': 'Active Local MLX Model',
+    onchange: async () => {
+      const nextId = modelSelect.value;
+      if (!nextId || nextId === curModelId) return;
+      const fTab = focusedQwenTab();
+      modelSelect.disabled = true;
+      const r = await tool('local_models_select', fTab ? { model_id: nextId, tab: fTab.id } : { model_id: nextId }, 25000);
+      modelSelect.disabled = false;
+      if (r.ok === false || r.error) {
+        toast(r.error || r.result?.error || 'Could not switch model', 'error');
+        modelSelect.value = curModelId;
+      } else {
+        toast(r.result?.say || `Switched active model to ${nextId}`, 'ok');
+        await fetchQwen4Status(null);
+      }
+    },
+  }, modelChoices.map((m) =>
+    h('option', {
+      value: m.id,
+      selected: m.id === curModelId,
+    }, `${m.id}${m.size_gb ? ` (${m.size_gb} GB)` : ''}`)));
+
+  rows.push(h('div.qw-orow.stack', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'Active Model', h('span.qw-obadge.on', {}, `${modelChoices.length} installed`))),
+    h('div.qw-mbar', {},
+      modelSelect,
+      h('button.btn.sm', {
+        type: 'button',
+        disabled: busy,
+        title: 'Open Local Model Manager (download, search Hugging Face, view reliability stats)',
+        onclick: () => { closeSheet(); openLocalModelManagerSheet(); },
+      }, 'Models…'))));
+
   // 1. Looped-Qwen4 Recurrent Depth (T=1 / T=2 / T=3)
   const loopSub = !opts.loop_adapter_installed
     ? '23 MB sidecar · +18.3 pp LiveCodeBench (click T=2/T=3 to download)'
@@ -351,6 +396,7 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply })
     footKids.push(compactBtn);
   }
   if (compact) {
+    footKids.push(h('button.btn.sm', { type: 'button', disabled: busy, onclick: () => { closeSheet(); openLocalModelManagerSheet(); } }, 'Model Manager'));
     footKids.push(h('button.btn.sm', { type: 'button', disabled: busy, onclick: () => qwen4Sheet() }, 'Setup…'));
   }
 
@@ -715,5 +761,392 @@ export function qwen4Sheet(presetHarness = null, presetDir = null) {
     h('label.field', {}, 'First prompt (optional)', prompt),
     h('div.acts', {},
       h('button.btn', { type: 'button', onclick: closeSheet }, 'Close'),
+      h('button.btn', { type: 'button', onclick: () => { closeSheet(); openLocalModelManagerSheet(); } }, 'Model Manager…'),
       launchBtn)));
+}
+
+function fmtNum(n) {
+  if (n == null || Number.isNaN(Number(n))) return '0';
+  const v = Number(n);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(v);
+}
+
+function ramFitMeta(fit, ramGb) {
+  const ram = ramGb ? `${ramGb} GB` : 'Mac';
+  if (fit === 'great') return { cls: 'ok', text: `Fits ${ram}` };
+  if (fit === 'tight') return { cls: 'warn', text: 'Tight RAM' };
+  if (fit === 'needs_ple') return { cls: 'warn', text: 'Needs PLE SSD' };
+  return { cls: 'bad', text: 'Exceeds RAM' };
+}
+
+export function openLocalModelManagerSheet(initialTab = 'installed') {
+  const body = h('div.lm-wrap');
+  let st = null;
+  let activeTab = initialTab; // 'installed' | 'discover'
+  let searchQuery = '';
+  let searchSort = 'trendingScore'; // 'trendingScore' | 'downloads' | 'likes'
+  let mlxOnly = true;
+  let searchBusy = false;
+  let searchResults = null; // null = showing curated catalog
+  let searchErr = '';
+  let needsTokenBanner = false;
+  let customRepo = '';
+  let tokenDraft = '';
+  let pollTimer = null;
+  let armedDelete = null;
+  let armedDeleteTimer = null;
+
+  const stopPoll = () => {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  };
+
+  const refresh = async () => {
+    const r = await tool('local_models_status', {}, 25000);
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Could not load Local Model Manager', 'error');
+      return;
+    }
+    st = r.result || r;
+    if (st?.download_job?.needs_hf_token) needsTokenBanner = true;
+    if (st?.download_job?.running) {
+      if (!pollTimer) pollTimer = setInterval(refresh, 2500);
+    } else {
+      stopPoll();
+    }
+    if (body.isConnected) paint();
+  };
+
+  const runSearch = async () => {
+    searchBusy = true;
+    searchErr = '';
+    paint();
+    const r = await tool('local_models_search', {
+      query: searchQuery,
+      sort: searchSort,
+      mlx_only: mlxOnly,
+      limit: 20,
+    }, 30000);
+    searchBusy = false;
+    if (r.ok === false || r.error) {
+      searchErr = r.error || r.result?.error || 'Hugging Face search failed';
+    } else {
+      const data = r.result || r;
+      if (data.needs_hf_token) needsTokenBanner = true;
+      if (data.error) searchErr = data.error;
+      searchResults = Array.isArray(data.results) ? data.results : [];
+    }
+    if (body.isConnected) paint();
+  };
+
+  const startDownload = async (repoId) => {
+    const clean = (repoId || '').trim();
+    if (!clean) { toast('Enter a Hugging Face repo (owner/name)', 'error'); return; }
+    const payload = { repo_id: clean };
+    if (tokenDraft.trim()) payload.hf_token = tokenDraft.trim();
+    const r = await tool('local_models_download', payload, 25000);
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Download could not start', 'error');
+      return;
+    }
+    const data = r.result || r;
+    if (data.status) st = data.status;
+    toast(`Downloading ${clean} into oMLX…`, 'info');
+    if (!pollTimer) pollTimer = setInterval(refresh, 2500);
+    paint();
+  };
+
+  const saveToken = async (val) => {
+    const r = await tool('local_models_set_token', { hf_token: val }, 15000);
+    if (r.ok === false || r.error) {
+      toast(r.error || r.result?.error || 'Could not save HF token', 'error');
+      return;
+    }
+    const data = r.result || r;
+    if (data.status) st = data.status;
+    tokenDraft = '';
+    if (val.trim()) needsTokenBanner = false;
+    toast(data.say || 'Hugging Face token updated', 'ok');
+    paint();
+  };
+
+  const paint = () => {
+    if (!st) {
+      body.replaceChildren(h('div.qb-loading', {}, 'Loading installed models, reliability stats & Hugging Face catalog…'));
+      return;
+    }
+
+    const installed = Array.isArray(st.installed) ? st.installed : [];
+    const stats = Array.isArray(st.stats) ? st.stats : [];
+    const curated = Array.isArray(st.curated) ? st.curated : [];
+    const dlJob = st.download_job || {};
+    const ramGb = st.ram_gb || 0;
+
+    // Header segmented tabs
+    const tabBar = h('div.lm-tabs', {},
+      h('button.lm-tab' + (activeTab === 'installed' ? '.on' : ''), {
+        type: 'button',
+        onclick: () => { activeTab = 'installed'; paint(); },
+      }, `Installed & Reliability (${installed.filter((m) => m.is_chat_capable).length})`),
+      h('button.lm-tab' + (activeTab === 'discover' ? '.on' : ''), {
+        type: 'button',
+        onclick: () => { activeTab = 'discover'; paint(); },
+      }, 'Discover & Search Hugging Face'),
+      h('span.lm-ram-pill', {}, `${ramGb ? `${ramGb} GB RAM` : 'Local MLX'} · oMLX ${st.omlx_running ? 'Online' : 'Stopped'}`));
+
+    // Live download progress card
+    let dlCard = null;
+    if (dlJob.running || (dlJob.done && (dlJob.error || dlJob.ok))) {
+      const logBox = h('pre.qw-log', {}, (dlJob.logs || []).slice(-14).join('\n'));
+      dlCard = h('div.lm-dl' + (dlJob.error ? '.err' : dlJob.ok ? '.ok' : ''), {},
+        h('div.lm-dl-h', {},
+          h('b', {}, dlJob.running ? `Downloading ${dlJob.repo_id}…` : dlJob.ok ? `Installed ${dlJob.local_id}` : `Download failed: ${dlJob.repo_id}`),
+          h('span.qb-pill' + (dlJob.ok ? '.on' : dlJob.error ? '.warn' : '.info'), {}, dlJob.stage || 'working')),
+        dlJob.running ? h('div.qw-jbar', {}, h('i', { style: `width:${Math.max(8, dlJob.progress_pct || 25)}%` })) : null,
+        dlJob.error ? h('div.lm-err', {}, dlJob.error) : null,
+        (dlJob.logs && dlJob.logs.length) ? logBox : null);
+    }
+
+    // HF Token bar (highlighted when gated/401/403 requires a token)
+    const tokInput = h('input', {
+      type: 'password',
+      value: tokenDraft,
+      placeholder: st.hf_token_configured ? `Saved (${st.hf_token_masked}) — paste new hf_… to replace` : 'Optional Hugging Face Read Token (hf_…) for gated models',
+      oninput: (e) => { tokenDraft = e.target.value; },
+    });
+    const tokBar = h('div.lm-tok' + (needsTokenBanner ? '.warn' : ''), {},
+      h('div.lm-tok-h', {},
+        h('b', {}, needsTokenBanner ? 'Hugging Face Read Token Required' : 'Hugging Face Token'),
+        h('div', { style: 'display:inline-flex;align-items:center;gap:8px' },
+          h('span', {}, st.hf_token_configured ? `Configured (${st.hf_token_masked})` : 'Optional — needed for gated models'),
+          h('a.lm-tok-link', {
+            href: 'https://huggingface.co/settings/tokens',
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          }, 'Create Read Token ↗'))),
+      h('div.lm-tok-row', {},
+        tokInput,
+        h('button.btn.sm.pri', { type: 'button', onclick: () => saveToken(tokInput.value) }, 'Save Token'),
+        st.hf_token_configured ? h('button.btn.sm', { type: 'button', onclick: () => saveToken('') }, 'Clear') : null));
+
+    const contentKids = [tabBar];
+    if (dlCard) contentKids.push(dlCard);
+
+    if (activeTab === 'installed') {
+      // 1. Installed Models List
+      const instCards = installed.map((m) => {
+        const isArmed = armedDelete === m.id;
+        return h('div.lm-card' + (m.active ? '.active' : ''), {},
+          h('div.lm-cmain', {},
+            h('div.lm-ctitle', {},
+              h('b', {}, m.id),
+              m.active ? h('span.qw-obadge.on', {}, 'Active') : null,
+              h('span.qb-pill', {}, m.quant || 'MLX'),
+              !m.is_chat_capable ? h('span.qb-pill', {}, m.model_type) : null),
+            h('div.lm-cmeta', {},
+              m.size_gb ? `${m.size_gb.toFixed(1)} GB` : 'Server model',
+              m.max_model_len ? ` · ${fmtK(m.max_model_len)} max ctx` : '',
+              m.loaded_in_server ? ' · Loaded in oMLX' : ' · On disk',
+              m.is_symlink ? ' · Symlink' : '')),
+          h('div.lm-cacts', {},
+            !m.active && m.is_chat_capable ? h('button.btn.sm.pri', {
+              type: 'button',
+              onclick: async () => {
+                const fTab = focusedQwenTab();
+                const r = await tool('local_models_select', fTab ? { model_id: m.id, tab: fTab.id } : { model_id: m.id }, 25000);
+                if (r.ok === false || r.error) toast(r.error || r.result?.error || 'Switch failed', 'error');
+                else {
+                  st = r.result?.status || st;
+                  toast(r.result?.say || `Active model: ${m.id}`, 'ok');
+                  fetchQwen4Status(null);
+                  paint();
+                }
+              },
+            }, 'Use Model') : null,
+            !m.active ? h('button.btn.sm' + (isArmed ? '.err' : ''), {
+              type: 'button',
+              onclick: async () => {
+                if (!isArmed) {
+                  armedDelete = m.id;
+                  clearTimeout(armedDeleteTimer);
+                  armedDeleteTimer = setTimeout(() => { armedDelete = null; if (body.isConnected) paint(); }, 5000);
+                  paint();
+                  return;
+                }
+                armedDelete = null;
+                clearTimeout(armedDeleteTimer);
+                const r = await tool('local_models_delete', { model_id: m.id, delete_files: !m.is_symlink }, 25000);
+                if (r.ok === false || r.error) toast(r.error || r.result?.error || 'Delete failed', 'error');
+                else {
+                  st = r.result?.status || st;
+                  toast(r.result?.say || `Removed ${m.id}`, 'ok');
+                  fetchQwen4Status(null);
+                  paint();
+                }
+              },
+            }, isArmed ? (m.is_symlink ? 'Confirm Unlink?' : 'Confirm Delete?') : 'Delete') : null));
+      });
+
+      contentKids.push(
+        h('div.lm-sec-h', {}, h('b', {}, 'Installed Local Models'), h('span', {}, `${installed.length} discovered in oMLX`)),
+        instCards.length
+          ? h('div.lm-list', {}, instCards)
+          : h('div.qb-loading', {}, 'No local models detected yet — open Discover & Search Hugging Face to download one.'));
+
+      // 2. Per-Model Usage History & Reliability Scorecard
+      contentKids.push(
+        h('div.lm-sec-h', {}, h('b', {}, 'Model Usage History & Success/Failure Scorecard'), h('span', {}, 'Aggregated from oMLX logs')));
+
+      if (stats.length) {
+        const rows = stats.map((s) => {
+          const rate = Number(s.success_rate_pct || 0);
+          const rateCls = rate >= 98 ? 'ok' : rate >= 90 ? 'warn' : 'bad';
+          return h('tr', {},
+            h('td', {},
+              h('div.lm-st-name', {},
+                h('b', {}, s.model_id),
+                s.active ? h('span.qw-obadge.on', {}, 'Active') : null),
+              h('small.lm-st-sub', {}, s.last_used ? `Last used ${s.last_used}` : 'Historical')),
+            h('td.r', {}, h('span.lm-rate.' + rateCls, {}, `${rate.toFixed(1)}%`)),
+            h('td.r.mono', {}, `${fmtNum(s.success_turns)} / ${s.failed_turns}${s.oom_aborts ? ` (${s.oom_aborts} OOM)` : ''}`),
+            h('td.r.mono', {}, `${Number(s.avg_tok_per_sec || 0).toFixed(1)} (${Number(s.peak_tok_per_sec || 0).toFixed(1)})`),
+            h('td.r.mono', {}, fmtNum(s.total_output_tokens)),
+            h('td.r.mono', {}, s.max_context_tokens ? fmtK(s.max_context_tokens) : '—'));
+        });
+        contentKids.push(h('div.lm-tbl-wrap', {},
+          h('table.lm-tbl', {},
+            h('thead', {}, h('tr', {},
+              h('th', {}, 'Model'),
+              h('th.r', {}, 'Success'),
+              h('th.r', {}, 'OK / Fail'),
+              h('th.r', {}, 'Avg (Peak) tok/s'),
+              h('th.r', {}, 'Output Tok'),
+              h('th.r', {}, 'Max Ctx'))),
+            h('tbody', {}, rows))));
+      } else {
+        contentKids.push(h('div.qb-loading', {}, 'No completed local oMLX turns logged yet.'));
+      }
+    } else {
+      // Discover & Live Hugging Face Search tab
+      const qIn = h('input', {
+        type: 'text',
+        value: searchQuery,
+        placeholder: 'Search Hugging Face (e.g. Qwen4, Uncensored, Qwen3.8, Gemma, DeepSeek)…',
+        oninput: (e) => { searchQuery = e.target.value; },
+        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); runSearch(); } },
+      });
+
+      const sortSeg = h('div.qw-seg', {}, [
+        ['trendingScore', 'Trending'],
+        ['downloads', 'Downloads'],
+        ['likes', 'Likes'],
+      ].map(([val, lbl]) => h('button.qw-sb' + (searchSort === val ? '.on' : ''), {
+        type: 'button',
+        disabled: searchBusy,
+        onclick: () => { searchSort = val; runSearch(); },
+      }, lbl)));
+
+      const mlxBtn = h('button.btn.sm' + (mlxOnly ? '.pri' : ''), {
+        type: 'button',
+        disabled: searchBusy,
+        title: 'Filter Hugging Face search to MLX-compatible repositories',
+        onclick: () => { mlxOnly = !mlxOnly; runSearch(); },
+      }, mlxOnly ? 'MLX Only ✓' : 'All Formats');
+
+      contentKids.push(
+        h('div.lm-search', {},
+          h('div.lm-srow', {},
+            qIn,
+            h('button.btn.sm.pri', { type: 'button', disabled: searchBusy, onclick: runSearch }, searchBusy ? 'Searching…' : 'Search HF')),
+          h('div.lm-sbar', {},
+            h('span.lm-slbl', {}, 'Rank by:'),
+            sortSeg,
+            mlxBtn,
+            searchResults !== null ? h('button.btn.sm', {
+              type: 'button',
+              onclick: () => { searchResults = null; searchQuery = ''; searchErr = ''; paint(); },
+            }, 'Show Curated') : null)));
+
+      // Direct repo quick-download bar
+      const repoIn = h('input', {
+        type: 'text',
+        value: customRepo,
+        placeholder: 'Direct HF repo or URL (e.g. dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp)',
+        oninput: (e) => { customRepo = e.target.value; },
+        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); startDownload(customRepo); } },
+      });
+      contentKids.push(h('div.lm-custom', {},
+        repoIn,
+        h('button.btn.sm', { type: 'button', disabled: !!dlJob.running, onclick: () => startDownload(repoIn.value) }, 'Download Repo')));
+
+      contentKids.push(tokBar);
+
+      if (searchErr) {
+        contentKids.push(h('div.lm-err', {}, searchErr));
+      }
+
+      const items = searchResults !== null ? searchResults : curated;
+      const listHeading = searchResults !== null
+        ? `Hugging Face Results (${items.length} ranked by ${searchSort === 'trendingScore' ? 'Trending' : searchSort})`
+        : 'Popular & Trending MLX Models (Curated)';
+      contentKids.push(h('div.lm-sec-h', {}, h('b', {}, listHeading), h('span', {}, `${ramGb ? `Matched for ${ramGb} GB Mac` : ''}`)));
+
+      const cards = items.map((m) => {
+        const fit = ramFitMeta(m.ram_fit, ramGb);
+        return h('div.lm-card' + (m.installed ? '.active' : ''), {},
+          h('div.lm-cmain', {},
+            h('div.lm-ctitle', {},
+              h('b', {}, m.name || m.local_id),
+              m.tag ? h('span.qw-obadge.on', {}, m.tag) : null,
+              h('span.lm-fit.' + fit.cls, {}, fit.text)),
+            h('div.lm-crepo', {}, m.repo_id),
+            h('div.lm-cmeta', {},
+              m.summary || '',
+              m.est_gb ? ` · ~${m.est_gb} GB` : '',
+              m.downloads != null ? ` · ↓ ${fmtNum(m.downloads)}` : '',
+              m.likes != null ? ` · ♥ ${fmtNum(m.likes)}` : '')),
+          h('div.lm-cacts', {},
+            h('a.btn.sm', {
+              href: m.hf_url,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              title: `Open ${m.repo_id} on Hugging Face`,
+            }, '↗ HF'),
+            m.installed
+              ? h('span.qb-pill.on', {}, 'Installed ✓')
+              : h('button.btn.sm.pri', {
+                type: 'button',
+                disabled: !!dlJob.running,
+                onclick: () => startDownload(m.repo_id),
+              }, dlJob.running && dlJob.repo_id === m.repo_id ? 'Downloading…' : 'Download')));
+      });
+
+      contentKids.push(
+        cards.length
+          ? h('div.lm-list', {}, cards)
+          : h('div.qb-loading', {}, searchBusy ? 'Searching Hugging Face Hub…' : 'No matching models found. Try turning off MLX Only or broadening your query.'));
+    }
+
+    body.replaceChildren(...contentKids);
+  };
+
+  openSheet({
+    kind: 'local-models',
+    tall: true,
+    wide: true,
+    onClose: () => {
+      stopPoll();
+      clearTimeout(armedDeleteTimer);
+    },
+  },
+  h('div.sh-title', {},
+    h('span', { style: 'display:inline-flex;align-items:center;gap:8px' },
+      h('span', { style: `width:22px;height:22px;display:inline-grid;place-items:center;color:${HCOLOR.qwen}`, html: hlogo('qwen') }),
+      'Local Model Manager'),
+    h('button.ib', { 'aria-label': 'Close', title: 'Close', onclick: closeSheet, html: icon('x') })),
+  body);
+
+  paint();
+  refresh();
 }

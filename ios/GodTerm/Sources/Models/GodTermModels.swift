@@ -1052,3 +1052,177 @@ export const hudUniforms = {
         )
     }
 }
+
+// MARK: - Local MLX Model Manager
+
+struct InstalledLocalModel: Identifiable, Equatable {
+    let id: String
+    let path: String
+    let isSymlink: Bool
+    let sizeGb: Double
+    let modelType: String
+    let maxModelLen: Int?
+    let quant: String
+    var active: Bool
+    let loadedInServer: Bool
+    let isChatCapable: Bool
+
+    static func parse(_ d: [String: Any]) -> InstalledLocalModel? {
+        guard let id = d["id"] as? String, !id.isEmpty else { return nil }
+        return InstalledLocalModel(
+            id: id,
+            path: d["path"] as? String ?? "",
+            isSymlink: d["is_symlink"] as? Bool ?? false,
+            sizeGb: d["size_gb"] as? Double ?? 0,
+            modelType: d["model_type"] as? String ?? "llm",
+            maxModelLen: d["max_model_len"] as? Int,
+            quant: d["quant"] as? String ?? "MLX",
+            active: d["active"] as? Bool ?? false,
+            loadedInServer: d["loaded_in_server"] as? Bool ?? false,
+            isChatCapable: d["is_chat_capable"] as? Bool ?? true
+        )
+    }
+}
+
+struct CatalogLocalModel: Identifiable, Equatable {
+    var id: String { repoId }
+    let repoId: String
+    let localId: String
+    let name: String
+    let family: String
+    let quant: String
+    let estGb: Double
+    let minRamGb: Int
+    let ramFit: String
+    let summary: String
+    let tag: String
+    let hfUrl: String
+    var installed: Bool
+    let downloads: Int?
+    let likes: Int?
+    let gated: Bool
+
+    static func parse(_ d: [String: Any]) -> CatalogLocalModel? {
+        guard let repoId = d["repo_id"] as? String, !repoId.isEmpty else { return nil }
+        let localId = d["local_id"] as? String ?? (repoId.split(separator: "/").last.map(String.init) ?? repoId)
+        return CatalogLocalModel(
+            repoId: repoId,
+            localId: localId,
+            name: d["name"] as? String ?? localId,
+            family: d["family"] as? String ?? "MLX",
+            quant: d["quant"] as? String ?? "MLX",
+            estGb: d["est_gb"] as? Double ?? 0,
+            minRamGb: d["min_ram_gb"] as? Int ?? 16,
+            ramFit: d["ram_fit"] as? String ?? "great",
+            summary: d["summary"] as? String ?? "",
+            tag: d["tag"] as? String ?? "",
+            hfUrl: d["hf_url"] as? String ?? "https://huggingface.co/\(repoId)",
+            installed: d["installed"] as? Bool ?? false,
+            downloads: d["downloads"] as? Int,
+            likes: d["likes"] as? Int,
+            gated: d["gated"] as? Bool ?? false
+        )
+    }
+}
+
+struct LocalModelStats: Identifiable, Equatable {
+    var id: String { modelId }
+    let modelId: String
+    let totalTurns: Int
+    let successTurns: Int
+    let failedTurns: Int
+    let oomAborts: Int
+    let throttledEvents: Int
+    let successRatePct: Double
+    let avgTokPerSec: Double
+    let peakTokPerSec: Double
+    let totalOutputTokens: Int
+    let maxContextTokens: Int
+    let avgCacheHitPct: Double
+    let lastUsed: String
+    let installed: Bool
+    let active: Bool
+
+    static func parse(_ d: [String: Any]) -> LocalModelStats? {
+        guard let modelId = d["model_id"] as? String, !modelId.isEmpty else { return nil }
+        return LocalModelStats(
+            modelId: modelId,
+            totalTurns: d["total_turns"] as? Int ?? 0,
+            successTurns: d["success_turns"] as? Int ?? 0,
+            failedTurns: d["failed_turns"] as? Int ?? 0,
+            oomAborts: d["oom_aborts"] as? Int ?? 0,
+            throttledEvents: d["throttled_events"] as? Int ?? 0,
+            successRatePct: d["success_rate_pct"] as? Double ?? 0,
+            avgTokPerSec: d["avg_tok_per_sec"] as? Double ?? 0,
+            peakTokPerSec: d["peak_tok_per_sec"] as? Double ?? 0,
+            totalOutputTokens: d["total_output_tokens"] as? Int ?? 0,
+            maxContextTokens: d["max_context_tokens"] as? Int ?? 0,
+            avgCacheHitPct: d["avg_cache_hit_pct"] as? Double ?? 0,
+            lastUsed: d["last_used"] as? String ?? "",
+            installed: d["installed"] as? Bool ?? false,
+            active: d["active"] as? Bool ?? false
+        )
+    }
+}
+
+struct LocalModelDownloadJob: Equatable {
+    let running: Bool
+    let done: Bool
+    let ok: Bool
+    let repoId: String
+    let localId: String
+    let stage: String
+    let progressPct: Int
+    let needsHfToken: Bool
+    let error: String?
+    let logs: [String]
+
+    static func parse(_ d: [String: Any]) -> LocalModelDownloadJob {
+        LocalModelDownloadJob(
+            running: d["running"] as? Bool ?? false,
+            done: d["done"] as? Bool ?? false,
+            ok: d["ok"] as? Bool ?? false,
+            repoId: d["repo_id"] as? String ?? "",
+            localId: d["local_id"] as? String ?? "",
+            stage: d["stage"] as? String ?? "idle",
+            progressPct: d["progress_pct"] as? Int ?? 0,
+            needsHfToken: d["needs_hf_token"] as? Bool ?? false,
+            error: d["error"] as? String,
+            logs: d["logs"] as? [String] ?? []
+        )
+    }
+}
+
+struct LocalModelsStatus: Equatable {
+    var activeModel: String
+    var ramGb: Int
+    var omlxRunning: Bool
+    var hfTokenConfigured: Bool
+    var hfTokenMasked: String?
+    var installed: [InstalledLocalModel]
+    var curated: [CatalogLocalModel]
+    var stats: [LocalModelStats]
+    var downloadJob: LocalModelDownloadJob?
+
+    static let demo = LocalModelsStatus(
+        activeModel: "Qwen4-35B-A3B-oQ6e-mtp",
+        ramGb: 128,
+        omlxRunning: true,
+        hfTokenConfigured: false,
+        hfTokenMasked: nil,
+        installed: [
+            InstalledLocalModel(id: "Qwen4-35B-A3B-oQ6e-mtp", path: "~/models/omlx/models/Qwen4-35B-A3B-oQ6e-mtp", isSymlink: true, sizeGb: 45.0, modelType: "vlm", maxModelLen: 1_048_576, quant: "oQ6e", active: true, loadedInServer: true, isChatCapable: true),
+            InstalledLocalModel(id: "Qwen3.8-Flash-Next-oQ4e-mtp", path: "~/models/omlx/models/Qwen3.8-Flash-Next-oQ4e-mtp", isSymlink: true, sizeGb: 107.0, modelType: "vlm", maxModelLen: 262_144, quant: "oQ4e", active: false, loadedInServer: true, isChatCapable: true),
+        ],
+        curated: [
+            CatalogLocalModel(repoId: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", localId: "Qwen4-35B-A3B-oQ4e-mtp", name: "Qwen4 35B-A3B (oQ4e MTP)", family: "Qwen4", quant: "oQ4e", estGb: 31.0, minRamGb: 48, ramFit: "great", summary: "#1 downloaded Qwen4 MLX quant · fast 4-bit MTP", tag: "Most Popular", hfUrl: "https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp", installed: false, downloads: 66_400, likes: 167, gated: false),
+            CatalogLocalModel(repoId: "dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp", localId: "Qwen4-35B-A3B-Uncensored-oQ4e-mtp", name: "Qwen4 35B-A3B Uncensored (oQ4e)", family: "Qwen4 Uncensored", quant: "oQ4e", estGb: 31.0, minRamGb: 48, ramFit: "great", summary: "MLX counterpart to Qwen4-35B-A3B-Uncensored", tag: "Abliterated", hfUrl: "https://huggingface.co/dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp", installed: false, downloads: 9_200, likes: 19, gated: false),
+            CatalogLocalModel(repoId: "lmstudio-community/Qwen3.8-27B-MLX-4bit", localId: "Qwen3.8-27B-MLX-4bit", name: "Qwen3.8 27B (MLX 4-bit)", family: "Qwen3.8", quant: "4-bit", estGb: 16.0, minRamGb: 24, ramFit: "great", summary: "2.29M downloads · top dense 27B MLX coder", tag: "2.3M Downloads", hfUrl: "https://huggingface.co/lmstudio-community/Qwen3.8-27B-MLX-4bit", installed: false, downloads: 2_290_000, likes: 119, gated: false),
+        ],
+        stats: [
+            LocalModelStats(modelId: "Qwen4-35B-A3B-oQ6e-mtp", totalTurns: 1540, successTurns: 1537, failedTurns: 3, oomAborts: 3, throttledEvents: 56, successRatePct: 99.8, avgTokPerSec: 35.5, peakTokPerSec: 65.5, totalOutputTokens: 955_533, maxContextTokens: 739_778, avgCacheHitPct: 99.2, lastUsed: "2026-12-06 22:27:52", installed: true, active: true),
+            LocalModelStats(modelId: "Qwen3.8-Flash-Next-oQ4e-mtp", totalTurns: 243, successTurns: 241, failedTurns: 2, oomAborts: 0, throttledEvents: 4, successRatePct: 99.2, avgTokPerSec: 44.1, peakTokPerSec: 68.2, totalOutputTokens: 142_800, maxContextTokens: 210_400, avgCacheHitPct: 97.8, lastUsed: "2026-12-04 18:05:00", installed: true, active: false),
+        ],
+        downloadJob: nil
+    )
+}

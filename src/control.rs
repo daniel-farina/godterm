@@ -469,6 +469,53 @@ pub const TOOLS: &[Tool] = &[
         }), &[]),
     },
     Tool {
+        name: "local_models_status",
+        description: "Inspect the Local Model Manager: installed oMLX/MLX models (with disk size, quant, max context), active selected model, curated popular Hugging Face MLX models, per-model usage history & success/failure/tok-s reliability scorecard, HF token status, and active download job.",
+        schema: || props(json!({}), &[]),
+    },
+    Tool {
+        name: "local_models_search",
+        description: "Search Hugging Face Hub live for local MLX or open-weight models ranked by downloads, likes, or trendingScore, returning direct HF links, RAM fit badges, gated status, and install state.",
+        schema: || props(json!({
+            "query": {"type": "string"},
+            "sort": {"type": "string", "enum": ["trendingScore", "downloads", "likes"]},
+            "mlx_only": {"type": "boolean"},
+            "limit": {"type": "integer"}
+        }), &[]),
+    },
+    Tool {
+        name: "local_models_select",
+        description: "Switch the active local MLX/oMLX model used by new Qwen4/local tabs (and optionally switch a running tab's model or reload oMLX).",
+        schema: || props(json!({
+            "model_id": {"type": "string"},
+            "tab": {"type": "string"},
+            "restart_server": {"type": "boolean"}
+        }), &["model_id"]),
+    },
+    Tool {
+        name: "local_models_download",
+        description: "Start a tracked background download of a Hugging Face model repo (owner/name) directly into the local oMLX model directory. Accepts optional hf_token for gated models.",
+        schema: || props(json!({
+            "repo_id": {"type": "string"},
+            "hf_token": {"type": "string"}
+        }), &["repo_id"]),
+    },
+    Tool {
+        name: "local_models_delete",
+        description: "Delete an installed local MLX model (refuses to delete the currently active model).",
+        schema: || props(json!({
+            "model_id": {"type": "string"},
+            "delete_files": {"type": "boolean"}
+        }), &["model_id"]),
+    },
+    Tool {
+        name: "local_models_set_token",
+        description: "Save or clear the user's Hugging Face Read Token privately (0600) for gated downloads and higher HF Hub API limits.",
+        schema: || props(json!({
+            "hf_token": {"type": "string"}
+        }), &[]),
+    },
+    Tool {
         name: "tab_browser",
         description: "The web app's Browser section of a tab: the user's own buttons (op view, set, add, remove, primary, clear, open; profile: a Chrome profile folder). Only the user's own press in the web app, refused for anyone else: never call it to choose a tab's browser; ask the user to choose in the tab's Browser section or dialog.",
         schema: || props(json!({"tab": {"type": "string"}, "op": {"type": "string", "enum": ["view", "set", "add", "remove", "primary", "clear", "open", "allow_access", "privacy_settings", "refresh"]}, "profile": {"type": "string"}}), &["tab"]),
@@ -4771,6 +4818,61 @@ impl App {
                 let _st = crate::qwen4::set_options(&self.cfg, args)?;
                 return Ok(ok(crate::qwen4::status_json(&self.cfg)));
             }
+            "local_models_status" => {
+                return Ok(ok(crate::local_models::status_json()));
+            }
+            "local_models_search" => {
+                let q = s("query").unwrap_or_default();
+                let sort = s("sort").unwrap_or_else(|| "trendingScore".to_string());
+                let mlx_only = args.get("mlx_only").and_then(Value::as_bool).unwrap_or(true);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(18) as usize;
+                let res = crate::local_models::search_hf_models(&q, &sort, mlx_only, limit);
+                return Ok(ok(serde_json::to_value(res).unwrap_or_else(|_| json!({}))));
+            }
+            "local_models_select" => {
+                let model_id = s("model_id").ok_or("model_id is required")?;
+                let mut res = crate::local_models::select_active_model(&model_id)?;
+                if args.get("tab").is_some() {
+                    if let Ok((sl, ti)) = self.one_tab(args) {
+                        let uid = self.panes[sl].tabs[ti].uid;
+                        self.deliver(uid, &format!("/model {model_id}"));
+                        res["applied_to_tab"] = json!(tab_id(uid));
+                    }
+                }
+                if args.get("restart_server").and_then(Value::as_bool) == Some(true) {
+                    let _ = crate::qwen4::set_options(&self.cfg, &json!({"restart_server": true}));
+                }
+                res["status"] = crate::local_models::status_json();
+                return Ok(ok(res));
+            }
+            "local_models_download" => {
+                let repo_id = s("repo_id").ok_or("repo_id is required")?;
+                let tok = s("hf_token");
+                let job = crate::local_models::download_model(&repo_id, tok.as_deref())?;
+                return Ok(ok(json!({
+                    "download_job": job,
+                    "status": crate::local_models::status_json(),
+                })));
+            }
+            "local_models_delete" => {
+                let model_id = s("model_id").ok_or("model_id is required")?;
+                let delete_files = args
+                    .get("delete_files")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut res = crate::local_models::delete_model(&model_id, delete_files)?;
+                res["status"] = crate::local_models::status_json();
+                return Ok(ok(res));
+            }
+            "local_models_set_token" => {
+                let tok = s("hf_token").unwrap_or_default();
+                let mut res = crate::local_models::set_hf_token(&tok)?;
+                res["status"] = crate::local_models::status_json();
+                return Ok(ok(res));
+            }
             "fast_compact_tab" => {
                 let (sl, ti) = self.one_tab(args)?;
                 let tab = &self.panes[sl].tabs[ti];
@@ -7062,6 +7164,8 @@ pub const READ_ONLY: &[&str] = &[
     "browser_status",
     "qwen4_status",
     "qwen4_setup_status",
+    "local_models_status",
+    "local_models_search",
     "learning_history",
     "get_system_prompt",
     "prompt_history",
@@ -7072,6 +7176,8 @@ pub fn reply_wait(tool: &str) -> Duration {
         || tool == "sync_plan"
         || tool == "qwen4_start"
         || tool == "qwen4_set_options"
+        || tool == "local_models_select"
+        || tool == "local_models_search"
         || tool == "tab_terminal"
     {
         Duration::from_secs(60)

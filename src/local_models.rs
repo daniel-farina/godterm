@@ -1,0 +1,1472 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use crate::qwen4;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledLocalModel {
+    pub id: String,
+    pub path: String,
+    pub is_symlink: bool,
+    pub size_gb: f64,
+    pub model_type: String, // "vlm" | "llm" | "audio_tts" | "unknown"
+    pub max_model_len: Option<u64>,
+    pub quant: String,
+    pub active: bool,
+    pub loaded_in_server: bool,
+    pub is_chat_capable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogModel {
+    pub repo_id: String,
+    pub local_id: String,
+    pub name: String,
+    pub family: String,
+    pub quant: String,
+    pub est_gb: f64,
+    pub min_ram_gb: u64,
+    pub ram_fit: String, // "great" | "tight" | "needs_ple" | "too_large"
+    pub summary: String,
+    pub tag: String,
+    pub hf_url: String,
+    pub installed: bool,
+    pub downloads: Option<u64>,
+    pub likes: Option<u64>,
+    pub trending_score: Option<f64>,
+    pub gated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ModelStats {
+    pub model_id: String,
+    pub total_turns: u64,
+    pub success_turns: u64,
+    pub failed_turns: u64,
+    pub oom_aborts: u64,
+    pub throttled_events: u64,
+    pub success_rate_pct: f64,
+    pub avg_tok_per_sec: f64,
+    pub peak_tok_per_sec: f64,
+    pub total_output_tokens: u64,
+    pub total_gpu_minutes: f64,
+    pub max_context_tokens: u64,
+    pub avg_cache_hit_pct: f64,
+    pub last_used: String,
+    pub installed: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelHistoryEntry {
+    pub model_id: String,
+    pub at: String,
+    pub action: String, // "selected" | "downloaded" | "deleted"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadJobSnapshot {
+    pub running: bool,
+    pub done: bool,
+    pub ok: bool,
+    pub repo_id: String,
+    pub local_id: String,
+    pub stage: String,
+    pub progress_pct: u8,
+    pub needs_hf_token: bool,
+    pub error: Option<String>,
+    pub logs: Vec<String>,
+}
+
+impl Default for DownloadJobSnapshot {
+    fn default() -> Self {
+        Self {
+            running: false,
+            done: false,
+            ok: false,
+            repo_id: String::new(),
+            local_id: String::new(),
+            stage: "idle".into(),
+            progress_pct: 0,
+            needs_hf_token: false,
+            error: None,
+            logs: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HfSearchResponse {
+    pub query: String,
+    pub sort: String,
+    pub mlx_only: bool,
+    pub results: Vec<CatalogModel>,
+    pub needs_hf_token: bool,
+    pub error: Option<String>,
+}
+
+fn dl_state() -> &'static Mutex<DownloadJobSnapshot> {
+    static STATE: OnceLock<Mutex<DownloadJobSnapshot>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DownloadJobSnapshot::default()))
+}
+
+pub fn download_job_snapshot() -> DownloadJobSnapshot {
+    dl_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn log_dl(stage: &str, pct: u8, line: impl Into<String>) {
+    let line = line.into();
+    let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.stage = stage.to_string();
+    st.progress_pct = pct;
+    st.logs.push(line);
+    if st.logs.len() > 160 {
+        let drop_n = st.logs.len() - 160;
+        st.logs.drain(..drop_n);
+    }
+}
+
+pub fn resolve_hf_token(override_tok: Option<&str>) -> Option<String> {
+    if let Some(t) = override_tok.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(t.to_string());
+    }
+    if let Some(t) = qwen4::load_prefs()
+        .hf_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(t);
+    }
+    if let Ok(t) = std::env::var("HF_TOKEN") {
+        let t = t.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let home = qwen4::discovery_home();
+    for p in [
+        home.join(".cache/huggingface/token"),
+        home.join(".huggingface/token"),
+    ] {
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn mask_token(tok: &str) -> String {
+    let chars: Vec<char> = tok.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..5].iter().collect();
+    let tail: String = chars[chars.len() - 3..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+pub fn set_hf_token(token: &str) -> Result<Value, String> {
+    let mut prefs = qwen4::load_prefs();
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        prefs.hf_token = None;
+    } else {
+        prefs.hf_token = Some(trimmed.to_string());
+    }
+    qwen4::save_prefs(&prefs).map_err(|e| format!("saving HF token: {e:#}"))?;
+    let eff = resolve_hf_token(None);
+    Ok(json!({
+        "hf_token_configured": eff.is_some(),
+        "hf_token_masked": eff.as_deref().map(mask_token),
+        "say": if trimmed.is_empty() {
+            "Cleared saved Hugging Face token."
+        } else {
+            "Saved Hugging Face read token privately (0600)."
+        }
+    }))
+}
+
+fn history_path() -> PathBuf {
+    qwen4::qwen_root().join("model-history.json")
+}
+
+pub fn load_history() -> Vec<ModelHistoryEntry> {
+    std::fs::read_to_string(history_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn append_history(model_id: &str, action: &str) {
+    let mut list = load_history();
+    list.insert(
+        0,
+        ModelHistoryEntry {
+            model_id: model_id.to_string(),
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            action: action.to_string(),
+        },
+    );
+    if list.len() > 60 {
+        list.truncate(60);
+    }
+    let dir = qwen4::qwen_root();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(s) = serde_json::to_string_pretty(&list) {
+        let _ = crate::config::write_private(&history_path(), s);
+    }
+}
+
+pub fn infer_quant_tag(id: &str) -> String {
+    let low = id.to_ascii_lowercase();
+    for (pat, label) in [
+        ("oq8e", "oQ8e"),
+        ("oq6e", "oQ6e"),
+        ("oq4e", "oQ4e"),
+        ("oq3e", "oQ3e"),
+        ("8bit", "8-bit"),
+        ("6bit", "6-bit"),
+        ("5bit", "5-bit"),
+        ("4bit", "4-bit"),
+        ("3bit", "3-bit"),
+        ("2bit", "2-bit"),
+        ("1bit", "1-bit"),
+        ("bf16", "bf16"),
+        ("fp16", "fp16"),
+        ("q8_0", "Q8_0"),
+        ("q6_k", "Q6_K"),
+        ("q4_k", "Q4_K"),
+    ] {
+        if low.contains(pat) {
+            return label.to_string();
+        }
+    }
+    "MLX".to_string()
+}
+
+pub fn compute_ram_fit(est_gb: f64, ram_gb: u64) -> String {
+    if ram_gb == 0 || est_gb <= 0.0 {
+        return "great".to_string();
+    }
+    let r = ram_gb as f64;
+    if est_gb <= r * 0.55 {
+        "great".to_string()
+    } else if est_gb <= r * 0.72 {
+        "tight".to_string()
+    } else if est_gb <= r * 0.88 {
+        "needs_ple".to_string()
+    } else {
+        "too_large".to_string()
+    }
+}
+
+fn dir_size_bytes(path: &Path, depth: u8) -> u64 {
+    if depth > 4 {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p, depth + 1));
+            }
+        }
+    }
+    total
+}
+
+fn looks_like_model_dir(p: &Path) -> bool {
+    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if !real.is_dir() {
+        return false;
+    }
+    if real.join("config.json").is_file() || real.join("model.safetensors.index.json").is_file() {
+        return true;
+    }
+    std::fs::read_dir(&real)
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".safetensors") || n.ends_with(".gguf"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn is_chat_model_type(model_type: &str, id: &str) -> bool {
+    let mt = model_type.to_ascii_lowercase();
+    let low = id.to_ascii_lowercase();
+    if mt.contains("tts")
+        || mt.contains("asr")
+        || mt.contains("audio")
+        || mt.contains("embed")
+        || mt.contains("rerank")
+    {
+        return false;
+    }
+    if low.contains("-tts")
+        || low.contains("pocket-tts")
+        || low.contains("whisper")
+        || low.contains("parakeet")
+        || low.contains("embed")
+    {
+        return false;
+    }
+    true
+}
+
+fn fetch_omlx_models_detail(base_url: &str) -> (bool, BTreeMap<String, (String, Option<u64>)>) {
+    let endpoint = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(1500)))
+        .timeout_connect(Some(Duration::from_millis(900)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut map = BTreeMap::new();
+    let mut running = false;
+    if let Ok(mut resp) = agent.get(&endpoint).call() {
+        if resp.status().as_u16() == 200 {
+            running = true;
+            if let Ok(v) = resp.body_mut().read_json::<Value>() {
+                if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(Value::as_str) {
+                            if !id.is_empty() {
+                                let mt = item
+                                    .get("model_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("llm")
+                                    .to_string();
+                                let max_len = item.get("max_model_len").and_then(Value::as_u64);
+                                map.insert(id.to_string(), (mt, max_len));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (running, map)
+}
+
+pub fn list_installed_models() -> (bool, Vec<InstalledLocalModel>) {
+    let home = qwen4::discovery_home();
+    let app_home = crate::config::app_home();
+    let base = qwen4::resolve_base_url_for(&home);
+    let active_id = qwen4::active_model_id();
+    let (running, server_map) = fetch_omlx_models_detail(&base);
+
+    let mut dirs = qwen4::omlx_model_dirs(&home);
+    for extra in [
+        home.join("models/omlx/models"),
+        home.join("qwen4/models"),
+        app_home.join("qwen4/models"),
+    ] {
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+
+    let mut by_id: BTreeMap<String, InstalledLocalModel> = BTreeMap::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || by_id.contains_key(&name) {
+                continue;
+            }
+            if !looks_like_model_dir(&p) {
+                continue;
+            }
+            let is_symlink = std::fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let bytes = dir_size_bytes(&real, 0);
+            let size_gb = ((bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+            let (server_mt, max_len) = server_map
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| ("llm".to_string(), None));
+            let loaded_in_server = server_map.contains_key(&name);
+            let chat_capable = is_chat_model_type(&server_mt, &name);
+            by_id.insert(
+                name.clone(),
+                InstalledLocalModel {
+                    id: name.clone(),
+                    path: p.to_string_lossy().into_owned(),
+                    is_symlink,
+                    size_gb,
+                    model_type: server_mt,
+                    max_model_len: max_len,
+                    quant: infer_quant_tag(&name),
+                    active: name == active_id,
+                    loaded_in_server,
+                    is_chat_capable: chat_capable,
+                },
+            );
+        }
+    }
+
+    // Also include any live server models not discovered in standard dirs
+    for (id, (mt, max_len)) in &server_map {
+        if !by_id.contains_key(id) {
+            let chat_capable = is_chat_model_type(mt, id);
+            by_id.insert(
+                id.clone(),
+                InstalledLocalModel {
+                    id: id.clone(),
+                    path: String::new(),
+                    is_symlink: false,
+                    size_gb: 0.0,
+                    model_type: mt.clone(),
+                    max_model_len: *max_len,
+                    quant: infer_quant_tag(id),
+                    active: id == &active_id,
+                    loaded_in_server: true,
+                    is_chat_capable: chat_capable,
+                },
+            );
+        }
+    }
+
+    let mut list: Vec<InstalledLocalModel> = by_id.into_values().collect();
+    list.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(b.is_chat_capable.cmp(&a.is_chat_capable))
+            .then(a.id.cmp(&b.id))
+    });
+    (running, list)
+}
+
+pub fn select_active_model(model_id: &str) -> Result<Value, String> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return Err("model_id is required".into());
+    }
+    let home = qwen4::discovery_home();
+    let mut prefs = qwen4::load_prefs();
+    prefs.model = Some(trimmed.to_string());
+    qwen4::save_prefs(&prefs).map_err(|e| format!("saving prefs: {e:#}"))?;
+
+    // Update ~/.omlx/model_settings.json default marker without clobbering per-model tuning.
+    let mpath = qwen4::omlx_model_settings_path(&home);
+    let mut doc: Value = std::fs::read_to_string(&mpath)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"version": 3, "models": {}}));
+    if !doc.is_object() {
+        doc = json!({"version": 3, "models": {}});
+    }
+    if doc.get("models").and_then(Value::as_object).is_none() {
+        doc["models"] = json!({});
+    }
+    if let Some(models_obj) = doc["models"].as_object_mut() {
+        for (k, v) in models_obj.iter_mut() {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("is_default".into(), json!(k == trimmed));
+            }
+        }
+        let mut entry = models_obj
+            .get(trimmed)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("trust_remote_code".into(), json!(true));
+        entry.insert("is_default".into(), json!(true));
+        models_obj.insert(trimmed.to_string(), Value::Object(entry));
+    }
+    if let Some(parent) = mpath.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        &mpath,
+        serde_json::to_string_pretty(&doc).unwrap_or_default(),
+    );
+
+    append_history(trimmed, "selected");
+    Ok(json!({
+        "active_model": trimmed,
+        "say": format!("Switched active local MLX model to {trimmed}.")
+    }))
+}
+
+pub fn curated_catalog(ram_gb: u64, installed_ids: &HashSet<String>) -> Vec<CatalogModel> {
+    struct Entry {
+        repo_id: &'static str,
+        name: &'static str,
+        family: &'static str,
+        quant: &'static str,
+        est_gb: f64,
+        min_ram_gb: u64,
+        tag: &'static str,
+        summary: &'static str,
+        downloads: u64,
+        likes: u64,
+    }
+    const ITEMS: &[Entry] = &[
+        Entry {
+            repo_id: "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+            name: "Qwen4 35B-A3B (oQ6e MTP)",
+            family: "Qwen4",
+            quant: "oQ6e",
+            est_gb: 45.0,
+            min_ram_gb: 64,
+            tag: "Flagship",
+            summary: "1M ctx multimodal MoE (3.8B active) · best coding accuracy + Looped T=2",
+            downloads: 20_000,
+            likes: 30,
+        },
+        Entry {
+            repo_id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            name: "Qwen4 35B-A3B (oQ4e MTP)",
+            family: "Qwen4",
+            quant: "oQ4e",
+            est_gb: 31.0,
+            min_ram_gb: 48,
+            tag: "Most Popular Qwen4",
+            summary: "#1 downloaded Qwen4 MLX quant · fast 4-bit MTP with PLE SSD offload",
+            downloads: 66_400,
+            likes: 167,
+        },
+        Entry {
+            repo_id: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+            name: "Qwen4 35B-A3B (oQ8e MTP)",
+            family: "Qwen4",
+            quant: "oQ8e",
+            est_gb: 58.0,
+            min_ram_gb: 96,
+            tag: "Max Precision",
+            summary: "Near-lossless 8-bit Qwen4 MTP for 96–192+ GB Apple Silicon",
+            downloads: 13_400,
+            likes: 30,
+        },
+        Entry {
+            repo_id: "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+            name: "Qwen4 35B-A3B (oQ3e MTP)",
+            family: "Qwen4",
+            quant: "oQ3e",
+            est_gb: 23.0,
+            min_ram_gb: 32,
+            tag: "Compact",
+            summary: "Ultra-lean 3-bit Qwen4 MTP built for 32–48 GB Macs",
+            downloads: 5_600,
+            likes: 12,
+        },
+        Entry {
+            repo_id: "dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp",
+            name: "Qwen4 35B-A3B Uncensored (oQ4e)",
+            family: "Qwen4 Uncensored",
+            quant: "oQ4e",
+            est_gb: 31.0,
+            min_ram_gb: 48,
+            tag: "Abliterated",
+            summary: "MLX counterpart to Qwen4-35B-A3B-Uncensored · multimodal, unrestricted",
+            downloads: 9_200,
+            likes: 19,
+        },
+        Entry {
+            repo_id: "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+            name: "Qwen4 35B-A3B Abliterated MLX",
+            family: "Qwen4 Uncensored",
+            quant: "MLX",
+            est_gb: 32.0,
+            min_ram_gb: 48,
+            tag: "Trending",
+            summary: "Top-trending abliterated Qwen4 MLX variant on Hugging Face",
+            downloads: 4_500,
+            likes: 111,
+        },
+        Entry {
+            repo_id: "lmstudio-community/Qwen3.8-27B-MLX-4bit",
+            name: "Qwen3.8 27B (MLX 4-bit)",
+            family: "Qwen3.8",
+            quant: "4-bit",
+            est_gb: 16.0,
+            min_ram_gb: 24,
+            tag: "2.3M Downloads",
+            summary: "Most downloaded dense 27B MLX reasoning & coding model on HF",
+            downloads: 2_290_000,
+            likes: 119,
+        },
+        Entry {
+            repo_id: "mlx-community/Qwen3.8-27B-4bit",
+            name: "Qwen3.8 27B (mlx-community 4-bit)",
+            family: "Qwen3.8",
+            quant: "4-bit",
+            est_gb: 16.0,
+            min_ram_gb: 24,
+            tag: "1.27M Downloads",
+            summary: "Official mlx-community 4-bit Qwen3.8-27B with strong tool calling",
+            downloads: 1_273_000,
+            likes: 266,
+        },
+        Entry {
+            repo_id: "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+            name: "Gemma 4 E4B Instruct (4-bit)",
+            family: "Gemma 4",
+            quant: "4-bit",
+            est_gb: 5.5,
+            min_ram_gb: 16,
+            tag: "Ultra Fast",
+            summary: "1.23M+ downloads · super fast multimodal helper for 16–32 GB Macs",
+            downloads: 1_235_000,
+            likes: 34,
+        },
+        Entry {
+            repo_id: "prism-ml/Ternary-Bonsai-27B-mlx-2bit",
+            name: "Ternary Bonsai 27B (2-bit MLX)",
+            family: "Bonsai",
+            quant: "2-bit",
+            est_gb: 8.5,
+            min_ram_gb: 16,
+            tag: "2-bit Extreme",
+            summary: "954k+ downloads · 27B capability packed into ~8.5 GB MLX footprint",
+            downloads: 954_000,
+            likes: 212,
+        },
+    ];
+
+    ITEMS
+        .iter()
+        .map(|it| {
+            let local_id = it
+                .repo_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(it.repo_id)
+                .to_string();
+            let installed = installed_ids.contains(&local_id)
+                || installed_ids.contains(&it.repo_id.replace('/', "--"));
+            CatalogModel {
+                repo_id: it.repo_id.to_string(),
+                local_id,
+                name: it.name.to_string(),
+                family: it.family.to_string(),
+                quant: it.quant.to_string(),
+                est_gb: it.est_gb,
+                min_ram_gb: it.min_ram_gb,
+                ram_fit: compute_ram_fit(it.est_gb, ram_gb),
+                summary: it.summary.to_string(),
+                tag: it.tag.to_string(),
+                hf_url: format!("https://huggingface.co/{}", it.repo_id),
+                installed,
+                downloads: Some(it.downloads),
+                likes: Some(it.likes),
+                trending_score: None,
+                gated: false,
+            }
+        })
+        .collect()
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+pub fn estimate_size_gb_from_id(id: &str) -> f64 {
+    let low = id.to_ascii_lowercase();
+    let params_b: f64 = if low.contains("72b") || low.contains("70b") {
+        70.0
+    } else if low.contains("35b") {
+        35.0
+    } else if low.contains("32b") {
+        32.0
+    } else if low.contains("27b") {
+        27.0
+    } else if low.contains("14b") {
+        14.0
+    } else if low.contains("8b") || low.contains("7b") {
+        8.0
+    } else if low.contains("4b") || low.contains("e4b") {
+        4.5
+    } else if low.contains("2b") || low.contains("1.7b") {
+        2.0
+    } else {
+        16.0
+    };
+    let bpw: f64 = if low.contains("oq8") || low.contains("8bit") || low.contains("q8") {
+        1.15
+    } else if low.contains("oq6") || low.contains("6bit") || low.contains("q6") {
+        0.85
+    } else if low.contains("5bit") {
+        0.72
+    } else if low.contains("oq4") || low.contains("4bit") || low.contains("q4") {
+        0.60
+    } else if low.contains("oq3") || low.contains("3bit") {
+        0.48
+    } else if low.contains("2bit") {
+        0.32
+    } else if low.contains("1bit") {
+        0.20
+    } else if low.contains("bf16") || low.contains("fp16") {
+        2.1
+    } else {
+        0.65
+    };
+    // Qwen4 includes ~20.5B PLE table (~12-18 GB extra)
+    let ple_extra = if low.contains("qwen4") { 14.0 } else { 0.0 };
+    (((params_b * bpw) + ple_extra) * 10.0).round() / 10.0
+}
+
+pub fn parse_hf_search_items(
+    arr: &[Value],
+    ram_gb: u64,
+    installed_ids: &HashSet<String>,
+) -> Vec<CatalogModel> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(repo_id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let local_id = repo_id.rsplit('/').next().unwrap_or(repo_id).to_string();
+        let author = repo_id.split('/').next().unwrap_or("hf");
+        let downloads = item.get("downloads").and_then(Value::as_u64).unwrap_or(0);
+        let likes = item.get("likes").and_then(Value::as_u64).unwrap_or(0);
+        let trending = item.get("trendingScore").and_then(Value::as_f64);
+        let gated = match item.get("gated") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => !s.is_empty() && s != "false",
+            _ => false,
+        };
+        let pipeline = item
+            .get("pipeline_tag")
+            .and_then(Value::as_str)
+            .unwrap_or("text-generation");
+        let est_gb = item
+            .pointer("/safetensors/total")
+            .and_then(Value::as_u64)
+            .map(|p| ((p as f64 * 0.65 / 1_000_000_000.0) * 10.0).round() / 10.0)
+            .filter(|gb| *gb > 0.5)
+            .unwrap_or_else(|| estimate_size_gb_from_id(repo_id));
+        let quant = infer_quant_tag(repo_id);
+        let installed = installed_ids.contains(&local_id)
+            || installed_ids.contains(&repo_id.replace('/', "--"));
+        let tag = if gated {
+            "Gated (Token)".to_string()
+        } else if let Some(ts) = trending.filter(|t| *t >= 20.0) {
+            format!("Trending {:.0}", ts)
+        } else {
+            quant.clone()
+        };
+        let summary = format!("by {author} · {pipeline}");
+        out.push(CatalogModel {
+            repo_id: repo_id.to_string(),
+            local_id: local_id.clone(),
+            name: local_id,
+            family: author.to_string(),
+            quant,
+            est_gb,
+            min_ram_gb: (est_gb * 1.35).ceil() as u64,
+            ram_fit: compute_ram_fit(est_gb, ram_gb),
+            summary,
+            tag,
+            hf_url: format!("https://huggingface.co/{repo_id}"),
+            installed,
+            downloads: Some(downloads),
+            likes: Some(likes),
+            trending_score: trending,
+            gated,
+        });
+    }
+    out
+}
+
+pub fn search_hf_models(
+    query: &str,
+    sort: &str,
+    mlx_only: bool,
+    limit: usize,
+) -> HfSearchResponse {
+    let q = query.trim();
+    let sort_key = match sort.trim().to_ascii_lowercase().as_str() {
+        "likes" => "likes",
+        "trending" | "trendingscore" | "trending_score" => "trendingScore",
+        _ => "downloads",
+    };
+    let lim = limit.clamp(1, 30);
+    let ram_gb = qwen4::detect_ram_gb(qwen4::current_platform());
+    let (_, installed) = list_installed_models();
+    let installed_ids: HashSet<String> = installed.iter().map(|m| m.id.clone()).collect();
+
+    let mut url = format!(
+        "https://huggingface.co/api/models?sort={sort_key}&direction=-1&limit={lim}"
+    );
+    if mlx_only {
+        url.push_str("&filter=mlx");
+    }
+    if !q.is_empty() {
+        url.push_str("&search=");
+        url.push_str(&urlencode(q));
+    }
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut req = agent.get(&url).header("User-Agent", "GodTerm/0.5");
+    if let Some(tok) = resolve_hf_token(None) {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+
+    match req.call() {
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            if code == 401 || code == 403 {
+                return HfSearchResponse {
+                    query: q.to_string(),
+                    sort: sort_key.to_string(),
+                    mlx_only,
+                    results: vec![],
+                    needs_hf_token: true,
+                    error: Some(
+                        "Hugging Face returned 401/403 — please add a Hugging Face Read Token."
+                            .into(),
+                    ),
+                };
+            }
+            if code != 200 {
+                return HfSearchResponse {
+                    query: q.to_string(),
+                    sort: sort_key.to_string(),
+                    mlx_only,
+                    results: vec![],
+                    needs_hf_token: false,
+                    error: Some(format!("Hugging Face API returned HTTP {code}")),
+                };
+            }
+            match resp.body_mut().read_json::<Value>() {
+                Ok(Value::Array(arr)) => HfSearchResponse {
+                    query: q.to_string(),
+                    sort: sort_key.to_string(),
+                    mlx_only,
+                    results: parse_hf_search_items(&arr, ram_gb, &installed_ids),
+                    needs_hf_token: false,
+                    error: None,
+                },
+                Ok(_) => HfSearchResponse {
+                    query: q.to_string(),
+                    sort: sort_key.to_string(),
+                    mlx_only,
+                    results: vec![],
+                    needs_hf_token: false,
+                    error: Some("Unexpected Hugging Face response shape".into()),
+                },
+                Err(e) => HfSearchResponse {
+                    query: q.to_string(),
+                    sort: sort_key.to_string(),
+                    mlx_only,
+                    results: vec![],
+                    needs_hf_token: false,
+                    error: Some(format!("Parsing HF response failed: {e}")),
+                },
+            }
+        }
+        Err(e) => HfSearchResponse {
+            query: q.to_string(),
+            sort: sort_key.to_string(),
+            mlx_only,
+            results: vec![],
+            needs_hf_token: false,
+            error: Some(format!("Could not reach Hugging Face: {e}")),
+        },
+    }
+}
+
+pub fn validate_repo_id(repo_id: &str) -> Result<(String, String), String> {
+    let trimmed = repo_id.trim().trim_start_matches("https://huggingface.co/");
+    let trimmed = trimmed.trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2
+        || parts[0].is_empty()
+        || parts[1].is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace())
+    {
+        return Err("repo_id must look like 'owner/model-name' (e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp)".into());
+    }
+    Ok((trimmed.to_string(), parts[1].to_string()))
+}
+
+pub fn download_model(repo_id: &str, hf_token_override: Option<&str>) -> Result<DownloadJobSnapshot, String> {
+    let (clean_repo, local_id) = validate_repo_id(repo_id)?;
+    {
+        let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            return Ok(st.clone());
+        }
+        *st = DownloadJobSnapshot {
+            running: true,
+            done: false,
+            ok: false,
+            repo_id: clean_repo.clone(),
+            local_id: local_id.clone(),
+            stage: "starting".into(),
+            progress_pct: 5,
+            needs_hf_token: false,
+            error: None,
+            logs: vec![format!("Starting Hugging Face download for {clean_repo}…")],
+        };
+    }
+
+    if let Some(t) = hf_token_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = set_hf_token(t);
+    }
+    let token = resolve_hf_token(hf_token_override);
+
+    std::thread::spawn(move || {
+        let home = qwen4::discovery_home();
+        let app_home = crate::config::app_home();
+        let omlx_dir = qwen4::omlx_model_dirs(&home)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| home.join("models/omlx/models"));
+        let _ = std::fs::create_dir_all(&omlx_dir);
+        let dest = omlx_dir.join(&local_id);
+
+        log_dl(
+            "downloading",
+            15,
+            format!("Target directory: {}", dest.display()),
+        );
+
+        let py_candidates = if cfg!(windows) {
+            vec![
+                app_home.join("qwen4/.venv/Scripts/python.exe"),
+                home.join("qwen4/.venv/Scripts/python.exe"),
+                PathBuf::from("python"),
+                PathBuf::from("python3"),
+            ]
+        } else {
+            vec![
+                app_home.join("qwen4/.venv/bin/python"),
+                home.join("qwen4/.venv/bin/python"),
+                PathBuf::from("/opt/homebrew/bin/python3"),
+                PathBuf::from("/usr/bin/python3"),
+                PathBuf::from("python3"),
+            ]
+        };
+        let py = py_candidates
+            .iter()
+            .find(|p| p.is_file() || p.to_str() == Some("python3") || p.to_str() == Some("python"))
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+
+        let script = r#"
+import os, sys
+from huggingface_hub import snapshot_download
+repo = sys.argv[1]
+dest = sys.argv[2]
+tok = os.environ.get("HF_TOKEN") or None
+print(f"Fetching {repo} -> {dest}", flush=True)
+snapshot_download(repo_id=repo, local_dir=dest, token=tok)
+print("DOWNLOAD_COMPLETE", flush=True)
+"#;
+
+        let mut cmd = Command::new(&py);
+        cmd.args(["-c", script, &clean_repo])
+            .arg(&dest)
+            .env("HF_HUB_ENABLE_HF_TRANSFER", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref tok) = token {
+            cmd.env("HF_TOKEN", tok);
+        }
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let mut saw_auth_err = false;
+                if let Some(stderr) = child.stderr.take() {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let l = line.trim().to_string();
+                        if l.is_empty() {
+                            continue;
+                        }
+                        let low = l.to_ascii_lowercase();
+                        if low.contains("401")
+                            || low.contains("403")
+                            || low.contains("gated")
+                            || low.contains("unauthorized")
+                            || low.contains("repository not found")
+                        {
+                            saw_auth_err = true;
+                        }
+                        log_dl("downloading", 55, l);
+                    }
+                }
+                let status = child.wait();
+                let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.running = false;
+                st.done = true;
+                if status.map(|s| s.success()).unwrap_or(false) {
+                    st.ok = true;
+                    st.stage = "complete".into();
+                    st.progress_pct = 100;
+                    st.logs
+                        .push(format!("Installed {local_id} in {}", dest.display()));
+                    drop(st);
+                    append_history(&local_id, "downloaded");
+                } else {
+                    st.ok = false;
+                    st.stage = "error".into();
+                    st.needs_hf_token = saw_auth_err;
+                    st.error = Some(if saw_auth_err {
+                        "This model requires a Hugging Face Read Token (401/403 or gated repo). Add your token and retry.".into()
+                    } else {
+                        format!("Download failed for {clean_repo}. Check logs above.")
+                    });
+                }
+            }
+            Err(e) => {
+                let mut st = dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.running = false;
+                st.done = true;
+                st.ok = false;
+                st.stage = "error".into();
+                st.error = Some(format!("Failed to launch download helper: {e}"));
+            }
+        }
+    });
+
+    Ok(download_job_snapshot())
+}
+
+pub fn delete_model(model_id: &str, delete_files: bool) -> Result<Value, String> {
+    let id = model_id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid model_id".into());
+    }
+    let active = qwen4::active_model_id();
+    if id == active {
+        return Err(format!(
+            "Cannot delete active model '{id}'. Switch to another model first."
+        ));
+    }
+
+    let home = qwen4::discovery_home();
+    let app_home = crate::config::app_home();
+    let mut dirs = qwen4::omlx_model_dirs(&home);
+    for extra in [
+        home.join("models/omlx/models"),
+        home.join("qwen4/models"),
+        app_home.join("qwen4/models"),
+    ] {
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+
+    let mut removed_any = false;
+    let mut freed_bytes: u64 = 0;
+    for dir in dirs {
+        let candidate = dir.join(id);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(&candidate).ok();
+            let _ = std::fs::remove_file(&candidate);
+            removed_any = true;
+            if delete_files {
+                if let Some(real) = target.filter(|t| t.is_dir() && looks_like_model_dir(t)) {
+                    freed_bytes = freed_bytes.saturating_add(dir_size_bytes(&real, 0));
+                    let _ = std::fs::remove_dir_all(&real);
+                }
+            }
+        } else if meta.is_dir() && looks_like_model_dir(&candidate) {
+            freed_bytes = freed_bytes.saturating_add(dir_size_bytes(&candidate, 0));
+            std::fs::remove_dir_all(&candidate)
+                .map_err(|e| format!("deleting {}: {e}", candidate.display()))?;
+            removed_any = true;
+        }
+    }
+
+    if !removed_any {
+        return Err(format!("Model '{id}' not found in local oMLX model folders."));
+    }
+
+    let freed_gb = ((freed_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+    append_history(id, "deleted");
+    Ok(json!({
+        "deleted": id,
+        "freed_gb": freed_gb,
+        "say": if freed_gb > 0.0 {
+            format!("Deleted {id} (freed {freed_gb:.1} GB).")
+        } else {
+            format!("Unlinked {id} from oMLX models.")
+        }
+    }))
+}
+
+#[derive(Default)]
+struct RawAcc {
+    total_turns: u64,
+    success_turns: u64,
+    failed_turns: u64,
+    oom_aborts: u64,
+    throttled_events: u64,
+    total_out: u64,
+    total_sec: f64,
+    peak_tps: f64,
+    max_ctx: u64,
+    hit_sum: f64,
+    hit_cnt: u64,
+    last_used: String,
+}
+
+fn parse_u64_key(line: &str, key: &str) -> Option<u64> {
+    let idx = line.find(key)? + key.len();
+    let d: String = line[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    d.parse().ok()
+}
+
+pub fn parse_omlx_logs_to_stats(
+    logs: &[&str],
+    installed_ids: &HashSet<String>,
+    active_id: &str,
+) -> Vec<ModelStats> {
+    let mut accs: BTreeMap<String, RawAcc> = BTreeMap::new();
+    let mut last_model = active_id.to_string();
+    let mut pending_cached: u64 = 0;
+    let mut pending_total: u64 = 0;
+
+    for text in logs {
+        for line in text.lines() {
+            let ts = if line.len() >= 19
+                && line.as_bytes()[4] == b'-'
+                && line.as_bytes()[10] == b' '
+            {
+                &line[..19]
+            } else {
+                ""
+            };
+
+            if line.contains("Prefix cache restore for ") {
+                let c = parse_u64_key(line, "cached=").unwrap_or(0);
+                let s = parse_u64_key(line, "suffix=").unwrap_or(0);
+                pending_cached = c;
+                pending_total = c.saturating_add(s);
+                continue;
+            }
+
+            if line.contains("Prefill throttled for ") || line.contains("adaptive_prefill_throttle")
+            {
+                if !last_model.is_empty() {
+                    accs.entry(last_model.clone()).or_default().throttled_events += 1;
+                }
+                continue;
+            }
+
+            if line.contains("Aborted ") && line.contains("memory pressure") {
+                if !last_model.is_empty() {
+                    accs.entry(last_model.clone()).or_default().oom_aborts += 1;
+                }
+                continue;
+            }
+
+            // Look for: `Anthropic message: model=<M>, <OUT> tokens in <SEC>s (<TPS> tok/s)`
+            // or `Chat completion: model=<M>, <OUT> tokens in <SEC>s (<TPS> tok/s)`
+            if let Some(m_idx) = line.find("model=") {
+                if line.contains("Anthropic message:") || line.contains("Chat completion:") {
+                    let rest = &line[m_idx + 6..];
+                    let Some(comma) = rest.find(',') else {
+                        continue;
+                    };
+                    let model = rest[..comma].trim().to_string();
+                    if model.is_empty() {
+                        continue;
+                    }
+                    last_model = model.clone();
+                    let after = &rest[comma + 1..];
+                    let out_toks = after
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    let sec = after
+                        .find(" tokens in ")
+                        .and_then(|i| {
+                            let s: String = after[i + 11..]
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                                .collect();
+                            s.parse::<f64>().ok()
+                        })
+                        .unwrap_or(0.0);
+                    let tps = after
+                        .find(" tok/s)")
+                        .and_then(|i| {
+                            let before = &after[..i];
+                            let open = before.rfind('(')?;
+                            before[open + 1..].trim().parse::<f64>().ok()
+                        })
+                        .unwrap_or(0.0);
+
+                    let a = accs.entry(model).or_default();
+                    a.total_turns += 1;
+                    if out_toks > 0 {
+                        a.success_turns += 1;
+                        a.total_out += out_toks;
+                        a.total_sec += sec;
+                        if tps > a.peak_tps {
+                            a.peak_tps = tps;
+                        }
+                    } else {
+                        a.failed_turns += 1;
+                    }
+                    if pending_total > 0 {
+                        if pending_total > a.max_ctx {
+                            a.max_ctx = pending_total;
+                        }
+                        a.hit_sum += 100.0 * (pending_cached as f64 / pending_total as f64);
+                        a.hit_cnt += 1;
+                    }
+                    if !ts.is_empty() && ts > a.last_used.as_str() {
+                        a.last_used = ts.to_string();
+                    }
+                    pending_cached = 0;
+                    pending_total = 0;
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<ModelStats> = accs
+        .into_iter()
+        .map(|(model_id, a)| {
+            let success_rate = if a.total_turns > 0 {
+                ((a.success_turns as f64 / a.total_turns as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let avg_tps = if a.total_sec > 0.0 {
+                ((a.total_out as f64 / a.total_sec) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let avg_hit = if a.hit_cnt > 0 {
+                ((a.hit_sum / a.hit_cnt as f64) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            ModelStats {
+                installed: installed_ids.contains(&model_id),
+                active: model_id == active_id,
+                model_id,
+                total_turns: a.total_turns,
+                success_turns: a.success_turns,
+                failed_turns: a.failed_turns,
+                oom_aborts: a.oom_aborts,
+                throttled_events: a.throttled_events,
+                success_rate_pct: success_rate,
+                avg_tok_per_sec: avg_tps,
+                peak_tok_per_sec: (a.peak_tps * 10.0).round() / 10.0,
+                total_output_tokens: a.total_out,
+                total_gpu_minutes: ((a.total_sec / 60.0) * 10.0).round() / 10.0,
+                max_context_tokens: a.max_ctx,
+                avg_cache_hit_pct: avg_hit,
+                last_used: a.last_used,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.last_used
+            .cmp(&a.last_used)
+            .then(b.total_turns.cmp(&a.total_turns))
+    });
+    out
+}
+
+pub fn compute_model_stats(installed_ids: &HashSet<String>, active_id: &str) -> Vec<ModelStats> {
+    let home = qwen4::discovery_home();
+    let app_home = crate::config::app_home();
+
+    let mut files: Vec<PathBuf> = vec![];
+    // Older ~/.omlx/logs/server.log.* first, then live ~/.godterm/qwen4/omlx_server.log
+    let omlx_log_dir = home.join(".omlx/logs");
+    if let Ok(rd) = std::fs::read_dir(&omlx_log_dir) {
+        let mut hist: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("server.log."))
+            })
+            .collect();
+        hist.sort();
+        files.extend(hist);
+    }
+    let live_log = app_home.join("qwen4/omlx_server.log");
+    if live_log.is_file() {
+        files.push(live_log);
+    } else {
+        let fallback = omlx_log_dir.join("server.log");
+        if fallback.is_file() {
+            files.push(fallback);
+        }
+    }
+
+    let mut texts: Vec<String> = Vec::with_capacity(files.len());
+    for p in files {
+        // Cap per-file read at 8 MB tail so status stays instant even after weeks of logging
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.len() > 8 * 1024 * 1024 {
+                use std::io::{Read, Seek, SeekFrom};
+                if let Ok(mut f) = std::fs::File::open(&p) {
+                    let _ = f.seek(SeekFrom::End(-(8 * 1024 * 1024)));
+                    let mut buf = Vec::new();
+                    if f.read_to_end(&mut buf).is_ok() {
+                        texts.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                }
+            } else if let Ok(t) = std::fs::read_to_string(&p) {
+                texts.push(t);
+            }
+        }
+    }
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    parse_omlx_logs_to_stats(&refs, installed_ids, active_id)
+}
+
+pub fn status_json() -> Value {
+    let ram_gb = qwen4::detect_ram_gb(qwen4::current_platform());
+    let active_model = qwen4::active_model_id();
+    let (omlx_running, installed) = list_installed_models();
+    let installed_ids: HashSet<String> = installed.iter().map(|m| m.id.clone()).collect();
+    let curated = curated_catalog(ram_gb, &installed_ids);
+    let stats = compute_model_stats(&installed_ids, &active_model);
+    let history = load_history();
+    let tok = resolve_hf_token(None);
+
+    json!({
+        "active_model": active_model,
+        "ram_gb": ram_gb,
+        "omlx_running": omlx_running,
+        "hf_token_configured": tok.is_some(),
+        "hf_token_masked": tok.as_deref().map(mask_token),
+        "installed": installed,
+        "curated": curated,
+        "stats": stats,
+        "history": history,
+        "download_job": download_job_snapshot(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_model_stats_and_success_rates() {
+        let log = concat!(
+            "2026-12-06 10:22:06,283 - omlx.scheduler - INFO - Prefix cache restore for r1: source=paged cached=100000 suffix=500 blocks=12\n",
+            "2026-12-06 10:22:14,484 - omlx.server - INFO - Anthropic message: model=Qwen4-35B-A3B-oQ6e-mtp, 400 tokens in 10.00s (40.0 tok/s)\n",
+            "2026-12-06 10:27:30,905 - omlx.engine_core - WARNING - Aborted 1 requests due to memory pressure\n",
+            "2026-12-06 10:27:30,909 - omlx.server - INFO - Anthropic message: model=Qwen4-35B-A3B-oQ6e-mtp, 0 tokens in 299.06s (0.0 tok/s)\n",
+            "2026-12-06 11:00:01,100 - omlx.scheduler - INFO - Prefix cache restore for r2: source=paged cached=50000 suffix=200 blocks=6\n",
+            "2026-12-06 11:00:05,100 - omlx.server - INFO - Anthropic message: model=Qwen3.8-Flash-Next-oQ4e-mtp, 200 tokens in 4.00s (50.0 tok/s)\n"
+        );
+        let mut inst = HashSet::new();
+        inst.insert("Qwen4-35B-A3B-oQ6e-mtp".to_string());
+        let stats = parse_omlx_logs_to_stats(&[log], &inst, "Qwen4-35B-A3B-oQ6e-mtp");
+        assert_eq!(stats.len(), 2);
+        // Sorted by last_used desc -> Qwen3.8 first
+        assert_eq!(stats[0].model_id, "Qwen3.8-Flash-Next-oQ4e-mtp");
+        assert_eq!(stats[0].success_rate_pct, 100.0);
+        assert_eq!(stats[0].avg_tok_per_sec, 50.0);
+
+        let q4 = stats
+            .iter()
+            .find(|s| s.model_id == "Qwen4-35B-A3B-oQ6e-mtp")
+            .unwrap();
+        assert_eq!(q4.total_turns, 2);
+        assert_eq!(q4.success_turns, 1);
+        assert_eq!(q4.failed_turns, 1);
+        assert_eq!(q4.oom_aborts, 1);
+        assert_eq!(q4.success_rate_pct, 50.0);
+        assert_eq!(q4.avg_tok_per_sec, 40.0);
+        assert_eq!(q4.max_context_tokens, 100500);
+        assert!(q4.installed);
+        assert!(q4.active);
+    }
+
+    #[test]
+    fn parses_hf_search_payload_and_ram_fit() {
+        let payload = vec![json!({
+            "id": "dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp",
+            "downloads": 9191,
+            "likes": 19,
+            "trendingScore": 35.0,
+            "gated": false,
+            "pipeline_tag": "image-text-to-text"
+        })];
+        let items = parse_hf_search_items(&payload, 128, &HashSet::new());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].local_id, "Qwen4-35B-A3B-Uncensored-oQ4e-mtp");
+        assert_eq!(items[0].quant, "oQ4e");
+        assert_eq!(items[0].ram_fit, "great");
+        assert_eq!(
+            items[0].hf_url,
+            "https://huggingface.co/dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp"
+        );
+        assert_eq!(mask_token("hf_1234567890abcdef"), "hf_12…def");
+    }
+
+    #[test]
+    fn validates_repo_ids_safely() {
+        assert!(validate_repo_id("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").is_ok());
+        assert!(validate_repo_id("https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp").is_ok());
+        assert!(validate_repo_id("../etc/passwd").is_err());
+        assert!(validate_repo_id("single-part").is_err());
+    }
+}

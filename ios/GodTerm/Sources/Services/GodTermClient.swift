@@ -47,6 +47,8 @@ final class GodTermClient: ObservableObject {
     @Published var activeCookies: [HTTPCookie] = []
     @Published var qwen4Options: Qwen4OptionsStatus?
     @Published var qwen4Busy: Bool = false
+    @Published var localModels: LocalModelsStatus?
+    @Published var localModelsBusy: Bool = false
 
     // Deep-link / Simulator test launch navigation hooks
     @Published var pendingOpenTabQuery: String?
@@ -960,6 +962,154 @@ final class GodTermClient: ObservableObject {
         let say = (res["say"] as? String) ?? "Fast-compacted \(tab.name)"
         showToast(say)
         return true
+    }
+
+    // MARK: - Local MLX Model Manager
+
+    func fetchLocalModels() async {
+        if isDemo {
+            if localModels == nil { localModels = .demo }
+            return
+        }
+        let res = await callTool("local_models_status", args: [:], timeoutSeconds: 20)
+        parseLocalModelsStatus(res)
+    }
+
+    func searchHuggingFaceModels(query: String, sort: String = "trendingScore", mlxOnly: Bool = true) async -> (results: [CatalogLocalModel], needsToken: Bool, error: String?) {
+        if isDemo {
+            let base = localModels?.curated ?? LocalModelsStatus.demo.curated
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let filtered = q.isEmpty ? base : base.filter { $0.repoId.lowercased().contains(q) || $0.name.lowercased().contains(q) }
+            return (filtered, false, nil)
+        }
+        let res = await callTool("local_models_search", args: [
+            "query": query,
+            "sort": sort,
+            "mlx_only": mlxOnly,
+            "limit": 20,
+        ], timeoutSeconds: 25)
+        let payload = (res["result"] as? [String: Any]) ?? res
+        let items = (payload["results"] as? [[String: Any]] ?? []).compactMap(CatalogLocalModel.parse)
+        let needsTok = payload["needs_hf_token"] as? Bool ?? false
+        let err = (payload["error"] as? String) ?? (res["error"] as? String)
+        return (items, needsTok, err)
+    }
+
+    func selectLocalModel(_ modelId: String, tab: GodTermTab? = nil) async {
+        if isDemo {
+            var cur = localModels ?? .demo
+            cur.activeModel = modelId
+            cur.installed = cur.installed.map { m in
+                var copy = m
+                copy.active = (m.id == modelId)
+                return copy
+            }
+            localModels = cur
+            qwen4Options?.activeModel = modelId
+            showToast("Active model: \(modelId)")
+            return
+        }
+        localModelsBusy = true
+        defer { localModelsBusy = false }
+        var args: [String: Any] = ["model_id": modelId]
+        if let tab { args["tab"] = tab.id }
+        let res = await callTool("local_models_select", args: args, timeoutSeconds: 25)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        if let st = res["status"] as? [String: Any] {
+            parseLocalModelsStatus(st)
+        }
+        qwen4Options?.activeModel = modelId
+        showToast((res["say"] as? String) ?? "Active model: \(modelId)")
+    }
+
+    func downloadLocalModel(repoId: String, hfToken: String? = nil) async {
+        if isDemo {
+            showToast("Downloading \(repoId) (Demo)")
+            return
+        }
+        localModelsBusy = true
+        defer { localModelsBusy = false }
+        var args: [String: Any] = ["repo_id": repoId]
+        if let hfToken, !hfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["hf_token"] = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let res = await callTool("local_models_download", args: args, timeoutSeconds: 25)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        if let st = res["status"] as? [String: Any] {
+            parseLocalModelsStatus(st)
+        }
+        showToast("Downloading \(repoId) on your Mac…")
+    }
+
+    func deleteLocalModel(_ modelId: String, deleteFiles: Bool = false) async {
+        if isDemo {
+            var cur = localModels ?? .demo
+            cur.installed.removeAll { $0.id == modelId }
+            localModels = cur
+            showToast("Removed \(modelId) (Demo)")
+            return
+        }
+        localModelsBusy = true
+        defer { localModelsBusy = false }
+        let res = await callTool("local_models_delete", args: [
+            "model_id": modelId,
+            "delete_files": deleteFiles,
+        ], timeoutSeconds: 25)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        if let st = res["status"] as? [String: Any] {
+            parseLocalModelsStatus(st)
+        }
+        showToast((res["say"] as? String) ?? "Removed \(modelId)")
+    }
+
+    func setHuggingFaceToken(_ token: String) async {
+        if isDemo {
+            var cur = localModels ?? .demo
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            cur.hfTokenConfigured = !trimmed.isEmpty
+            cur.hfTokenMasked = trimmed.isEmpty ? nil : "hf_••••"
+            localModels = cur
+            showToast(trimmed.isEmpty ? "Cleared HF token" : "Saved HF token")
+            return
+        }
+        let res = await callTool("local_models_set_token", args: ["hf_token": token], timeoutSeconds: 15)
+        if let err = res["error"] as? String, !err.isEmpty {
+            showToast(err)
+            return
+        }
+        if let st = res["status"] as? [String: Any] {
+            parseLocalModelsStatus(st)
+        }
+        showToast((res["say"] as? String) ?? "Updated Hugging Face token")
+    }
+
+    private func parseLocalModelsStatus(_ raw: [String: Any]) {
+        let p = (raw["result"] as? [String: Any]) ?? raw
+        guard let active = p["active_model"] as? String else { return }
+        let installed = (p["installed"] as? [[String: Any]] ?? []).compactMap(InstalledLocalModel.parse)
+        let curated = (p["curated"] as? [[String: Any]] ?? []).compactMap(CatalogLocalModel.parse)
+        let stats = (p["stats"] as? [[String: Any]] ?? []).compactMap(LocalModelStats.parse)
+        let dlJob = (p["download_job"] as? [String: Any]).map(LocalModelDownloadJob.parse)
+        localModels = LocalModelsStatus(
+            activeModel: active,
+            ramGb: p["ram_gb"] as? Int ?? 0,
+            omlxRunning: p["omlx_running"] as? Bool ?? false,
+            hfTokenConfigured: p["hf_token_configured"] as? Bool ?? false,
+            hfTokenMasked: p["hf_token_masked"] as? String,
+            installed: installed,
+            curated: curated,
+            stats: stats,
+            downloadJob: dlJob
+        )
     }
 
     // MARK: - Transcripts & Prompt Delivery

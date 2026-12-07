@@ -108,6 +108,9 @@ pub struct QwenPrefs {
     /// `None` = Auto (RAM-based recommendation), `Some(0)` = Off, `Some(10..=95)` = custom pct.
     #[serde(default)]
     pub auto_compact_pct: Option<u8>,
+    /// Optional Hugging Face read token (`hf_...`) stored privately (0600) for gated downloads & higher API limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_token: Option<String>,
 }
 
 impl Default for QwenPrefs {
@@ -120,6 +123,7 @@ impl Default for QwenPrefs {
             loop_cd_omega: 0.0,
             pending_restart: false,
             auto_compact_pct: None,
+            hf_token: None,
         }
     }
 }
@@ -620,15 +624,23 @@ pub fn probe_server(url: &str) -> ServerStatus {
     let has_qwen4 = models
         .iter()
         .any(|m| m.to_ascii_lowercase().contains("qwen4"));
-    let active_model = models
-        .iter()
-        .find(|m| *m == DEFAULT_MODEL_ID)
+    let pref_model = load_prefs().model.filter(|s| !s.trim().is_empty());
+    let active_model = pref_model
+        .as_ref()
+        .and_then(|pm| models.iter().find(|m| *m == pm).cloned())
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| *m == DEFAULT_MODEL_ID)
+                .cloned()
+        })
         .or_else(|| {
             models
                 .iter()
                 .find(|m| m.to_ascii_lowercase().contains("qwen4"))
+                .cloned()
         })
-        .cloned()
+        .or(pref_model)
         .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
 
     ServerStatus {
@@ -648,7 +660,7 @@ pub fn active_model_id() -> String {
     st.active_model
 }
 
-fn detect_ram_gb(platform: &str) -> u64 {
+pub fn detect_ram_gb(platform: &str) -> u64 {
     match platform {
         "macos" => Command::new("sysctl")
             .args(["-n", "hw.memsize"])
@@ -1224,6 +1236,22 @@ pub fn status_json(cfg: &crate::config::Config) -> Value {
     if let Some(act) = live_activity() {
         v["live_activity"] = serde_json::to_value(act).unwrap_or(Value::Null);
     }
+    let (_, installed) = crate::local_models::list_installed_models();
+    let chat_models: Vec<Value> = installed
+        .into_iter()
+        .filter(|m| m.is_chat_capable)
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "size_gb": m.size_gb,
+                "quant": m.quant,
+                "active": m.active,
+                "max_model_len": m.max_model_len,
+            })
+        })
+        .collect();
+    v["active_model"] = json!(active_model_id());
+    v["installed_models"] = Value::Array(chat_models);
     v
 }
 
@@ -2246,9 +2274,14 @@ pub fn read_options(
     let mut mtp_enabled = true;
     let mut turboquant_kv_enabled = false;
     let mut ple_ssd_offload = false;
+    let target_model = prefs
+        .model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MODEL_ID);
     if let Ok(txt) = std::fs::read_to_string(omlx_model_settings_path(home)) {
         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-            let m = &v["models"][DEFAULT_MODEL_ID];
+            let m = &v["models"][target_model];
             if let Some(b) = m["mtp_enabled"].as_bool() {
                 mtp_enabled = b;
             }
@@ -2430,8 +2463,13 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
         if doc.get("models").and_then(Value::as_object).is_none() {
             doc["models"] = json!({});
         }
+        let target_model = prefs
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
         let mut entry = doc["models"]
-            .get(DEFAULT_MODEL_ID)
+            .get(&target_model)
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
@@ -2445,7 +2483,7 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
         if let Some(b) = m_ple {
             entry.insert("qwen4_ple_ssd_offload".into(), json!(b));
         }
-        doc["models"][DEFAULT_MODEL_ID] = Value::Object(entry);
+        doc["models"][&target_model] = Value::Object(entry);
         if let Some(parent) = mpath.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

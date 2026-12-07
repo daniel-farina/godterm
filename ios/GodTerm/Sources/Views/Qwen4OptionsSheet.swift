@@ -4,6 +4,7 @@ struct Qwen4OptionsSheet: View {
     @EnvironmentObject private var client: GodTermClient
     @Environment(\.dismiss) private var dismiss
     @State private var showBusyConfirm = false
+    @State private var showModelManager = false
 
     private var anyQwenWorking: Bool {
         client.tabs.contains { $0.isQwen && $0.isWorking }
@@ -23,6 +24,7 @@ struct Qwen4OptionsSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if let opts = client.qwen4Options {
                         headerBanner(opts)
+                        modelManagerShortcut(opts)
                         loopDepthCard(opts)
                         togglesCard(opts)
                         autoCompactCard(opts)
@@ -55,6 +57,10 @@ struct Qwen4OptionsSheet: View {
             }
             .task {
                 await client.fetchQwen4Options()
+                await client.fetchLocalModels()
+            }
+            .sheet(isPresented: $showModelManager) {
+                LocalModelsSheet()
             }
             .alert("Reload oMLX Server?", isPresented: $showBusyConfirm) {
                 Button("Reload Now", role: .destructive) {
@@ -127,6 +133,40 @@ struct Qwen4OptionsSheet: View {
         .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
         .accessibilityIdentifier("qwen4HeaderBanner")
+    }
+
+    private func modelManagerShortcut(_ opts: Qwen4OptionsStatus) -> some View {
+        let count = client.localModels?.installed.filter(\.isChatCapable).count ?? 1
+        return Button {
+            Haptics.light()
+            showModelManager = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GodTermTheme.mauve)
+                    .frame(width: 34, height: 34)
+                    .background(GodTermTheme.mauve.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Local Model Manager")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(GodTermTheme.fg)
+                    Text("\(count) installed · Switch, search Hugging Face & reliability stats")
+                        .font(.caption)
+                        .foregroundStyle(GodTermTheme.dim)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(GodTermTheme.faint)
+            }
+            .padding(12)
+            .background(GodTermTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(GodTermTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("openLocalModelManagerButton")
     }
 
     private func loopDepthCard(_ opts: Qwen4OptionsStatus) -> some View {
