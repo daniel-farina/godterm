@@ -210,8 +210,13 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
             || ["approval", "waiting", "blocked", "confirm"].contains(label.lowercased())
     }
 
+    var hasBackgroundTask: Bool {
+        state.lowercased() == "background"
+    }
+
     var isWorking: Bool {
-        busy || ["working", "background", "busy"].contains(state.lowercased())
+        if hasBackgroundTask { return false }
+        return busy || ["working", "busy"].contains(state.lowercased())
     }
 
     var isReady: Bool {
@@ -267,6 +272,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
     var statusText: String {
         if needsAttention { return "Needs you" }
         if isWorking { return "Working" }
+        if hasBackgroundTask { return "Bg task" }
         if !label.isEmpty && label.lowercased() != "ready" { return label.capitalized }
         return "Ready"
     }

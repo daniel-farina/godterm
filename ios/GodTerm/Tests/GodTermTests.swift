@@ -726,4 +726,29 @@ final class GodTermTests: XCTestCase {
         )
         XCTAssertEqual(remote.requestURL(for: .thumbnail), "https://example.com/a.png")
     }
+
+    func testBackgroundTaskTabIsReadyNotWorking() {
+        let tab = GodTermTab(
+            uid: 11827,
+            id: "t11827",
+            name: "gamex",
+            folder: "~/gamex",
+            accountNumber: 1,
+            accountLabel: "Antigravity 1",
+            harness: "antigravity",
+            state: "background",
+            label: "background",
+            busy: true,
+            pinned: false,
+            running: true,
+            activeAt: 0,
+            preview: "",
+            model: "Gemini 4 Neon",
+            gitFacts: nil
+        )
+        XCTAssertTrue(tab.hasBackgroundTask)
+        XCTAssertFalse(tab.isWorking)
+        XCTAssertTrue(tab.isReady)
+        XCTAssertEqual(tab.statusText, "Bg task")
+    }
 }
