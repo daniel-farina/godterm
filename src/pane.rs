@@ -130,7 +130,10 @@ impl Activity {
 }
 
 pub fn asks_question(text: &str) -> bool {
-    text.contains("Enter to select") && text.contains("Esc to cancel")
+    (text.contains("Enter to select") && text.contains("Esc to cancel"))
+        || (text.contains("↑/↓ Navigate")
+            && text.contains("enter Select")
+            && text.contains("esc Cancel"))
 }
 
 pub fn detect_activity(text: &str) -> Activity {

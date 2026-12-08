@@ -52,6 +52,7 @@ final class GodTermClient: ObservableObject {
     @Published var qwen4Busy: Bool = false
     @Published var localModels: LocalModelsStatus?
     @Published var localModelsBusy: Bool = false
+    @Published var localFailedDeliveries: [String: [FailedDeliveryItem]] = [:]
 
     // Deep-link / Simulator test launch navigation hooks
     @Published var pendingOpenTabQuery: String?
@@ -394,6 +395,7 @@ final class GodTermClient: ObservableObject {
         reloginClearedTurnSignature = [:]
         chatImageCache.removeAllObjects()
         permanentlyFailedChatImagePaths.removeAll()
+        localFailedDeliveries.removeAll()
         for (_, task) in inFlightChatImages {
             task.cancel()
         }
@@ -867,6 +869,13 @@ final class GodTermClient: ObservableObject {
                     let age = (q["age_s"] as? NSNumber)?.intValue ?? 0
                     return QueuedPromptItem(id: qid, text: qtext, ageSeconds: age)
                 }
+                let failedItems: [FailedDeliveryItem] = (t["failed_deliveries"] as? [[String: Any]] ?? []).compactMap { f in
+                    guard let fid = (f["id"] as? NSNumber)?.intValue,
+                          let ftext = f["text"] as? String else { return nil }
+                    let ferr = (f["error"] as? String) ?? "Delivery failed"
+                    let age = (f["age_s"] as? NSNumber)?.intValue ?? 0
+                    return FailedDeliveryItem(id: fid, text: ftext, error: ferr, ageSeconds: age)
+                }
                 let loopsCount = (t["loops"] as? NSNumber)?.intValue ?? loopsByTabId[id] ?? 0
                 let sessionId = t["session_id"] as? String
                 let authExpired = t["auth_expired"] as? Bool ?? false
@@ -914,6 +923,7 @@ final class GodTermClient: ObservableObject {
                     positionIndex: posIndex,
                     queuedPrompts: max(queuedPrompts, queueItems.count),
                     queue: queueItems,
+                    failedDeliveries: failedItems,
                     loopsCount: loopsCount,
                     scheduledJobsCount: liveJobsByTabName[name] ?? 0,
                     pausedJobsCount: pausedJobsByTabName[name] ?? 0,
@@ -1915,8 +1925,27 @@ final class GodTermClient: ObservableObject {
         if !imagePaths.isEmpty {
             args["images"] = imagePaths
         }
-        let resp = await callTool("send_prompt", args: args, timeoutSeconds: 30)
-        let errStr = (resp["error"] as? String) ?? ((resp["result"] as? [String: Any])?["error"] as? String) ?? ""
+        var resp = await callTool("send_prompt", args: args, timeoutSeconds: 20)
+        var errStr = (resp["error"] as? String) ?? ((resp["result"] as? [String: Any])?["error"] as? String) ?? ""
+
+        // Automatic 1× retry on transient network/socket drop or timeout
+        let isTransient = errStr.localizedCaseInsensitiveContains("timed out")
+            || errStr.localizedCaseInsensitiveContains("disconnected")
+            || errStr.localizedCaseInsensitiveContains("not connected")
+        if isTransient {
+            if status != .connected {
+                for _ in 0..<6 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    if status == .connected { break }
+                }
+            } else {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            if status == .connected {
+                resp = await callTool("send_prompt", args: args, timeoutSeconds: 20)
+                errStr = (resp["error"] as? String) ?? ((resp["result"] as? [String: Any])?["error"] as? String) ?? ""
+            }
+        }
 
         // Clean fallback for older Mac servers that don't support mode="now"/"interrupt" yet
         if (mode == .now || mode == .interrupt) && errStr.localizedCaseInsensitiveContains("mode must be") {
@@ -1940,25 +1969,58 @@ final class GodTermClient: ObservableObject {
             return true
         }
 
-        if !errStr.isEmpty {
+        // Verify server delivery record (id / status / error) so dropped or rejected sends surface immediately
+        let firstDelivery: [String: Any]? = (resp["deliveries"] as? [[String: Any]])?.first
+            ?? (resp["prompt"] as? [String: Any])
+        let deliveryStatus = (firstDelivery?["status"] as? String)?.lowercased() ?? ""
+        let deliveryError = (firstDelivery?["error"] as? String) ?? ""
+        let deliveryId = (firstDelivery?["id"] as? NSNumber)?.intValue
+
+        let effectiveError: String? = {
+            if !errStr.isEmpty { return errStr }
+            if resp["ok"] as? Bool == false { return "Could not deliver prompt" }
+            if deliveryStatus == "failed" {
+                return deliveryError.isEmpty ? "Prompt could not be delivered" : deliveryError
+            }
+            return nil
+        }()
+
+        if let failReason = effectiveError {
             if mode == .queue, let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
                 tabs[idx].queue.removeAll { $0.id == optimisticId }
                 tabs[idx].queuedPrompts = tabs[idx].queue.count
             }
-            showToast(errStr)
+            recordLocalFailedDelivery(
+                tabId: tab.id,
+                text: trimmed,
+                error: failReason,
+                imagePaths: imagePaths,
+                mode: mode
+            )
+            showToast(failReason)
             return false
         }
-        if resp["ok"] as? Bool == false {
-            if mode == .queue, let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+
+        // Replace optimistic negative queue ID with verified server delivery ID when queued
+        if let realId = deliveryId, realId > 0,
+           let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+            if deliveryStatus == "queued" {
+                if let qIdx = tabs[idx].queue.firstIndex(where: { $0.id == optimisticId }) {
+                    tabs[idx].queue[qIdx] = QueuedPromptItem(id: realId, text: trimmed, ageSeconds: 0)
+                } else if !tabs[idx].queue.contains(where: { $0.id == realId }) {
+                    tabs[idx].queue.append(QueuedPromptItem(id: realId, text: trimmed, ageSeconds: 0))
+                }
+                tabs[idx].queuedPrompts = tabs[idx].queue.count
+            } else {
+                // Delivered directly (not waiting in queue) -> clear optimistic queue chip
                 tabs[idx].queue.removeAll { $0.id == optimisticId }
                 tabs[idx].queuedPrompts = tabs[idx].queue.count
             }
-            showToast("Could not deliver prompt")
-            return false
         }
+
         switch mode {
         case .queue:
-            showToast("Queued behind current work")
+            showToast(deliveryStatus == "queued" ? "Verified in queue" : "Sent to \(tab.name)")
         case .now:
             showToast("Sending now")
         case .interrupt:
@@ -1966,12 +2028,83 @@ final class GodTermClient: ObservableObject {
         case .auto:
             break
         }
-        // Auto-refresh transcript 1s after sending
+        // Verify queue/state & transcript after sending
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            await self?.refreshState()
             await self?.fetchTranscript(for: tab)
         }
         return true
+    }
+
+    func allFailedDeliveries(for tab: GodTermTab) -> [FailedDeliveryItem] {
+        var combined = tab.failedDeliveries
+        let serverTexts = Set(combined.map(\.text))
+        for local in localFailedDeliveries[tab.id] ?? [] where !serverTexts.contains(local.text) {
+            combined.append(local)
+        }
+        return combined
+    }
+
+    private func recordLocalFailedDelivery(
+        tabId: String,
+        text: String,
+        error: String,
+        imagePaths: [String],
+        mode: PromptDeliveryMode
+    ) {
+        let localId = -Int(Date().timeIntervalSince1970 * 1000) - Int.random(in: 1...999)
+        var list = localFailedDeliveries[tabId] ?? []
+        list.removeAll { $0.text == text }
+        list.insert(
+            FailedDeliveryItem(
+                id: localId,
+                text: text,
+                error: error,
+                ageSeconds: 0,
+                imagePaths: imagePaths,
+                mode: mode
+            ),
+            at: 0
+        )
+        if list.count > 5 { list = Array(list.prefix(5)) }
+        localFailedDeliveries[tabId] = list
+    }
+
+    func retryFailedDelivery(_ item: FailedDeliveryItem, in tab: GodTermTab) async {
+        Haptics.medium()
+        if item.id < 0 {
+            localFailedDeliveries[tab.id]?.removeAll { $0.id == item.id }
+            _ = await sendPrompt(to: tab, text: item.text, imagePaths: item.imagePaths, mode: item.mode)
+            return
+        }
+        // Server-side dropped delivery -> ask server to retry_failed, falling back to fresh sendPrompt on older servers
+        let resp = await callTool("manage_queue", args: ["op": "retry_failed", "id": item.id], timeoutSeconds: 15)
+        let errStr = (resp["error"] as? String) ?? ((resp["result"] as? [String: Any])?["error"] as? String) ?? ""
+        if !errStr.isEmpty {
+            if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[idx].failedDeliveries.removeAll { $0.id == item.id }
+            }
+            _ = await sendPrompt(to: tab, text: item.text, imagePaths: item.imagePaths, mode: .queue)
+            return
+        }
+        if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+            tabs[idx].failedDeliveries.removeAll { $0.id == item.id }
+        }
+        showToast("Retrying message…")
+        await refreshState()
+    }
+
+    func dismissFailedDelivery(_ item: FailedDeliveryItem, in tab: GodTermTab) async {
+        Haptics.light()
+        if item.id < 0 {
+            localFailedDeliveries[tab.id]?.removeAll { $0.id == item.id }
+            return
+        }
+        if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+            tabs[idx].failedDeliveries.removeAll { $0.id == item.id }
+        }
+        _ = await callTool("manage_queue", args: ["op": "dismiss_failed", "id": item.id], timeoutSeconds: 10)
     }
 
     func manageQueue(op: String, id: Int, tab: GodTermTab, text: String? = nil, delta: Int? = nil) async {

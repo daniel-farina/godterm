@@ -1170,7 +1170,14 @@ $ git status -sb
     }
 
     private func zeroLagComposerBar(tab: GodTermTab) -> some View {
-        VStack(spacing: 8) {
+        let failedItems = client.allFailedDeliveries(for: tab)
+        return VStack(spacing: 8) {
+            // Visible Failed/Dropped Delivery Tray with 1-tap Retry
+            if !failedItems.isEmpty {
+                failedDeliveriesTray(tab: tab, items: failedItems)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
             // Visible Queued Messages Tray in Chat Mode (with Send now, Move up, Interrupt & Send, Remove)
             if !tab.queue.isEmpty {
                 queuedMessagesTray(tab: tab)
@@ -1508,6 +1515,71 @@ $ git status -sb
                 isDictatingHere = false
             }
         )
+    }
+
+    private func failedDeliveriesTray(tab: GodTermTab, items: [FailedDeliveryItem]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(GodTermTheme.coral)
+                Text("Not Delivered (\(items.count))")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(GodTermTheme.coral)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+
+            ForEach(items) { item in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.text)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .lineLimit(2)
+                        Text(item.error)
+                            .font(.caption2)
+                            .foregroundStyle(GodTermTheme.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        Task { await client.retryFailedDelivery(item, in: tab) }
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(GodTermTheme.bg)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(GodTermTheme.coral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("retryFailedDelivery_\(item.id)")
+
+                    Button {
+                        Task { await client.dismissFailedDelivery(item, in: tab) }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(GodTermTheme.dim)
+                            .frame(width: 22, height: 22)
+                            .background(GodTermTheme.surface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss failed message")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(GodTermTheme.coral.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(GodTermTheme.coral.opacity(0.4), lineWidth: 1)
+                )
+            }
+        }
+        .padding(.horizontal, 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("failedDeliveriesTray")
     }
 
     private func queuedMessagesTray(tab: GodTermTab) -> some View {

@@ -455,6 +455,10 @@ fn on_text(hub: &Arc<Hub>, c: &Arc<Client>, st: &mut ReadState, v: &Value) {
             if v["gz"].as_bool() == Some(true) {
                 c.gz.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            let history = v["history"]
+                .as_u64()
+                .map(|n| (n as usize).min(tap::SNAPSHOT_HISTORY))
+                .unwrap_or(tap::SNAPSHOT_HISTORY);
             for uid in uids(&v["tabs"]) {
                 match tap::get(uid) {
                     Some(tap) => {
@@ -465,9 +469,9 @@ fn on_text(hub: &Arc<Hub>, c: &Arc<Client>, st: &mut ReadState, v: &Value) {
                                     sid: sid.to_string(),
                                     pos,
                                 };
-                                tap.subscribe_from(c.id, &c.out, &from);
+                                tap.subscribe_from_with_history(c.id, &c.out, &from, history);
                             }
-                            _ => tap.subscribe(c.id, &c.out),
+                            _ => tap.subscribe_with_history(c.id, &c.out, history),
                         }
                         st.subs.insert(uid);
                     }

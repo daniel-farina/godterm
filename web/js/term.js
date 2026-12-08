@@ -2206,6 +2206,8 @@ export const panes = {
       }
       const sub = Object.keys(resume).length ? { t: 'subscribe', tabs: add, resume } : { t: 'subscribe', tabs: add };
       if (gzOk()) sub.gz = true;
+      const mobileHist = (sessionStorage.getItem('gt.embed') === 'ios' || window.innerWidth <= 900) ? 250 : 0;
+      if (mobileHist) sub.history = mobileHist;
       send(sub);
       add.forEach((u) => this.waiting.add(u));
     }
@@ -2214,7 +2216,10 @@ export const panes = {
 
   again(u) {
     send({ t: 'unsubscribe', tabs: [u] });
-    send(gzOk() ? { t: 'subscribe', tabs: [u], gz: true } : { t: 'subscribe', tabs: [u] });
+    const sub = gzOk() ? { t: 'subscribe', tabs: [u], gz: true } : { t: 'subscribe', tabs: [u] };
+    const mobileHist = (sessionStorage.getItem('gt.embed') === 'ios' || window.innerWidth <= 900) ? 250 : 0;
+    if (mobileHist) sub.history = mobileHist;
+    send(sub);
     this.waiting.add(u);
   },
 };

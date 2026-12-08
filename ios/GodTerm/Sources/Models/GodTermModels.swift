@@ -114,6 +114,31 @@ struct QueuedPromptItem: Identifiable, Equatable, Hashable {
     let ageSeconds: Int
 }
 
+struct FailedDeliveryItem: Identifiable, Equatable, Hashable {
+    let id: Int
+    let text: String
+    let error: String
+    let ageSeconds: Int
+    let imagePaths: [String]
+    let mode: PromptDeliveryMode
+
+    init(
+        id: Int,
+        text: String,
+        error: String,
+        ageSeconds: Int = 0,
+        imagePaths: [String] = [],
+        mode: PromptDeliveryMode = .queue
+    ) {
+        self.id = id
+        self.text = text
+        self.error = error
+        self.ageSeconds = ageSeconds
+        self.imagePaths = imagePaths
+        self.mode = mode
+    }
+}
+
 enum PromptDeliveryMode: String {
     case auto
     case queue
@@ -142,6 +167,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
     var positionIndex: Int
     var queuedPrompts: Int
     var queue: [QueuedPromptItem]
+    var failedDeliveries: [FailedDeliveryItem]
     var loopsCount: Int
     var scheduledJobsCount: Int
     var pausedJobsCount: Int
@@ -170,6 +196,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         positionIndex: Int = 0,
         queuedPrompts: Int = 0,
         queue: [QueuedPromptItem] = [],
+        failedDeliveries: [FailedDeliveryItem] = [],
         loopsCount: Int = 0,
         scheduledJobsCount: Int = 0,
         pausedJobsCount: Int = 0,
@@ -197,6 +224,7 @@ struct GodTermTab: Identifiable, Equatable, Hashable {
         self.positionIndex = positionIndex
         self.queuedPrompts = queuedPrompts
         self.queue = queue
+        self.failedDeliveries = failedDeliveries
         self.loopsCount = loopsCount
         self.scheduledJobsCount = scheduledJobsCount
         self.pausedJobsCount = pausedJobsCount

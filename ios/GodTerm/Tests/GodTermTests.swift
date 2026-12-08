@@ -751,4 +751,34 @@ final class GodTermTests: XCTestCase {
         XCTAssertTrue(tab.isReady)
         XCTAssertEqual(tab.statusText, "Bg task")
     }
+
+    func testFailedDeliveryItemInitAndTabSupport() {
+        let fail = FailedDeliveryItem(
+            id: 42,
+            text: "show me previews",
+            error: "typed in, but claude did not start on it",
+            ageSeconds: 12
+        )
+        let tab = GodTermTab(
+            uid: 11827,
+            id: "t11827",
+            name: "gamex",
+            folder: "~/gamex",
+            accountLabel: "Account 8",
+            harness: "antigravity",
+            state: "ready",
+            label: "ready",
+            busy: false,
+            pinned: false,
+            running: true,
+            activeAt: 0,
+            preview: "",
+            model: "Gemini 4 Neon",
+            gitFacts: nil,
+            failedDeliveries: [fail]
+        )
+        XCTAssertEqual(tab.failedDeliveries.count, 1)
+        XCTAssertEqual(tab.failedDeliveries.first?.id, 42)
+        XCTAssertEqual(tab.failedDeliveries.first?.text, "show me previews")
+    }
 }

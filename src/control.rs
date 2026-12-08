@@ -1654,6 +1654,12 @@ impl App {
     pub fn deliveries_tick(&mut self) {
         self.spoken_release_tick();
         let mut ds = std::mem::take(&mut self.deliveries);
+        // Serialize deliveries per tab: never paste two queued prompts into the same PTY at once.
+        let mut busy_uids: std::collections::HashSet<u64> = ds
+            .iter()
+            .filter(|d| d.in_flight())
+            .map(|d| self.current_uid(d.uid))
+            .collect();
         for d in &mut ds {
             let now = self.current_uid(d.uid);
             if now != d.uid && !d.done() {
@@ -1670,6 +1676,7 @@ impl App {
             let Some((s, t)) = self.find_tab(d.uid) else {
                 if !d.done() {
                     d.stage = Stage::Failed("the tab was closed".into());
+                    self.state_dirty = true;
                 }
                 continue;
             };
@@ -1689,12 +1696,15 @@ impl App {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .screen(),
                         );
-                    let go = if d.rc.spoken {
+                    let go = if busy_uids.contains(&d.uid) {
+                        false
+                    } else if d.rc.spoken {
                         std::mem::take(&mut d.rc.go) && tab.is_running()
                     } else {
                         tab.activity == Activity::Ready && tab.is_running() && !typing && !drafting
                     };
                     if go {
+                        busy_uids.insert(d.uid);
                         crate::log::info(&format!(
                             "deliver: pasting into {} ({} chars{})",
                             tab_id(d.uid),
@@ -1712,12 +1722,14 @@ impl App {
                         d.stage = Stage::Pasted(Instant::now());
                         d.rc.sent_ms = Some(chrono::Utc::now().timestamp_millis());
                         d.rc.sent_at = Some(Instant::now());
+                        self.state_dirty = true;
                     } else if !tab.is_running()
                         && tab.pending.is_none()
                         && !tab.suspended
                         && d.created.elapsed() > Duration::from_secs(5)
                     {
                         d.stage = Stage::Failed("the tab is not running".into());
+                        self.state_dirty = true;
                     } else if d.created.elapsed() > Duration::from_secs(600) {
                         let why = if typing {
                             "the tab was being typed in".to_string()
@@ -1729,6 +1741,7 @@ impl App {
                         d.stage = Stage::Failed(format!(
                             "the tab never became ready (10 minutes): {why}"
                         ));
+                        self.state_dirty = true;
                     }
                 }
                 Stage::Interrupting(at) => {
@@ -1817,6 +1830,7 @@ impl App {
                             tab_id(d.uid)
                         ));
                         d.stage = Stage::Delivered;
+                        self.state_dirty = true;
                     } else if !retried
                         && at.elapsed() >= RETRY_AFTER
                         && !(d.rc.spoken && self.spoken_prompt_up(s, t))
@@ -1843,6 +1857,7 @@ impl App {
                             tab_id(d.uid)
                         ));
                         d.stage = Stage::Failed("typed in, but claude did not start on it; the text may still be in its input box".into());
+                        self.state_dirty = true;
                     }
                 }
                 Stage::Delivered | Stage::Failed(_) => {}
@@ -2723,6 +2738,29 @@ impl App {
             .collect();
         if !qitems.is_empty() {
             v["queue"] = json!(qitems);
+        }
+        let fitems: Vec<Value> = self
+            .deliveries
+            .iter()
+            .rev()
+            .filter_map(|d| {
+                if d.uid != tab.uid || d.created.elapsed() > Duration::from_secs(600) {
+                    return None;
+                }
+                let Stage::Failed(reason) = &d.stage else {
+                    return None;
+                };
+                Some(json!({
+                    "id": d.id,
+                    "text": d.text,
+                    "error": reason,
+                    "age_s": d.created.elapsed().as_secs(),
+                }))
+            })
+            .take(5)
+            .collect();
+        if !fitems.is_empty() {
+            v["failed_deliveries"] = json!(fitems);
         }
 
         if let Some((to, why)) = self.move_pending(tab.uid) {
@@ -4524,11 +4562,37 @@ impl App {
                 }
             }
             "manage_queue" => {
-                let op = s("op").ok_or("manage_queue needs op: edit, remove, move or send_now")?;
+                let op = s("op").ok_or(
+                    "manage_queue needs op: edit, remove, move, send_now, interrupt_send, retry_failed or dismiss_failed",
+                )?;
                 let did = args
                     .get("id")
                     .and_then(Value::as_u64)
                     .ok_or("manage_queue needs id")?;
+                if op == "dismiss_failed" {
+                    let pos = self
+                        .deliveries
+                        .iter()
+                        .position(|d| d.id == did && matches!(d.stage, Stage::Failed(_)))
+                        .ok_or("that failed delivery is no longer present")?;
+                    self.deliveries.remove(pos);
+                    self.state_dirty = true;
+                    return Ok(ok(json!({"say": "Dismissed failed delivery"})));
+                }
+                if op == "retry_failed" {
+                    let pos = self
+                        .deliveries
+                        .iter()
+                        .position(|d| d.id == did && matches!(d.stage, Stage::Failed(_)))
+                        .ok_or("that failed delivery is no longer present")?;
+                    self.deliveries[pos].stage = Stage::Queued;
+                    self.deliveries[pos].created = Instant::now();
+                    self.deliveries[pos].reported = false;
+                    self.deliveries[pos].rc.receipt = crate::receipts::Receipt::Pending;
+                    self.state_dirty = true;
+                    self.deliveries_tick();
+                    return Ok(ok(json!({"say": "Retrying delivery", "id": did})));
+                }
                 let pos = self
                     .deliveries
                     .iter()

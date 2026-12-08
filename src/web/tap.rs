@@ -231,6 +231,7 @@ impl Outbox {
 struct Sub {
     client: u64,
     out: Arc<Outbox>,
+    history: usize,
 }
 
 struct Inner {
@@ -394,16 +395,32 @@ impl Tap {
         tx.is_some_and(|tx| tx.try_send(bytes.to_vec()).is_ok())
     }
 
+    #[cfg(test)]
     pub fn subscribe(&self, client: u64, out: &Arc<Outbox>) {
-        self.snapshot_for(client, out, true, None);
+        self.subscribe_with_history(client, out, SNAPSHOT_HISTORY);
     }
 
+    pub fn subscribe_with_history(&self, client: u64, out: &Arc<Outbox>, history: usize) {
+        self.snapshot_for(client, out, true, None, Some(history));
+    }
+
+    #[cfg(test)]
     pub fn subscribe_from(&self, client: u64, out: &Arc<Outbox>, from: &Resume) -> bool {
-        self.snapshot_for(client, out, true, Some(from))
+        self.subscribe_from_with_history(client, out, from, SNAPSHOT_HISTORY)
+    }
+
+    pub fn subscribe_from_with_history(
+        &self,
+        client: u64,
+        out: &Arc<Outbox>,
+        from: &Resume,
+        history: usize,
+    ) -> bool {
+        self.snapshot_for(client, out, true, Some(from), Some(history))
     }
 
     pub fn resnapshot(&self, client: u64, out: &Arc<Outbox>) {
-        self.snapshot_for(client, out, false, None);
+        self.snapshot_for(client, out, false, None, None);
     }
 
     fn snapshot_for(
@@ -412,6 +429,7 @@ impl Tap {
         out: &Arc<Outbox>,
         add: bool,
         from: Option<&Resume>,
+        history_override: Option<usize>,
     ) -> bool {
         loop {
             let parser = Arc::clone(&self.lock().parser);
@@ -421,18 +439,26 @@ impl Tap {
             if !Arc::ptr_eq(&i.parser, &parser) {
                 continue;
             }
-            let known = i.subs.iter().any(|s| s.client == client);
-            if !known && !add {
-                return false;
-            }
-            if !known {
+            let existing = i.subs.iter_mut().find(|s| s.client == client);
+            let history = if let Some(sub) = existing {
+                if let Some(h) = history_override {
+                    sub.history = h.min(SNAPSHOT_HISTORY);
+                }
+                sub.history
+            } else {
+                if !add {
+                    return false;
+                }
+                let h = history_override.unwrap_or(SNAPSHOT_HISTORY).min(SNAPSHOT_HISTORY);
                 i.subs.push(Sub {
                     client,
                     out: Arc::clone(out),
+                    history: h,
                 });
                 i.keep_until = None;
                 self.any.store(true, Ordering::Release);
-            }
+                h
+            };
             let sid = self.sid(&i);
             let (rows, cols) = p.screen().size();
             if let Some(r) = from {
@@ -454,7 +480,7 @@ impl Tap {
                     return true;
                 }
             }
-            let frame = snapshot_frame(self.uid, &mut p, &sid, i.pos);
+            let frame = snapshot_frame_with_history(self.uid, &mut p, &sid, i.pos, history);
             out.snapshot(self.uid, frame);
             return false;
         }
@@ -511,8 +537,14 @@ pub fn drop_client(client: u64, uids: &[u64]) {
     }
 }
 
-pub fn snapshot_frame(uid: u64, p: &mut vt100::Parser, sid: &str, pos: u64) -> String {
-    let (data, rows, cols) = snapshot_bytes(p, SNAPSHOT_HISTORY);
+pub fn snapshot_frame_with_history(
+    uid: u64,
+    p: &mut vt100::Parser,
+    sid: &str,
+    pos: u64,
+    history: usize,
+) -> String {
+    let (data, rows, cols) = snapshot_bytes(p, history.min(SNAPSHOT_HISTORY));
     serde_json::json!({
         "t": "snapshot",
         "tab": uid,

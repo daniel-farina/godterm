@@ -510,12 +510,18 @@ pub fn activity_for(h: Harness, text: &str) -> Option<Activity> {
             },
         ),
         Harness::Antigravity => Some(
-            if parse_prompt_for(h, text).is_some() || text.contains("Do you trust the contents") {
+            if parse_prompt_for(h, text).is_some()
+                || text.contains("Do you trust the contents")
+                || crate::pane::asks_question(text)
+            {
                 Activity::Permission
+            } else if text.contains("? for shortcuts")
+                || (text.contains("[1] Good") && text.contains("[0] Skip"))
+            {
+                Activity::Ready
             } else if text.contains("esc to cancel") {
                 Activity::Working
-            } else if text.contains("? for shortcuts") || any(&|l| l == ">" || l.starts_with("> "))
-            {
+            } else if any(&|l| l == ">" || l.starts_with("> ")) {
                 Activity::Ready
             } else {
                 Activity::Starting
@@ -843,5 +849,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn antigravity_rating_bar_is_ready_and_rewind_picker_is_permission() {
+        let idle_with_rating = "\
+Done.\n\
+ [1] Good  [2] Fine  [3] Bad  [0] Skip\n\
+esc to cancel                                        auto · Gemini 4 Neon · high\n\
+? for shortcuts\n";
+        assert_eq!(
+            activity_for(Harness::Antigravity, idle_with_rating),
+            Some(Activity::Ready)
+        );
+
+        let rewind_picker = "\
+> (current)\n\
+  [2-12 of 12 items]\n\
+Keyboard: ↑/↓ Navigate  enter Select  esc Cancel\n\
+                                     auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert_eq!(
+            activity_for(Harness::Antigravity, rewind_picker),
+            Some(Activity::Permission)
+        );
+
+        // Actual working turn still detected as Working
+        assert_eq!(
+            activity_for(Harness::Antigravity, &screen("antigravity_working")),
+            Some(Activity::Working)
+        );
     }
 }
