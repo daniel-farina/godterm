@@ -730,7 +730,9 @@ impl Hub {
             let Some(raw) = req.param("path") else {
                 return http::text(s, "400 Bad Request", "missing path");
             };
-            return match crate::chat_images::read_for_web(raw) {
+            let preview =
+                crate::chat_images::PreviewSpec::from_query(req.param("w"), req.param("q"));
+            return match crate::chat_images::read_for_web_preview(raw, preview) {
                 Ok((mime, body)) => http::respond(
                     s,
                     "200 OK",

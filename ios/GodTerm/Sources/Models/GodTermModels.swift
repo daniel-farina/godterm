@@ -681,6 +681,19 @@ struct GodTermChatImage: Identifiable, Equatable, Hashable {
         "/api/chat-image?path=\(percentEncodeQuery(path))"
     }
 
+    func requestURL(for variant: ChatImageVariant) -> String {
+        guard let maxDim = variant.maxDimension, let quality = variant.quality else {
+            return url
+        }
+        guard url.contains("/api/chat-image?") else {
+            return url
+        }
+        if url.contains("&w=") || url.contains("?w=") {
+            return url
+        }
+        return "\(url)&w=\(maxDim)&q=\(quality)"
+    }
+
     static func extractFilename(from path: String) -> String {
         let parts = path.split { $0 == "/" || $0 == "\\" }
         return parts.last.map(String.init) ?? path
@@ -721,6 +734,39 @@ struct GodTermChatImage: Identifiable, Equatable, Hashable {
             caption: caption,
             sizeBytes: sizeBytes
         )
+    }
+}
+
+enum ChatImageVariant: String, Hashable, Sendable {
+    case filmstrip
+    case thumbnail
+    case preview
+    case original
+
+    var maxDimension: Int? {
+        switch self {
+        case .filmstrip: return 180
+        case .thumbnail: return 520
+        case .preview: return 1600
+        case .original: return nil
+        }
+    }
+
+    var quality: Int? {
+        switch self {
+        case .filmstrip: return 76
+        case .thumbnail: return 82
+        case .preview: return 85
+        case .original: return nil
+        }
+    }
+
+    var timeoutInterval: TimeInterval {
+        switch self {
+        case .filmstrip, .thumbnail: return 25
+        case .preview: return 35
+        case .original: return 45
+        }
     }
 }
 

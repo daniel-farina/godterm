@@ -11,7 +11,7 @@ struct ChatImageThumbStrip: View {
     var body: some View {
         if !images.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                LazyHStack(spacing: 8) {
                     if alignTrailing {
                         Spacer(minLength: 0)
                     }
@@ -38,6 +38,8 @@ private struct ChatImageThumbnailCard: View {
 
     @State private var loadedImage: UIImage? = nil
     @State private var didFinishLoading = false
+    @State private var permanentlyFailed = false
+    @State private var retryCount = 0
 
     private var cardWidth: CGFloat { isSingle ? 210 : 148 }
     private var cardHeight: CGFloat { isSingle ? 138 : 102 }
@@ -100,17 +102,47 @@ private struct ChatImageThumbnailCard: View {
                         RoundedRectangle(cornerRadius: 13, style: .continuous)
                             .stroke(GodTermTheme.borderSubtle, lineWidth: 1)
                     )
+            } else if !permanentlyFailed {
+                Button {
+                    Haptics.light()
+                    didFinishLoading = false
+                    retryCount += 1
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(GodTermTheme.sage)
+                        Text(image.filename)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(GodTermTheme.fg)
+                            .lineLimit(1)
+                        Text("Tap to retry")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(GodTermTheme.dim)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(width: cardWidth, height: cardHeight)
+                    .background(GodTermTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(GodTermTheme.borderSubtle, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry loading image \(image.filename)")
             }
-            // Gracefully hidden when image failed to load (e.g. 404 or deleted file)
+            // Gracefully hidden when image permanently failed to load (e.g. 404 or deleted file)
         }
-        .task(id: image.url) {
-            if let cached = client.cachedChatImage(for: image) {
+        .task(id: "\(image.url)#\(retryCount)") {
+            if let cached = client.cachedChatImage(for: image, variant: .thumbnail) {
                 loadedImage = cached
                 didFinishLoading = true
+                permanentlyFailed = false
                 return
             }
-            let img = await client.fetchChatImage(for: image)
+            let img = await client.fetchChatImage(for: image, variant: .thumbnail, forceRetry: retryCount > 0)
             loadedImage = img
+            permanentlyFailed = (img == nil) && client.isPermanentlyFailedChatImage(image)
             didFinishLoading = true
         }
     }
@@ -395,7 +427,7 @@ struct ChatImageGallerySheet: View {
     private var filmstripBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                LazyHStack(spacing: 8) {
                     ForEach(filteredImages) { item in
                         let selected = item.id == selectedId
                         FilmstripThumbView(image: item, isSelected: selected) {
@@ -471,7 +503,9 @@ struct ChatImageGallerySheet: View {
         guard let current = currentImage else { return }
         Haptics.light()
         Task {
-            if let img = await client.fetchChatImage(for: current) {
+            if let img = await client.fetchChatImage(for: current, variant: .original)
+                ?? client.cachedChatImage(for: current, variant: .preview)
+                ?? client.placeholderChatImage(for: current) {
                 shareImageItem = ShareableUIImage(image: img)
             } else {
                 client.showToast("Image not loaded yet")
@@ -485,7 +519,9 @@ private struct ZoomableChatImageView: View {
     let image: GodTermChatImage
 
     @State private var uiImage: UIImage? = nil
+    @State private var isUpgradingPreview = false
     @State private var didLoad = false
+    @State private var retryCount = 0
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
@@ -544,29 +580,72 @@ private struct ZoomableChatImageView: View {
                                 }
                             }
                         }
+
+                    if isUpgradingPreview {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                                    .tint(GodTermTheme.fg)
+                                    .padding(8)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .padding(.top, 12)
+                            .padding(.trailing, 14)
+                            Spacer()
+                        }
+                    }
                 } else if !didLoad {
                     ProgressView()
                         .tint(GodTermTheme.sage)
                 } else {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         Image(systemName: "photo.badge.exclamationmark")
                             .font(.system(size: 34))
                             .foregroundStyle(GodTermTheme.faint)
                         Text("Could not load \(image.filename)")
                             .font(.caption)
                             .foregroundStyle(GodTermTheme.dim)
+                        Button {
+                            Haptics.light()
+                            didLoad = false
+                            retryCount += 1
+                        } label: {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(GodTermTheme.bg)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(GodTermTheme.sage, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("galleryRetryButton")
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task(id: image.url) {
-            if let cached = client.cachedChatImage(for: image) {
+        .task(id: "\(image.url)#\(retryCount)") {
+            if let cached = client.cachedChatImage(for: image, variant: .preview) {
                 uiImage = cached
+                isUpgradingPreview = false
                 didLoad = true
                 return
             }
-            uiImage = await client.fetchChatImage(for: image)
+            if let placeholder = client.placeholderChatImage(for: image) {
+                uiImage = placeholder
+                isUpgradingPreview = true
+            }
+            let fetched = await client.fetchChatImage(
+                for: image,
+                variant: .preview,
+                forceRetry: retryCount > 0
+            )
+            if let fetched {
+                uiImage = fetched
+            }
+            isUpgradingPreview = false
             didLoad = true
         }
     }
@@ -618,11 +697,11 @@ private struct FilmstripThumbView: View {
         .accessibilityLabel("\(image.senderDisplayLabel): \(image.filename)")
         .accessibilityIdentifier("filmstripThumb_\(image.filename)")
         .task(id: image.url) {
-            if let cached = client.cachedChatImage(for: image) {
+            if let cached = client.cachedChatImage(for: image, variant: .filmstrip) {
                 uiImage = cached
                 return
             }
-            uiImage = await client.fetchChatImage(for: image)
+            uiImage = await client.fetchChatImage(for: image, variant: .filmstrip)
         }
     }
 }

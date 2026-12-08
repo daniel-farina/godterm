@@ -2786,6 +2786,23 @@ fn http_chat_image_requires_auth_and_validates_paths() {
     );
     assert!(r.contains("X-Content-Type-Options: nosniff\r\n"), "{r}");
 
+    // Compressed preview (?w=200&q=76) on a larger PNG -> returns compressed JPEG
+    let big_png = img_dir.join("big_sample.png");
+    let mut rgb = image::RgbImage::new(640, 480);
+    for (x, y, px) in rgb.enumerate_pixels_mut() {
+        *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8]);
+    }
+    rgb.save(&big_png).unwrap();
+    let big_enc = crate::chat_images::percent_encode_query(&big_png.to_string_lossy());
+    let r = get(
+        p,
+        &format!(
+            "GET /api/chat-image?path={big_enc}&w=200&q=76 HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&r), "200", "{r}");
+    assert!(r.contains("Content-Type: image/jpeg\r\n"), "{r}");
+
     // Forbidden extension -> 403
     let bad = crate::chat_images::percent_encode_query("/etc/passwd");
     let r = get(

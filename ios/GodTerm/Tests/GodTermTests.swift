@@ -709,4 +709,21 @@ final class GodTermTests: XCTestCase {
             return false
         }))
     }
+
+    func testChatImageVariantURLs() {
+        let img = GodTermChatImage.fromPath("/Users/dan/gamex/samples/real_face_4.png", sender: "agent")
+        XCTAssertEqual(img.requestURL(for: .original), img.url)
+        XCTAssertEqual(img.requestURL(for: .filmstrip), "\(img.url)&w=180&q=76")
+        XCTAssertEqual(img.requestURL(for: .thumbnail), "\(img.url)&w=520&q=82")
+        XCTAssertEqual(img.requestURL(for: .preview), "\(img.url)&w=1600&q=85")
+
+        // Non-chat-image URLs are left untouched
+        let remote = GodTermChatImage(
+            path: "/tmp/a.png",
+            url: "https://example.com/a.png",
+            filename: "a.png",
+            sender: "agent"
+        )
+        XCTAssertEqual(remote.requestURL(for: .thumbnail), "https://example.com/a.png")
+    }
 }

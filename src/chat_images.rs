@@ -1,16 +1,92 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::harness::Harness;
 
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_REGISTERED_FILES: usize = 2048;
+const MAX_THUMB_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const PREVIEW_MIN_DIM: u32 = 64;
+const PREVIEW_MAX_DIM: u32 = 2400;
+const PREVIEW_DEFAULT_QUALITY: u8 = 82;
+const PREVIEW_MIN_QUALITY: u8 = 40;
+const PREVIEW_MAX_QUALITY: u8 = 95;
+const SMALL_PASSTHROUGH_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PreviewSpec {
+    pub max_dim: u32,
+    pub quality: u8,
+}
+
+impl PreviewSpec {
+    pub fn from_query(w: Option<&str>, q: Option<&str>) -> Option<Self> {
+        let raw_w = w?.trim().parse::<u32>().ok()?;
+        if raw_w == 0 {
+            return None;
+        }
+        let max_dim = raw_w.clamp(PREVIEW_MIN_DIM, PREVIEW_MAX_DIM);
+        let quality = q
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(PREVIEW_DEFAULT_QUALITY)
+            .clamp(PREVIEW_MIN_QUALITY, PREVIEW_MAX_QUALITY);
+        Some(Self { max_dim, quality })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ThumbCacheKey {
+    path: PathBuf,
+    mtime_ns: u128,
+    size: u64,
+    max_dim: u32,
+    quality: u8,
+}
+
+#[derive(Default)]
+struct ThumbCache {
+    map: HashMap<ThumbCacheKey, (&'static str, Vec<u8>)>,
+    order: VecDeque<ThumbCacheKey>,
+    total_bytes: usize,
+}
+
+impl ThumbCache {
+    fn get(&mut self, key: &ThumbCacheKey) -> Option<(&'static str, Vec<u8>)> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: ThumbCacheKey, mime: &'static str, bytes: Vec<u8>) {
+        if bytes.len() > MAX_THUMB_CACHE_BYTES / 2 {
+            return;
+        }
+        if let Some((_, old)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.order.retain(|k| k != &key);
+        }
+        while self.total_bytes + bytes.len() > MAX_THUMB_CACHE_BYTES {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, removed)) = self.map.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes += bytes.len();
+        self.order.push_back(key.clone());
+        self.map.insert(key, (mime, bytes));
+    }
+}
+
+fn thumb_cache() -> &'static Mutex<ThumbCache> {
+    static CACHE: OnceLock<Mutex<ThumbCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ThumbCache::default()))
+}
 
 const EXTRACT_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
 const SERVE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
@@ -711,14 +787,123 @@ fn validate_image_path_detailed(
     Ok(canon)
 }
 
+fn encode_preview_image(
+    raw_bytes: &[u8],
+    orig_mime: &'static str,
+    spec: PreviewSpec,
+) -> (&'static str, Vec<u8>) {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ImageDecoder, ImageReader, Rgb, RgbImage};
+
+    let Ok(reader) = ImageReader::new(Cursor::new(raw_bytes)).with_guessed_format() else {
+        return (orig_mime, raw_bytes.to_vec());
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return (orig_mime, raw_bytes.to_vec());
+    };
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let Ok(mut img) = image::DynamicImage::from_decoder(decoder) else {
+        return (orig_mime, raw_bytes.to_vec());
+    };
+    img.apply_orientation(orientation);
+
+    let (w, h) = (img.width(), img.height());
+    let needs_resize = w > spec.max_dim || h > spec.max_dim;
+    if !needs_resize && raw_bytes.len() <= SMALL_PASSTHROUGH_BYTES {
+        return (orig_mime, raw_bytes.to_vec());
+    }
+
+    let resized = if needs_resize {
+        img.thumbnail(spec.max_dim, spec.max_dim)
+    } else {
+        img
+    };
+
+    let rgb: RgbImage = if resized.color().has_alpha() {
+        let rgba = resized.to_rgba8();
+        let (rw, rh) = rgba.dimensions();
+        // Composite semi-transparent pixels over dark neutral charcoal so dark-mode previews stay crisp.
+        const BG: [u16; 3] = [22, 22, 26];
+        RgbImage::from_fn(rw, rh, |x, y| {
+            let p = rgba.get_pixel(x, y).0;
+            let a = p[3] as u16;
+            if a == 255 {
+                Rgb([p[0], p[1], p[2]])
+            } else if a == 0 {
+                Rgb([BG[0] as u8, BG[1] as u8, BG[2] as u8])
+            } else {
+                let inv = 255 - a;
+                let r = ((p[0] as u16 * a + BG[0] * inv + 127) / 255) as u8;
+                let g = ((p[1] as u16 * a + BG[1] * inv + 127) / 255) as u8;
+                let b = ((p[2] as u16 * a + BG[2] * inv + 127) / 255) as u8;
+                Rgb([r, g, b])
+            }
+        })
+    } else {
+        resized.to_rgb8()
+    };
+
+    let mut out = Vec::with_capacity((raw_bytes.len() / 8).clamp(4096, 131_072));
+    let mut enc = JpegEncoder::new_with_quality(&mut out, spec.quality);
+    if enc.encode_image(&rgb).is_err() {
+        return (orig_mime, raw_bytes.to_vec());
+    }
+    if !needs_resize && out.len() >= raw_bytes.len() {
+        return (orig_mime, raw_bytes.to_vec());
+    }
+    ("image/jpeg", out)
+}
+
+#[cfg(test)]
 pub fn read_for_web(raw_query_param: &str) -> Result<(&'static str, Vec<u8>), ServeError> {
+    read_for_web_preview(raw_query_param, None)
+}
+
+pub fn read_for_web_preview(
+    raw_query_param: &str,
+    preview: Option<PreviewSpec>,
+) -> Result<(&'static str, Vec<u8>), ServeError> {
     let decoded = percent_decode(raw_query_param);
     let roots = web_allowed_roots();
     let canon = validate_image_path_detailed(&decoded, &roots)?;
     let mime = mime_for_path(&canon)
         .ok_or_else(|| ServeError::Forbidden("unsupported image type".into()))?;
-    let bytes = fs::read(&canon).map_err(|_| ServeError::NotFound)?;
-    Ok((mime, bytes))
+    let Some(spec) = preview else {
+        let bytes = fs::read(&canon).map_err(|_| ServeError::NotFound)?;
+        return Ok((mime, bytes));
+    };
+
+    let md = fs::metadata(&canon).map_err(|_| ServeError::NotFound)?;
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache_key = ThumbCacheKey {
+        path: canon.clone(),
+        mtime_ns,
+        size: md.len(),
+        max_dim: spec.max_dim,
+        quality: spec.quality,
+    };
+
+    if let Ok(mut cache) = thumb_cache().lock() {
+        if let Some(hit) = cache.get(&cache_key) {
+            return Ok(hit);
+        }
+    }
+
+    let raw_bytes = fs::read(&canon).map_err(|_| ServeError::NotFound)?;
+    let (out_mime, out_bytes) = encode_preview_image(&raw_bytes, mime, spec);
+
+    if let Ok(mut cache) = thumb_cache().lock() {
+        cache.insert(cache_key, out_mime, out_bytes.clone());
+    }
+
+    Ok((out_mime, out_bytes))
 }
 
 struct RawHit {
@@ -1551,6 +1736,80 @@ mod tests {
         assert_eq!(res.agent_count, 1);
         assert_eq!(res.images[0].sender, ImageSender::User);
         assert_eq!(res.images[1].sender, ImageSender::Agent);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_spec_parses_and_clamps_bounds() {
+        assert_eq!(PreviewSpec::from_query(None, None), None);
+        assert_eq!(PreviewSpec::from_query(Some("0"), None), None);
+        assert_eq!(PreviewSpec::from_query(Some("abc"), None), None);
+        assert_eq!(
+            PreviewSpec::from_query(Some("16"), Some("10")),
+            Some(PreviewSpec {
+                max_dim: PREVIEW_MIN_DIM,
+                quality: PREVIEW_MIN_QUALITY,
+            })
+        );
+        assert_eq!(
+            PreviewSpec::from_query(Some("99999"), Some("120")),
+            Some(PreviewSpec {
+                max_dim: PREVIEW_MAX_DIM,
+                quality: PREVIEW_MAX_QUALITY,
+            })
+        );
+        assert_eq!(
+            PreviewSpec::from_query(Some("480"), None),
+            Some(PreviewSpec {
+                max_dim: 480,
+                quality: PREVIEW_DEFAULT_QUALITY,
+            })
+        );
+    }
+
+    #[test]
+    fn read_for_web_preview_downscales_and_compresses_large_png() {
+        let root = tmp_dir("preview-compress");
+        let img_path = root.join("large_render.png");
+
+        // Create a noisy 800x600 RGBA PNG that is large when uncompressed.
+        let mut rgba = image::RgbaImage::new(800, 600);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8;
+            let g = ((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(29))) & 0xff) as u8;
+            let b = ((x.wrapping_add(y).wrapping_mul(7)) & 0xff) as u8;
+            *px = image::Rgba([r, g, b, 255]);
+        }
+        rgba.save(&img_path).unwrap();
+        let orig_size = fs::metadata(&img_path).unwrap().len() as usize;
+        assert!(orig_size > 100_000, "expected large PNG, got {orig_size}");
+
+        let encoded = percent_encode_query(&img_path.to_string_lossy());
+
+        // Without preview spec -> original PNG bytes untouched
+        let (orig_mime, orig_bytes) = read_for_web_preview(&encoded, None).unwrap();
+        assert_eq!(orig_mime, "image/png");
+        assert_eq!(orig_bytes.len(), orig_size);
+
+        // With w=200&q=78 -> much smaller JPEG bounded to <= 200px on both axes
+        let spec = PreviewSpec::from_query(Some("200"), Some("78")).unwrap();
+        let (thumb_mime, thumb_bytes) = read_for_web_preview(&encoded, Some(spec)).unwrap();
+        assert_eq!(thumb_mime, "image/jpeg");
+        assert!(
+            thumb_bytes.len() < orig_size / 5,
+            "expected >5x size reduction: orig={orig_size}, thumb={}",
+            thumb_bytes.len()
+        );
+        let decoded = image::load_from_memory(&thumb_bytes).unwrap();
+        assert!(decoded.width() <= 200 && decoded.height() <= 200);
+        assert_eq!(decoded.width(), 200);
+        assert_eq!(decoded.height(), 150);
+
+        // Second call hits cache and returns identical bytes
+        let (cached_mime, cached_bytes) = read_for_web_preview(&encoded, Some(spec)).unwrap();
+        assert_eq!(cached_mime, thumb_mime);
+        assert_eq!(cached_bytes, thumb_bytes);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -75,11 +75,20 @@ final class GodTermClient: ObservableObject {
     private var reloginClearedTurnSignature: [String: String] = [:]
     private let chatImageCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 64
+        c.countLimit = 128
         c.totalCostLimit = 40 * 1024 * 1024
         return c
     }()
-    private var failedChatImageKeys: Set<String> = []
+    private lazy var imageURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 35
+        cfg.timeoutIntervalForResource = 60
+        cfg.waitsForConnectivity = true
+        return URLSession(configuration: cfg)
+    }()
+    private var permanentlyFailedChatImagePaths: Set<String> = []
+    private var inFlightChatImages: [String: Task<UIImage?, Never>] = [:]
     private var demoUploadedImages: [String: [GodTermChatImage]] = [:]
 
     var sortedProviders: [GodTermProviderEntry] {
@@ -281,7 +290,7 @@ final class GodTermClient: ObservableObject {
             GodTermAgentStatus(id: $0.id, name: $0.displayName, sub: $0.blurb, installed: true, how: nil)
         }
         demoUploadedImages.removeAll()
-        failedChatImageKeys.removeAll()
+        permanentlyFailedChatImagePaths.removeAll()
         chatImageCache.removeAllObjects()
         approvals = DemoDataset.initialApprovals
         transcripts = DemoDataset.initialTranscripts
@@ -384,7 +393,11 @@ final class GodTermClient: ObservableObject {
         qwenActivities = [:]
         reloginClearedTurnSignature = [:]
         chatImageCache.removeAllObjects()
-        failedChatImageKeys.removeAll()
+        permanentlyFailedChatImagePaths.removeAll()
+        for (_, task) in inFlightChatImages {
+            task.cancel()
+        }
+        inFlightChatImages.removeAll()
         demoUploadedImages.removeAll()
         MarkdownParser.clearCache()
         activeCookies = []
@@ -624,7 +637,7 @@ final class GodTermClient: ObservableObject {
             status = .connected
             hasConnectedCurrentHost = true
             reconnectAttempt = 0
-            failedChatImageKeys.removeAll()
+            permanentlyFailedChatImagePaths.removeAll()
             serverVersion = json["version"] as? String ?? ""
             if let st = json["state"] as? [String: Any] {
                 applyState(st)
@@ -2817,41 +2830,99 @@ final class GodTermClient: ObservableObject {
 
     // MARK: - Chat Image Previews & Full-Session Gallery
 
-    func cachedChatImage(for image: GodTermChatImage) -> UIImage? {
-        chatImageCache.object(forKey: image.url as NSString)
+    private func chatImageCacheKey(for image: GodTermChatImage, variant: ChatImageVariant) -> String {
+        "\(variant.rawValue)::\(image.url)"
     }
 
-    func fetchChatImage(for image: GodTermChatImage) async -> UIImage? {
-        let cacheKey = image.url as NSString
-        if let cached = chatImageCache.object(forKey: cacheKey) {
+    func isPermanentlyFailedChatImage(_ image: GodTermChatImage) -> Bool {
+        permanentlyFailedChatImagePaths.contains(image.url)
+    }
+
+    func cachedChatImage(for image: GodTermChatImage, variant: ChatImageVariant = .preview) -> UIImage? {
+        let exactKey = chatImageCacheKey(for: image, variant: variant) as NSString
+        if let exact = chatImageCache.object(forKey: exactKey) {
+            return exact
+        }
+        // Higher-resolution variants already in RAM can immediately satisfy smaller tiers.
+        let higherVariants: [ChatImageVariant]
+        switch variant {
+        case .filmstrip:
+            higherVariants = [.thumbnail, .preview, .original]
+        case .thumbnail:
+            higherVariants = [.preview, .original]
+        case .preview:
+            higherVariants = [.original]
+        case .original:
+            higherVariants = []
+        }
+        for candidate in higherVariants {
+            if let hit = chatImageCache.object(forKey: chatImageCacheKey(for: image, variant: candidate) as NSString) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Returns any already-cached smaller variant (e.g. thumbnail or filmstrip) as an instant placeholder while the lightbox preview loads.
+    func placeholderChatImage(for image: GodTermChatImage) -> UIImage? {
+        for variant in [ChatImageVariant.preview, .thumbnail, .filmstrip, .original] {
+            if let hit = chatImageCache.object(forKey: chatImageCacheKey(for: image, variant: variant) as NSString) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    func fetchChatImage(
+        for image: GodTermChatImage,
+        variant: ChatImageVariant = .preview,
+        forceRetry: Bool = false
+    ) async -> UIImage? {
+        if let cached = cachedChatImage(for: image, variant: variant) {
             return cached
         }
+        let keyString = chatImageCacheKey(for: image, variant: variant)
+        let cacheKey = keyString as NSString
+
         if isDemo {
             let rendered = Self.renderDemoChatImage(for: image)
             let cost = Int(rendered.size.width * rendered.size.height * 4)
             chatImageCache.setObject(rendered, forKey: cacheKey, cost: cost)
             return rendered
         }
-        if failedChatImageKeys.contains(image.url) {
+        if forceRetry {
+            permanentlyFailedChatImagePaths.remove(image.url)
+        } else if permanentlyFailedChatImagePaths.contains(image.url) {
             return nil
         }
+
+        if let existing = inFlightChatImages[keyString] {
+            return await existing.value
+        }
+
         guard let host = activeHost else { return nil }
+        let requestPath = image.requestURL(for: variant)
         let fullURLString: String
-        if image.url.hasPrefix("http://") || image.url.hasPrefix("https://") {
-            fullURLString = image.url
-        } else if image.url.hasPrefix("/") {
-            fullURLString = host.baseURL + image.url
+        if requestPath.hasPrefix("http://") || requestPath.hasPrefix("https://") {
+            fullURLString = requestPath
+        } else if requestPath.hasPrefix("/") {
+            fullURLString = host.baseURL + requestPath
         } else {
-            fullURLString = host.baseURL + GodTermChatImage.apiURL(forPath: image.path)
+            let base = GodTermChatImage.apiURL(forPath: image.path)
+            if let w = variant.maxDimension, let q = variant.quality {
+                fullURLString = host.baseURL + "\(base)&w=\(w)&q=\(q)"
+            } else {
+                fullURLString = host.baseURL + base
+            }
         }
         guard let reqURL = URL(string: fullURLString) else {
-            failedChatImageKeys.insert(image.url)
+            permanentlyFailedChatImagePaths.insert(image.url)
             return nil
         }
 
         var req = URLRequest(url: reqURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = 15
+        req.timeoutInterval = variant.timeoutInterval
         if !cookieHeader.isEmpty {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
@@ -2859,19 +2930,32 @@ final class GodTermClient: ObservableObject {
             req.setValue("Bearer \(host.token)", forHTTPHeaderField: "Authorization")
         }
 
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let uiImage = UIImage(data: data) else {
-                failedChatImageKeys.insert(image.url)
+        let session = imageURLSession
+        let task = Task<UIImage?, Never> { [weak self] in
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    return nil
+                }
+                if http.statusCode == 403 || http.statusCode == 404 {
+                    self?.permanentlyFailedChatImagePaths.insert(image.url)
+                    return nil
+                }
+                guard (200..<300).contains(http.statusCode),
+                      let uiImage = UIImage(data: data) else {
+                    return nil
+                }
+                let cost = max(data.count, Int(uiImage.size.width * uiImage.size.height * 4))
+                self?.chatImageCache.setObject(uiImage, forKey: cacheKey, cost: cost)
+                return uiImage
+            } catch {
                 return nil
             }
-            let cost = max(data.count, Int(uiImage.size.width * uiImage.size.height * 4))
-            chatImageCache.setObject(uiImage, forKey: cacheKey, cost: cost)
-            return uiImage
-        } catch {
-            return nil
         }
+        inFlightChatImages[keyString] = task
+        let result = await task.value
+        inFlightChatImages.removeValue(forKey: keyString)
+        return result
     }
 
     func fetchTabImages(tabId: String) async -> [GodTermChatImage] {

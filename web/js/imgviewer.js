@@ -165,6 +165,13 @@ export function chatImageUrl(path) {
   return '/api/chat-image?path=' + encodeURIComponent(s);
 }
 
+export function chatImagePreviewUrl(url, maxDim, quality = 80) {
+  const s = String(url || '');
+  if (!s || !maxDim || !s.startsWith('/api/chat-image?')) return s;
+  if (/[?&]w=/.test(s)) return s;
+  return `${s}&w=${Math.round(maxDim)}&q=${Math.round(quality)}`;
+}
+
 export function fileNameOf(path) {
   const s = String(path || '');
   const parts = s.split(/[\\/]/).filter(Boolean);
@@ -211,7 +218,7 @@ export function renderInlineThumbsHtml(items, sender = 'agent', tabId = '') {
   const btns = norm
     .map((it) => (
       `<button type="button" class="chat-img-btn" data-img-path="${esc(it.path)}" data-img-url="${esc(it.url)}" data-img-sender="${esc(it.sender)}" data-img-tab="${esc(tabId)}" title="${esc(it.filename)} · Click to view full image & history">`
-      + `<img src="${esc(it.url)}" alt="${esc(it.filename)}" loading="lazy">`
+      + `<img src="${esc(chatImagePreviewUrl(it.url, 480, 80))}" alt="${esc(it.filename)}" loading="lazy">`
       + `<span class="chat-img-cap">${esc(it.filename)}</span>`
       + `</button>`
     ))
@@ -581,8 +588,11 @@ class ImageViewer {
     this.dlBtn.href = cur.url;
     this.dlBtn.download = cur.filename || 'image.png';
 
-    if (this.img.getAttribute('src') !== cur.url) {
-      this.img.src = cur.url;
+    const viewSrc = window.innerWidth <= 900
+      ? chatImagePreviewUrl(cur.url, 1600, 85)
+      : cur.url;
+    if (this.img.getAttribute('src') !== viewSrc) {
+      this.img.src = viewSrc;
     }
     this.img.alt = cur.filename;
 
@@ -606,7 +616,7 @@ class ImageViewer {
         title: `${it.sender === 'user' ? 'You' : 'Agent'} · ${it.filename}`,
         onclick: () => this.selectIndex(idx),
       },
-      h('img', { src: it.url, alt: it.filename, loading: 'lazy' }),
+      h('img', { src: chatImagePreviewUrl(it.url, 180, 76), alt: it.filename, loading: 'lazy' }),
       h('span.imgv-dot.' + (it.sender === 'user' ? 'is-user' : 'is-agent'), {
         title: it.sender === 'user' ? 'Shared by You' : 'Shared by Agent',
       }));
