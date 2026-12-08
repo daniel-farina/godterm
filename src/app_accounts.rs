@@ -141,7 +141,13 @@ impl App {
     }
 
     pub fn tab_screen_auth_expired(&self, s: usize, t: usize) -> Option<&'static str> {
-        let tab = self.panes.get(s)?.tabs.get(t)?;
+        let slot = self.panes.get(s)?;
+        if let Some(a) = slot.account.and_then(|ai| self.cfg.accounts.get(ai)) {
+            if a.harness() == crate::harness::Harness::Qwen {
+                return None;
+            }
+        }
+        let tab = slot.tabs.get(t)?;
         if tab.kind == LaunchKind::Login || tab.suspended {
             return None;
         }
@@ -1306,11 +1312,46 @@ pub fn screen_tail_lines(screen: &str, max_lines: usize) -> String {
 }
 
 /// Detect Claude / CLI logout or session-expiry output in recent terminal or preview text.
+/// Ignores code/diff/markdown-quoted lines so discussing auth logic in chat never flashes "sign in".
 pub fn detect_auth_expired_text(text: &str) -> Option<&'static str> {
     if text.trim().is_empty() {
         return None;
     }
-    let low = text.to_lowercase();
+    let filtered: String = text
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            if t.is_empty() {
+                return false;
+            }
+            // Skip source code, assertions, markdown code/quotes, and diff lines.
+            if t.starts_with("//")
+                || t.starts_with('#')
+                || t.starts_with("fn ")
+                || t.starts_with("pub ")
+                || t.starts_with("let ")
+                || t.starts_with("const ")
+                || t.starts_with("assert")
+                || t.starts_with("if ")
+                || t.starts_with("return ")
+                || t.starts_with('+')
+                || t.starts_with('-')
+                || t.starts_with('>')
+                || t.contains('`')
+                || t.contains("detect_auth_expired")
+                || t.contains("auth_expired")
+                || t.contains("Some(\"")
+            {
+                return false;
+            }
+            true
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if filtered.trim().is_empty() {
+        return None;
+    }
+    let low = filtered.to_lowercase();
     if low.contains("login reached its time limit") {
         return Some("Login reached its time limit · Please run /login");
     }

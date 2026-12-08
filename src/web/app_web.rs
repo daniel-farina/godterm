@@ -324,8 +324,10 @@ impl App {
                     .and_then(|p| crate::handoff::cached_preview(harness, p))
                 {
                     if v["auth_expired"] != true
+                        && harness != crate::harness::Harness::Qwen
                         && tab.kind != crate::pane::LaunchKind::Login
                         && !tab.suspended
+                        && prev.len() <= 240
                         && !tab
                             .auth_cleared_at
                             .is_some_and(|c| tab.last_output_at() <= c)

@@ -435,6 +435,19 @@ fn detect_auth_expired_text_matches_cli_errors_and_avoids_false_positives() {
         detect_auth_expired_text("Updated token refresh logic in auth.rs"),
         None
     );
+    // Code, diff, and markdown backtick prose mentioning auth strings must NOT false-positive
+    assert_eq!(
+        detect_auth_expired_text(
+            "if low.contains(\"please run /login\") {\n  return Some(\"Please run /login to sign in again\");\n}"
+        ),
+        None
+    );
+    assert_eq!(
+        detect_auth_expired_text(
+            "- Fixed false-positive `Please run /login` banner in `app_accounts.rs`"
+        ),
+        None
+    );
 }
 
 #[test]

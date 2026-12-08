@@ -33,7 +33,7 @@ function usage(t) {
   const label = tabAccountTitle(t) || 'account';
   if (!a) return item('usage', '', label, h('span.sb-v', {}, label));
   const left = a.effective_left_pct ?? a.five_hour_left_pct;
-  const expired = !!(t.auth_expired || a.auth_expired || a.login_state === 'expired' || a.login_state === 'logged_out' || a.logged_in === false);
+  const expired = !!(t.auth_expired || a.auth_expired || a.login_state === 'expired' || a.login_state === 'logged_out' || (a.logged_in === false && a.login_state !== 'cli'));
   const buckets = (a.buckets?.length ? a.buckets : [{ bucket: '5 hour', left_pct: a.five_hour_left_pct }, { bucket: 'week', left_pct: a.week_left_pct }])
     .filter((b) => b.left_pct != null).map((b) => `${b.bucket} ${b.left_pct}% left`);
   const tip = [label, accountSub(a), ...buckets, expired && (t.auth_message || 'signed out — click to re-login'), a.usage_error && !expired && words(a.usage_error)].filter(Boolean).join(' · ');
@@ -285,6 +285,13 @@ export function initStatusBar() {
   addEventListener('resize', () => { sig = ''; paint(); });
 
   let rf = 0;
-  new ResizeObserver(() => { cancelAnimationFrame(rf); rf = requestAnimationFrame(() => { sig = ''; paint(); }); }).observe(bar);
+  let lastBarW = bar.clientWidth;
+  new ResizeObserver(() => {
+    const w = bar.clientWidth;
+    if (w === lastBarW) return;
+    lastBarW = w;
+    cancelAnimationFrame(rf);
+    rf = requestAnimationFrame(() => { sig = ''; paint(); });
+  }).observe(bar);
   paint();
 }

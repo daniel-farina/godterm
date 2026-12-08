@@ -1125,8 +1125,11 @@ class Pane {
   resized(m) {
     if (!this.ready) return;
     if (m.sid) { this.sid = m.sid; this.pos = m.pos || 0; }
+    const changed = m.cols !== this.cols || m.rows !== this.rows
+      || m.cols !== this.term.cols || m.rows !== this.term.rows;
     if (m.cols !== this.term.cols || m.rows !== this.term.rows) this.term.resize(m.cols, m.rows);
     this.cols = m.cols; this.rows = m.rows;
+    if (!changed) return;
     this.paintHead();
     this.layout();
   }
@@ -2167,7 +2170,6 @@ export const panes = {
     this.focus(i);
     this.save();
     this.sync();
-    emit('focus', this.focused());
   },
 
   swap(a, b) {
