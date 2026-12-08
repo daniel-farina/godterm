@@ -278,6 +278,9 @@ pub struct QwenOptionsStatus {
     pub mtp_enabled: bool,
     pub turboquant_kv_enabled: bool,
     pub ple_ssd_offload: bool,
+    pub activation_fp16_enabled: bool,
+    pub a8_prefill_enabled: bool,
+    pub burst_decode_mode: String,
     pub memory_guard_tier: String,
     pub auto_compact_mode: String, // "auto" | "off" | "custom"
     pub auto_compact_pct: u8,
@@ -1359,6 +1362,13 @@ pub fn status_json(cfg: &crate::config::Config) -> Value {
         .collect();
     v["active_model"] = json!(active_model_id());
     v["installed_models"] = Value::Array(chat_models);
+    let bench = load_benchmark_history(1);
+    if let Some(last) = bench["runs"].as_array().and_then(|a| a.first()) {
+        v["last_benchmark"] = last.clone();
+    }
+    if !bench["best"].is_null() {
+        v["best_benchmark"] = bench["best"].clone();
+    }
     v
 }
 
@@ -2553,6 +2563,8 @@ pub fn read_options(
     let mut mtp_enabled = true;
     let mut turboquant_kv_enabled = false;
     let mut ple_ssd_offload = false;
+    let mut activation_fp16_enabled = false;
+    let mut a8_prefill_enabled = false;
     let target_model = prefs
         .model
         .as_deref()
@@ -2570,16 +2582,29 @@ pub fn read_options(
             if let Some(b) = m["qwen4_ple_ssd_offload"].as_bool() {
                 ple_ssd_offload = b;
             }
+            if let Some(b) = m["activation_fp16_enabled"].as_bool() {
+                activation_fp16_enabled = b;
+            }
+            if let Some(b) = m["a8_prefill_enabled"].as_bool() {
+                a8_prefill_enabled = b;
+            }
         }
     }
 
     let mut memory_guard_tier = "balanced".to_string();
+    let mut burst_decode_mode = "balanced".to_string();
     if let Ok(txt) = std::fs::read_to_string(omlx_settings_path(home)) {
         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
             if let Some(t) = v["memory"]["memory_guard_tier"].as_str() {
                 let low = t.trim().to_ascii_lowercase();
                 if matches!(low.as_str(), "safe" | "balanced" | "aggressive") {
                     memory_guard_tier = low;
+                }
+            }
+            if let Some(b) = v["server"]["burst_decode_mode"].as_str() {
+                let low = b.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "off" | "light" | "balanced" | "aggressive") {
+                    burst_decode_mode = low;
                 }
             }
         }
@@ -2605,6 +2630,9 @@ pub fn read_options(
         mtp_enabled,
         turboquant_kv_enabled,
         ple_ssd_offload,
+        activation_fp16_enabled,
+        a8_prefill_enabled,
+        burst_decode_mode,
         memory_guard_tier,
         auto_compact_mode,
         auto_compact_pct,
@@ -2805,6 +2833,53 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
     let app_home = crate::config::app_home();
     let mut prefs = load_prefs();
     let mut needs_reload = false;
+    let ram_gb = detect_ram_gb(current_platform());
+
+    // Expand high-level speed_preset if provided (explicit individual fields override preset).
+    let mut merged = args.as_object().cloned().unwrap_or_default();
+    if let Some(preset) = args["speed_preset"].as_str() {
+        let low = preset.trim().to_ascii_lowercase();
+        let ple_default = ram_gb > 0 && ram_gb < 64;
+        let defaults: Vec<(&str, Value)> = match low.as_str() {
+            "max_speed" | "fast" | "speed" => vec![
+                ("loop_depth", json!(1)),
+                ("loop_cd_omega", json!(0.0)),
+                ("mtp_enabled", json!(true)),
+                ("ple_ssd_offload", json!(ple_default)),
+                ("turboquant_kv_enabled", json!(false)),
+                ("burst_decode_mode", json!("aggressive")),
+                ("memory_guard_tier", json!("aggressive")),
+            ],
+            "balanced" => vec![
+                ("loop_depth", json!(1)),
+                ("loop_cd_omega", json!(0.0)),
+                ("mtp_enabled", json!(true)),
+                ("ple_ssd_offload", json!(ple_default)),
+                ("turboquant_kv_enabled", json!(false)),
+                ("burst_decode_mode", json!("balanced")),
+            ],
+            "max_reasoning" | "reasoning" | "quality" => vec![
+                ("loop_depth", json!(2)),
+                ("loop_cd_omega", json!(0.15)),
+                ("mtp_enabled", json!(true)),
+                ("ple_ssd_offload", json!(ple_default)),
+                ("burst_decode_mode", json!("aggressive")),
+            ],
+            "long_context" | "context" => vec![
+                ("loop_depth", json!(1)),
+                ("loop_cd_omega", json!(0.0)),
+                ("mtp_enabled", json!(true)),
+                ("turboquant_kv_enabled", json!(true)),
+                ("ple_ssd_offload", json!(ple_default)),
+                ("burst_decode_mode", json!("aggressive")),
+            ],
+            _ => vec![],
+        };
+        for (k, v) in defaults {
+            merged.entry(k.to_string()).or_insert(v);
+        }
+    }
+    let args = Value::Object(merged);
 
     let want_install_loop = args["install_loop"].as_bool() == Some(true);
     let mut new_depth = prefs.loop_depth.clamp(1, 3);
@@ -2833,7 +2908,9 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
     let m_mtp = args["mtp_enabled"].as_bool();
     let m_tq = args["turboquant_kv_enabled"].as_bool();
     let m_ple = args["ple_ssd_offload"].as_bool();
-    if m_mtp.is_some() || m_tq.is_some() || m_ple.is_some() {
+    let m_fp16 = args["activation_fp16_enabled"].as_bool();
+    let m_a8 = args["a8_prefill_enabled"].as_bool();
+    if m_mtp.is_some() || m_tq.is_some() || m_ple.is_some() || m_fp16.is_some() || m_a8.is_some() {
         let mpath = omlx_model_settings_path(&home);
         let mut doc: Value = std::fs::read_to_string(&mpath)
             .ok()
@@ -2865,6 +2942,12 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
         if let Some(b) = m_ple {
             entry.insert("qwen4_ple_ssd_offload".into(), json!(b));
         }
+        if let Some(b) = m_fp16 {
+            entry.insert("activation_fp16_enabled".into(), json!(b));
+        }
+        if let Some(b) = m_a8 {
+            entry.insert("a8_prefill_enabled".into(), json!(b));
+        }
         doc["models"][&target_model] = Value::Object(entry);
         if let Some(parent) = mpath.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -2877,32 +2960,45 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
         needs_reload = true;
     }
 
-    // Update ~/.omlx/settings.json memory_guard_tier if provided.
-    if let Some(tier) = args["memory_guard_tier"].as_str() {
-        let low = tier.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "safe" | "balanced" | "aggressive") {
-            let spath = omlx_settings_path(&home);
-            let mut doc: Value = std::fs::read_to_string(&spath)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| json!({"version": "1.0"}));
-            if !doc.is_object() {
-                doc = json!({"version": "1.0"});
-            }
+    // Update ~/.omlx/settings.json memory_guard_tier / burst_decode_mode if provided.
+    let new_tier = args["memory_guard_tier"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "safe" | "balanced" | "aggressive"));
+    let new_burst = args["burst_decode_mode"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "off" | "light" | "balanced" | "aggressive"));
+    if new_tier.is_some() || new_burst.is_some() {
+        let spath = omlx_settings_path(&home);
+        let mut doc: Value = std::fs::read_to_string(&spath)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"version": "1.0"}));
+        if !doc.is_object() {
+            doc = json!({"version": "1.0"});
+        }
+        if let Some(low) = new_tier {
             if doc.get("memory").and_then(Value::as_object).is_none() {
                 doc["memory"] = json!({});
             }
             doc["memory"]["memory_guard_tier"] = json!(low);
-            if let Some(parent) = spath.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(
-                &spath,
-                serde_json::to_string_pretty(&doc).map_err(|e| format!("{e}"))?,
-            )
-            .map_err(|e| format!("writing {}: {e}", spath.display()))?;
-            needs_reload = true;
         }
+        if let Some(low) = new_burst {
+            if doc.get("server").and_then(Value::as_object).is_none() {
+                doc["server"] = json!({});
+            }
+            doc["server"]["burst_decode_mode"] = json!(low);
+        }
+        if let Some(parent) = spath.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(
+            &spath,
+            serde_json::to_string_pretty(&doc).map_err(|e| format!("{e}"))?,
+        )
+        .map_err(|e| format!("writing {}: {e}", spath.display()))?;
+        needs_reload = true;
     }
 
     if let Some(ac) = args.get("auto_compact_pct") {
@@ -2936,6 +3032,409 @@ pub fn set_options(cfg: &crate::config::Config, args: &Value) -> Result<Qwen4Sta
     }
     save_prefs(&prefs).map_err(|e| format!("{e:#}"))?;
     Ok(status(cfg))
+}
+
+pub const DEFAULT_BENCHMARK_PROMPT: &str = "Write a clean, self-contained JavaScript function `buildStarfield(count)` that generates deterministic 3D star coordinates and RGB color buffers for Three.js `BufferGeometry`, plus a brief 3-bullet explanation of why `Float32Array` avoids GC pauses.";
+
+pub fn benchmarks_path() -> PathBuf {
+    qwen_root().join("benchmarks.jsonl")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BenchmarkRunMetrics {
+    pub run: usize,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub decode_ms: f64,
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub prefill_tok_s: Option<f64>,
+    pub decode_tok_s: f64,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BenchmarkRecord {
+    pub timestamp: u64,
+    pub label: String,
+    pub model: String,
+    pub prompt_chars: usize,
+    pub max_tokens: u32,
+    pub runs: Vec<BenchmarkRunMetrics>,
+    pub avg_ttft_ms: f64,
+    pub avg_decode_tok_s: f64,
+    pub peak_decode_tok_s: f64,
+    pub avg_prefill_tok_s: Option<f64>,
+    pub avg_output_tokens: f64,
+    pub memory_gb: Option<f64>,
+    pub settings: Value,
+    pub sample_preview: String,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+pub fn append_benchmark_record(rec: &BenchmarkRecord) -> anyhow::Result<()> {
+    let p = benchmarks_path();
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)?;
+    writeln!(f, "{}", serde_json::to_string(rec)?)?;
+    Ok(())
+}
+
+pub fn load_benchmark_history(limit: usize) -> Value {
+    let p = benchmarks_path();
+    let txt = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut all: Vec<BenchmarkRecord> = txt
+        .lines()
+        .filter_map(|l| serde_json::from_str::<BenchmarkRecord>(l.trim()).ok())
+        .collect();
+    let count = all.len();
+    let best = all
+        .iter()
+        .max_by(|a, b| {
+            a.avg_decode_tok_s
+                .partial_cmp(&b.avg_decode_tok_s)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned();
+    all.reverse();
+    let capped = limit.clamp(1, 50);
+    let recent: Vec<BenchmarkRecord> = all.into_iter().take(capped).collect();
+    json!({
+        "count": count,
+        "runs": recent,
+        "best": best,
+    })
+}
+
+/// Stream a live benchmark against the local OpenAI-compatible inference server (oMLX/vLLM/llama-server),
+/// accurately measuring TTFT, prefill tok/s, decode tok/s, and logging the full settings snapshot to
+/// `~/.godterm/qwen4/benchmarks.jsonl`.
+pub fn run_benchmark(cfg: &crate::config::Config, args: &Value) -> Result<Value, String> {
+    use std::io::{BufRead, BufReader};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let home = discovery_home();
+    let base = resolve_base_url_for(&home);
+    let st = status(cfg);
+    if !st.server.running {
+        return Err(format!(
+            "Local model server at {base} is not running. Start it first with qwen4_start or local_model_lab configure."
+        ));
+    }
+
+    let model = args
+        .get("model_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(active_model_id);
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BENCHMARK_PROMPT);
+    let max_tokens = args
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(256)
+        .clamp(16, 2048) as u32;
+    let num_runs = args
+        .get("runs")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 5) as usize;
+    let temperature = args
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.2)
+        .clamp(0.0, 2.0);
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "T={} mtp={} ple={} tq={} fp16={} burst={}",
+                st.options.active_loop_depth,
+                if st.options.mtp_enabled { "on" } else { "off" },
+                if st.options.ple_ssd_offload {
+                    "on"
+                } else {
+                    "off"
+                },
+                if st.options.turboquant_kv_enabled {
+                    "on"
+                } else {
+                    "off"
+                },
+                if st.options.activation_fp16_enabled {
+                    "on"
+                } else {
+                    "off"
+                },
+                st.options.burst_decode_mode
+            )
+        });
+
+    let endpoint = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
+    let api_key = read_omlx_api_key(&home).unwrap_or_else(|| "EMPTY".to_string());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(180)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut runs_out: Vec<BenchmarkRunMetrics> = Vec::with_capacity(num_runs);
+    let mut sample_preview = String::new();
+
+    for r in 0..num_runs {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let started = Instant::now();
+        let resp = agent
+            .post(&endpoint)
+            .header("Authorization", &format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .send_json(&body)
+            .map_err(|e| format!("benchmark request failed on run {}: {e}", r + 1))?;
+        let code = resp.status().as_u16();
+        if code != 200 {
+            let err_txt = resp.into_body().read_to_string().unwrap_or_default();
+            return Err(format!(
+                "benchmark HTTP {code} from {endpoint}: {}",
+                err_txt.chars().take(280).collect::<String>()
+            ));
+        }
+
+        let mut reader = BufReader::new(resp.into_body().into_reader());
+        let mut line = String::new();
+        let mut first_tok_at: Option<Instant> = None;
+        let mut chunk_tokens: u64 = 0;
+        let mut prompt_tokens: u64 = 0;
+        let mut completion_tokens: u64 = 0;
+        let mut finish_reason: Option<String> = None;
+        let mut collected = String::new();
+
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("reading benchmark stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_u64) {
+                    prompt_tokens = pt;
+                }
+                if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
+                    completion_tokens = ct;
+                }
+            }
+            if let Some(ch) = v
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                if let Some(fr) = ch.get("finish_reason").and_then(Value::as_str) {
+                    if !fr.is_empty() {
+                        finish_reason = Some(fr.to_string());
+                    }
+                }
+                if let Some(delta) = ch.get("delta") {
+                    let c = delta.get("content").and_then(Value::as_str).unwrap_or("");
+                    let rc = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !c.is_empty() || !rc.is_empty() {
+                        if first_tok_at.is_none() {
+                            first_tok_at = Some(Instant::now());
+                        }
+                        chunk_tokens = chunk_tokens.saturating_add(1);
+                        if collected.len() < 220 && !c.is_empty() {
+                            collected.push_str(c);
+                        }
+                    }
+                }
+            }
+        }
+
+        let finished = Instant::now();
+        let total_ms = finished.duration_since(started).as_secs_f64() * 1000.0;
+        let ttft_ms = first_tok_at
+            .map(|t| t.duration_since(started).as_secs_f64() * 1000.0)
+            .unwrap_or(total_ms);
+        let decode_ms = (total_ms - ttft_ms).max(1.0);
+        let output_tokens = if completion_tokens > 0 {
+            completion_tokens
+        } else {
+            chunk_tokens
+        };
+        let decode_tok_s = if output_tokens > 1 {
+            (output_tokens - 1) as f64 / (decode_ms / 1000.0)
+        } else {
+            output_tokens as f64 / (total_ms.max(1.0) / 1000.0)
+        };
+        let prefill_tok_s = if prompt_tokens > 0 && ttft_ms > 1.0 {
+            Some(round1(prompt_tokens as f64 / (ttft_ms / 1000.0)))
+        } else {
+            None
+        };
+        if r == 0 {
+            sample_preview = collected
+                .chars()
+                .take(180)
+                .collect::<String>()
+                .trim()
+                .to_string();
+        }
+        runs_out.push(BenchmarkRunMetrics {
+            run: r + 1,
+            ttft_ms: round1(ttft_ms),
+            total_ms: round1(total_ms),
+            decode_ms: round1(decode_ms),
+            prompt_tokens,
+            output_tokens,
+            prefill_tok_s,
+            decode_tok_s: round1(decode_tok_s),
+            finish_reason,
+        });
+    }
+
+    let n_f = runs_out.len().max(1) as f64;
+    let avg_ttft_ms = round1(runs_out.iter().map(|x| x.ttft_ms).sum::<f64>() / n_f);
+    let avg_decode_tok_s = round1(runs_out.iter().map(|x| x.decode_tok_s).sum::<f64>() / n_f);
+    let peak_decode_tok_s = round1(
+        runs_out
+            .iter()
+            .map(|x| x.decode_tok_s)
+            .fold(0.0f64, f64::max),
+    );
+    let prefill_vals: Vec<f64> = runs_out.iter().filter_map(|x| x.prefill_tok_s).collect();
+    let avg_prefill_tok_s = (!prefill_vals.is_empty())
+        .then(|| round1(prefill_vals.iter().sum::<f64>() / prefill_vals.len() as f64));
+    let avg_output_tokens =
+        round1(runs_out.iter().map(|x| x.output_tokens as f64).sum::<f64>() / n_f);
+    let memory_gb = live_activity().and_then(|a| a.memory_gb);
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let settings_snap = json!({
+        "ram_gb": st.ram_gb,
+        "gpu": st.gpu,
+        "loop_depth": st.options.loop_depth,
+        "active_loop_depth": st.options.active_loop_depth,
+        "loop_cd_omega": st.options.loop_cd_omega,
+        "mtp_enabled": st.options.mtp_enabled,
+        "ple_ssd_offload": st.options.ple_ssd_offload,
+        "turboquant_kv_enabled": st.options.turboquant_kv_enabled,
+        "activation_fp16_enabled": st.options.activation_fp16_enabled,
+        "a8_prefill_enabled": st.options.a8_prefill_enabled,
+        "burst_decode_mode": st.options.burst_decode_mode,
+        "memory_guard_tier": st.options.memory_guard_tier,
+    });
+
+    let record = BenchmarkRecord {
+        timestamp: ts,
+        label,
+        model: model.clone(),
+        prompt_chars: prompt.len(),
+        max_tokens,
+        runs: runs_out,
+        avg_ttft_ms,
+        avg_decode_tok_s,
+        peak_decode_tok_s,
+        avg_prefill_tok_s,
+        avg_output_tokens,
+        memory_gb,
+        settings: settings_snap,
+        sample_preview,
+    };
+    let _ = append_benchmark_record(&record);
+    let hist = load_benchmark_history(10);
+    let say = format!(
+        "Benchmarked {model}: {avg_decode_tok_s:.1} tok/s decode (TTFT {avg_ttft_ms:.0} ms, {avg_output_tokens:.0} tok)"
+    );
+    Ok(json!({
+        "record": record,
+        "history_count": hist["count"],
+        "best": hist["best"],
+        "say": say,
+    }))
+}
+
+/// Free local web search backed by oMLX's `/v1/web/search` endpoint (DuckDuckGo `ddgs`, zero API key).
+pub fn local_web_search(query: &str, max_results: usize) -> Result<Value, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("query is required".into());
+    }
+    let home = discovery_home();
+    let base = resolve_base_url_for(&home);
+    let endpoint = format!("{}/v1/web/search", base.trim_end_matches('/'));
+    let api_key = read_omlx_api_key(&home).unwrap_or_else(|| "EMPTY".to_string());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent
+        .post(&endpoint)
+        .header("Authorization", &format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .send_json(&json!({
+            "query": q,
+            "max_results": max_results.clamp(1, 20),
+        }))
+        .map_err(|e| format!("local web search failed ({endpoint}): {e}"))?;
+    let code = resp.status().as_u16();
+    if code != 200 {
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        return Err(format!(
+            "local web search HTTP {code}: {}",
+            body.chars().take(240).collect::<String>()
+        ));
+    }
+    resp.body_mut()
+        .read_json::<Value>()
+        .map_err(|e| format!("invalid JSON from local web search: {e}"))
 }
 
 #[cfg(test)]
@@ -3418,5 +3917,169 @@ mod tests {
         assert_eq!(port_from_url("http://localhost:9001/v1"), 9001);
         assert_eq!(port_from_url("https://127.0.0.1/v1"), DEFAULT_PORT);
         assert_eq!(port_from_url(""), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn speed_presets_and_advanced_tuning_roundtrip() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = tmp("speed-presets");
+        crate::config::testing::set_home(&h);
+        let app_home = crate::config::app_home();
+        let adir = loop_adapter_dir_for(&app_home);
+        for v in ["default_t2", "default_t3"] {
+            let sub = adir.join("mlx").join(v);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("loop_adapter_mlx.json"), r#"{"num_passes":2}"#).unwrap();
+            std::fs::write(sub.join("loop_adapter_mlx.safetensors"), b"dummy").unwrap();
+        }
+
+        let cfg = crate::config::Config::default();
+        let fast = set_options(
+            &cfg,
+            &json!({
+                "speed_preset": "max_speed",
+                "activation_fp16_enabled": true,
+                "a8_prefill_enabled": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(fast.options.loop_depth, 1);
+        assert!(fast.options.mtp_enabled);
+        assert!(!fast.options.turboquant_kv_enabled);
+        assert!(fast.options.activation_fp16_enabled);
+        assert!(fast.options.a8_prefill_enabled);
+        assert_eq!(fast.options.burst_decode_mode, "aggressive");
+        assert_eq!(fast.options.memory_guard_tier, "aggressive");
+
+        let reasoning = set_options(&cfg, &json!({"speed_preset": "max_reasoning"})).unwrap();
+        assert_eq!(reasoning.options.loop_depth, 2);
+        assert!((reasoning.options.loop_cd_omega - 0.15).abs() < 1e-5);
+        assert!(reasoning.options.mtp_enabled);
+        assert_eq!(reasoning.options.burst_decode_mode, "aggressive");
+
+        let long_ctx = set_options(&cfg, &json!({"speed_preset": "long_context"})).unwrap();
+        assert_eq!(long_ctx.options.loop_depth, 1);
+        assert!(long_ctx.options.turboquant_kv_enabled);
+        assert_eq!(long_ctx.options.burst_decode_mode, "aggressive");
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn benchmark_history_persists_and_ranks_best_run() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = tmp("bench-history");
+        crate::config::testing::set_home(&h);
+
+        let rec1 = BenchmarkRecord {
+            timestamp: 1000,
+            label: "baseline".into(),
+            model: DEFAULT_MODEL_ID.into(),
+            prompt_chars: 120,
+            max_tokens: 256,
+            runs: vec![BenchmarkRunMetrics {
+                run: 1,
+                ttft_ms: 420.0,
+                total_ms: 4800.0,
+                decode_ms: 4380.0,
+                prompt_tokens: 48,
+                output_tokens: 256,
+                prefill_tok_s: Some(114.3),
+                decode_tok_s: 58.2,
+                finish_reason: Some("length".into()),
+            }],
+            avg_ttft_ms: 420.0,
+            avg_decode_tok_s: 58.2,
+            peak_decode_tok_s: 58.2,
+            avg_prefill_tok_s: Some(114.3),
+            avg_output_tokens: 256.0,
+            memory_gb: Some(52.4),
+            settings: json!({"mtp_enabled": false}),
+            sample_preview: "function buildStarfield".into(),
+        };
+        let mut rec2 = rec1.clone();
+        rec2.timestamp = 2000;
+        rec2.label = "max_speed".into();
+        rec2.avg_decode_tok_s = 112.4;
+        rec2.peak_decode_tok_s = 112.4;
+        rec2.settings = json!({"mtp_enabled": true});
+
+        append_benchmark_record(&rec1).unwrap();
+        append_benchmark_record(&rec2).unwrap();
+
+        let hist = load_benchmark_history(10);
+        assert_eq!(hist["count"], 2);
+        assert_eq!(hist["runs"][0]["label"], "max_speed");
+        assert_eq!(hist["runs"][1]["label"], "baseline");
+        assert_eq!(hist["best"]["label"], "max_speed");
+        assert_eq!(hist["best"]["avg_decode_tok_s"], 112.4);
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn local_model_lab_status_configure_and_open_test_tab() {
+        let _g = crate::config::testing::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let h = tmp("model-lab-ctrl");
+        crate::config::testing::set_home(&h);
+
+        let cfg = crate::config::Config::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(cfg, tx);
+
+        // Status action returns qwen4 + local_models + benchmarks
+        let st = app.control_call("local_model_lab", &json!({"action": "status"}));
+        assert_eq!(st["ok"], true, "{st}");
+        assert!(st["result"]["qwen4"]["options"].is_object());
+        assert!(st["result"]["benchmarks"]["runs"].is_array());
+
+        // Configure applies speed_preset cleanly
+        let conf = app.control_call(
+            "local_model_lab",
+            &json!({
+                "action": "configure",
+                "speed_preset": "max_speed",
+                "activation_fp16_enabled": true,
+            }),
+        );
+        assert_eq!(conf["ok"], true, "{conf}");
+        assert_eq!(conf["result"]["status"]["options"]["loop_depth"], 1);
+        assert_eq!(conf["result"]["status"]["options"]["mtp_enabled"], true);
+        assert_eq!(
+            conf["result"]["status"]["options"]["activation_fp16_enabled"],
+            true
+        );
+        assert_eq!(
+            conf["result"]["status"]["options"]["burst_decode_mode"],
+            "aggressive"
+        );
+
+        // open_test_tab opens a brand-new visible Qwen tab
+        let lab_dir = h.join("lab-sandbox");
+        let opened = app.control_call(
+            "local_model_lab",
+            &json!({
+                "action": "open_test_tab",
+                "name": "Qwen Bench",
+                "folder": lab_dir.to_string_lossy(),
+                "harness": "claude",
+            }),
+        );
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!(opened["result"]["name"], "Qwen Bench");
+        assert!(opened["result"]["tab"].as_str().unwrap().starts_with('t'));
+        assert!(lab_dir.is_dir());
+
+        // Verify local_model_lab is exposed to tab agents in TAB_TOOLS
+        assert!(crate::tab_jobs::TAB_TOOLS.contains(&"local_model_lab"));
+        assert!(!crate::tab_jobs::tab_description("local_model_lab").is_empty());
+
+        let _ = std::fs::remove_dir_all(&h);
     }
 }

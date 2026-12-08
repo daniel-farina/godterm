@@ -161,6 +161,9 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply, t
     mtp_enabled: true,
     turboquant_kv_enabled: false,
     ple_ssd_offload: false,
+    activation_fp16_enabled: false,
+    a8_prefill_enabled: false,
+    burst_decode_mode: 'balanced',
     memory_guard_tier: 'balanced',
     auto_compact_mode: 'auto',
     auto_compact_pct: 35,
@@ -256,6 +259,36 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply, t
         onclick: () => { closeSheet(); openLocalModelManagerSheet(); },
       }, 'Models…'))));
 
+  // 0c. 1-click Speed Presets + Last Benchmark Summary
+  const curPreset = depth === 2
+    ? 'max_reasoning'
+    : (opts.turboquant_kv_enabled && depth === 1)
+      ? 'long_context'
+      : (depth === 1 && opts.mtp_enabled && !opts.turboquant_kv_enabled && (opts.burst_decode_mode === 'aggressive'))
+        ? 'max_speed'
+        : 'balanced';
+  const lastBench = st?.last_benchmark || null;
+  const bestBench = st?.best_benchmark || null;
+  const benchBits = [];
+  if (lastBench?.avg_decode_tok_s) {
+    benchBits.push(`Last: ${Number(lastBench.avg_decode_tok_s).toFixed(1)} tok/s · ${Math.round(Number(lastBench.avg_ttft_ms || 0))}ms TTFT`);
+  }
+  if (bestBench?.avg_decode_tok_s && bestBench.avg_decode_tok_s !== lastBench?.avg_decode_tok_s) {
+    benchBits.push(`Best: ${Number(bestBench.avg_decode_tok_s).toFixed(1)} tok/s`);
+  }
+  rows.push(h('div.qw-orow.stack', {},
+    h('div.qw-otxt', {},
+      h('b', {}, 'Speed Preset',
+        bestBench?.avg_decode_tok_s ? h('span.qw-obadge.on', {}, `Peak ${Number(bestBench.avg_decode_tok_s).toFixed(1)} tok/s`) : null),
+      h('small', {}, benchBits.length ? benchBits.join(' · ') : '1-click tuning for Apple Silicon / oMLX (reload oMLX after switching)')),
+    seg([
+      ['max_speed', 'Max Speed', 'T=1 + MTP + PLE in RAM (64GB+) + FP16 KV + Aggressive Burst (highest tok/s)'],
+      ['balanced', 'Balanced', 'T=1 + MTP + Balanced Burst'],
+      ['max_reasoning', 'Reasoning', 'Looped T=2 + LoopCD ω=0.15 + MTP + Aggressive Burst'],
+      ['long_context', 'Long Ctx', 'T=1 + MTP + TurboQuant 4-bit KV + Aggressive Burst (200K-1M ctx)'],
+    ], curPreset, (preset) =>
+      onApply({ speed_preset: preset }, `Applying ${preset.replace('_', ' ')} preset…`), true)));
+
   // 1. Looped-Qwen4 Recurrent Depth (T=1 / T=2 / T=3)
   const loopSub = !opts.loop_adapter_installed
     ? '23 MB sidecar · +18.3 pp LiveCodeBench (click T=2/T=3 to download)'
@@ -303,9 +336,32 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply, t
   rows.push(h('div.qw-orow', {},
     h('div.qw-otxt', {},
       h('b', {}, 'PLE SSD Offload'),
-      h('small', {}, 'Stream L2 3-gram table from SSD (saves ~10 GB RAM)')),
+      h('small', {}, st?.ram_gb >= 64
+        ? 'Off recommended on 64GB+ Macs (keeps ~10 GB table in fast RAM)'
+        : 'Stream L2 3-gram table from SSD (saves ~10 GB RAM)')),
     sw(opts.ple_ssd_offload, 'PLE SSD Offload', 'Toggle PLE SSD offload', false, (on) =>
       onApply({ ple_ssd_offload: on }, `${on ? 'Enabling' : 'Disabling'} PLE SSD offload…`))));
+
+  // 5b. Activation FP16 + Burst Decode (Apple Silicon / oMLX speed knobs)
+  if (isAppleSi) {
+    rows.push(h('div.qw-orow', {},
+      h('div.qw-otxt', {},
+        h('b', {}, 'Activation FP16'),
+        h('small', {}, 'Cast bf16 norms/embeddings to native GPU float16 (benchmark to verify)')),
+      sw(!!opts.activation_fp16_enabled, 'Activation FP16', 'Recast bfloat16 leaves to float16 after load', false, (on) =>
+        onApply({ activation_fp16_enabled: on }, `${on ? 'Enabling' : 'Disabling'} Activation FP16…`))));
+
+    rows.push(h('div.qw-orow', {},
+      h('div.qw-otxt', {},
+        h('b', {}, 'Burst Decode'),
+        h('small', {}, 'Batch Metal decode steps to cut Python overhead')),
+      seg([
+        ['off', 'Off', 'Yield every token (lowest latency, slowest tok/s)'],
+        ['balanced', 'Bal', 'Balanced burst window (0.1s)'],
+        ['aggressive', 'Aggr', 'Aggressive burst window (0.2s, highest tok/s)'],
+      ], opts.burst_decode_mode || 'balanced', (mode) =>
+        onApply({ burst_decode_mode: mode }, `Setting Burst Decode to ${mode}…`))));
+  }
 
   // 6. Auto-Compact (RAM-aware suggestion for Claude Code local Qwen4 tabs)
   const acMode = opts.auto_compact_mode || 'auto';
@@ -379,6 +435,29 @@ function buildQwenOptionsSection(st, { busy = false, compact = false, onApply, t
   }, srvUp ? (opts.restart_needed ? `Apply & Reload ${srvLabel}` : `Reload ${srvLabel}`) : `Start ${srvLabel}`);
 
   const footKids = [reloadBtn];
+  if (srvUp) {
+    const benchBtn = h('button.btn.sm', {
+      type: 'button',
+      disabled: busy,
+      title: 'Run a live streaming tok/s + TTFT benchmark on the active local model and save to history',
+      onclick: async () => {
+        benchBtn.disabled = true;
+        benchBtn.textContent = 'Benchmarking…';
+        const r = await tool('local_model_lab', { action: 'benchmark', max_tokens: 256, runs: 1 }, 180000);
+        if (r.ok === false || r.error) {
+          toast(r.error || r.result?.error || 'Benchmark failed', 'error');
+          benchBtn.disabled = false;
+          benchBtn.textContent = 'Benchmark';
+        } else {
+          toast(r.result?.say || 'Benchmark complete', 'ok');
+          await fetchQwen4Status(null);
+          benchBtn.disabled = false;
+          benchBtn.textContent = 'Benchmark';
+        }
+      },
+    }, 'Benchmark');
+    footKids.push(benchBtn);
+  }
   const fQwen = focusedQwenTab(targetTabId);
   if (compact && fQwen) {
     const highCtx = !!act?.throttled || Number(act?.total_tokens || 0) >= 200_000 || act?.memory_pressure === 'hard' || act?.memory_pressure === 'aborted';

@@ -29,3 +29,7 @@ Harnesses such as **Antigravity** and **Cursor** run inside an isolated account 
 4. **Case-insensitive APFS rule for macOS `.app` bundles:** never place both `GodTerm` and `godterm` in `Contents/MacOS/` — on default macOS APFS they refer to the same file. Keep the app launcher as `Contents/MacOS/GodTerm` and the bundled CLI as `Contents/MacOS/godterm-cli`.
 
 `datapath::validate` also refuses to use a data path nested inside `.../accounts/<account>` as a safety net.
+
+## Qwen Chat Privacy Rule
+
+**NEVER** open, read, or interact with Qwen chats/tabs unless the user explicitly allows or requests it for that specific task.

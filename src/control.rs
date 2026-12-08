@@ -485,13 +485,17 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "qwen4_set_options",
-        description: "Configure local Qwen4 runtime options: Looped-Qwen4 recurrent depth (loop_depth: 1|2|3), LoopCD-Hidden (loop_cd_omega: 0.0|0.15), MTP speculative decode (mtp_enabled), TurboQuant 4-bit KV cache (turboquant_kv_enabled), PLE SSD offload (ple_ssd_offload), memory_guard_tier (safe|balanced|aggressive), auto_compact_pct (\"auto\" for RAM-based suggestion, \"off\"/0, or 10..=95), download the 23 MB loop sidecar (install_loop: true), or reload the local oMLX server (restart_server: true).",
+        description: "Configure local Qwen4 runtime options: speed_preset (max_speed|balanced|max_reasoning|long_context), Looped-Qwen4 recurrent depth (loop_depth: 1|2|3), LoopCD-Hidden (loop_cd_omega: 0.0|0.15), MTP speculative decode (mtp_enabled), TurboQuant 4-bit KV cache (turboquant_kv_enabled), PLE SSD offload (ple_ssd_offload), activation_fp16_enabled (recast bf16 leaves to fp16), a8_prefill_enabled (M5 native INT8 prefill), burst_decode_mode (off|light|balanced|aggressive), memory_guard_tier (safe|balanced|aggressive), auto_compact_pct (\"auto\" for RAM-based suggestion, \"off\"/0, or 10..=95), download the 23 MB loop sidecar (install_loop: true), or reload the local oMLX server (restart_server: true).",
         schema: || props(json!({
+            "speed_preset": {"type": "string", "enum": ["max_speed", "balanced", "max_reasoning", "long_context"]},
             "loop_depth": {"type": "integer", "enum": [1, 2, 3]},
             "loop_cd_omega": {"type": "number"},
             "mtp_enabled": {"type": "boolean"},
             "turboquant_kv_enabled": {"type": "boolean"},
             "ple_ssd_offload": {"type": "boolean"},
+            "activation_fp16_enabled": {"type": "boolean"},
+            "a8_prefill_enabled": {"type": "boolean"},
+            "burst_decode_mode": {"type": "string", "enum": ["off", "light", "balanced", "aggressive"]},
             "memory_guard_tier": {"type": "string", "enum": ["safe", "balanced", "aggressive"]},
             "auto_compact_pct": {"description": "Auto-compact context % override for local Qwen4 Claude Code tabs: 'auto' (RAM-based suggestion), 'off' or 0, or integer 10..=95"},
             "install_loop": {"type": "boolean"},
@@ -559,6 +563,38 @@ pub const TOOLS: &[Tool] = &[
         schema: || props(json!({
             "hf_token": {"type": "string"}
         }), &[]),
+    },
+    Tool {
+        name: "local_model_lab",
+        description: "Autonomous Local Model Lab for inspecting, tuning, benchmarking, and live-testing local Qwen4/oMLX sessions while the user watches. Actions: status (full Qwen4 + installed models + recent benchmarks), configure (switch model_id, apply speed_preset or individual oMLX/loop knobs, optionally restart_server and reload_tab), open_test_tab (open a brand-new visible Qwen4 test tab with optional name, folder, harness, and initial prompt — never opens or reads existing user Qwen chats), benchmark (stream a live tok/s + TTFT benchmark and persist to benchmarks.jsonl), history (list saved benchmark runs and fastest recorded config), web_search (free local DuckDuckGo search via oMLX /v1/web/search).",
+        schema: || props(json!({
+            "action": {"type": "string", "enum": ["status", "configure", "open_test_tab", "benchmark", "history", "web_search"]},
+            "model_id": {"type": "string"},
+            "speed_preset": {"type": "string", "enum": ["max_speed", "balanced", "max_reasoning", "long_context"]},
+            "loop_depth": {"type": "integer", "enum": [1, 2, 3]},
+            "loop_cd_omega": {"type": "number"},
+            "mtp_enabled": {"type": "boolean"},
+            "turboquant_kv_enabled": {"type": "boolean"},
+            "ple_ssd_offload": {"type": "boolean"},
+            "activation_fp16_enabled": {"type": "boolean"},
+            "a8_prefill_enabled": {"type": "boolean"},
+            "burst_decode_mode": {"type": "string", "enum": ["off", "light", "balanced", "aggressive"]},
+            "memory_guard_tier": {"type": "string", "enum": ["safe", "balanced", "aggressive"]},
+            "auto_compact_pct": {"description": "'auto', 'off'/0, or integer 10..=95"},
+            "restart_server": {"type": "boolean"},
+            "reload_tab": {"type": "string", "description": "Optional Qwen test tab id or name to reload after configuring"},
+            "name": {"type": "string", "description": "Name for a new visible test tab (default: Qwen Lab)"},
+            "folder": {"type": "string", "description": "Optional working directory for open_test_tab"},
+            "harness": {"type": "string", "enum": ["claude", "opencode", "qwen_code"]},
+            "prompt": {"type": "string", "description": "Prompt for benchmark or initial prompt for open_test_tab"},
+            "max_tokens": {"type": "integer"},
+            "runs": {"type": "integer"},
+            "temperature": {"type": "number"},
+            "label": {"type": "string"},
+            "limit": {"type": "integer"},
+            "query": {"type": "string"},
+            "max_results": {"type": "integer"}
+        }), &["action"]),
     },
     Tool {
         name: "tab_browser",
@@ -2447,6 +2483,34 @@ impl App {
             "list_sibling_tabs" => &["filter"],
             "send_tab_message" => &["target", "message"],
             "read_sibling_tab" => &["target", "turns"],
+            "local_model_lab" => &[
+                "action",
+                "model_id",
+                "speed_preset",
+                "loop_depth",
+                "loop_cd_omega",
+                "mtp_enabled",
+                "turboquant_kv_enabled",
+                "ple_ssd_offload",
+                "activation_fp16_enabled",
+                "a8_prefill_enabled",
+                "burst_decode_mode",
+                "memory_guard_tier",
+                "auto_compact_pct",
+                "restart_server",
+                "reload_tab",
+                "name",
+                "folder",
+                "harness",
+                "prompt",
+                "max_tokens",
+                "runs",
+                "temperature",
+                "label",
+                "limit",
+                "query",
+                "max_results",
+            ],
             _ => &[
                 "tab",
                 "loop",
@@ -2494,7 +2558,8 @@ impl App {
                 a.insert("_only_uid".into(), json!(uid));
             }
             "list_browsers" | "browser_status" | "embedded_browser" | "tab_terminal"
-            | "list_sibling_tabs" | "send_tab_message" | "read_sibling_tab" => {}
+            | "list_sibling_tabs" | "send_tab_message" | "read_sibling_tab" | "local_model_lab" => {
+            }
             "set_tab_avatar" => {
                 a.insert("tab".into(), json!(own));
             }
@@ -5029,6 +5094,158 @@ impl App {
             "qwen4_set_options" => {
                 let _st = crate::qwen4::set_options(&self.cfg, args)?;
                 return Ok(ok(crate::qwen4::status_json(&self.cfg)));
+            }
+            "local_model_lab" => {
+                let action = s("action")
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "status".to_string());
+                match action.as_str() {
+                    "status" => {
+                        return Ok(ok(json!({
+                            "qwen4": crate::qwen4::status_json(&self.cfg),
+                            "local_models": crate::local_models::status_json(),
+                            "benchmarks": crate::qwen4::load_benchmark_history(10),
+                        })));
+                    }
+                    "configure" => {
+                        let mut switched_model: Option<String> = None;
+                        let mut model_needs_reload = false;
+                        if let Some(mid) = s("model_id").filter(|m| !m.trim().is_empty()) {
+                            let res = crate::local_models::select_active_model(&mid)?;
+                            model_needs_reload = res
+                                .get("needs_server_reload")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            switched_model = Some(mid);
+                        }
+                        let want_restart = args
+                            .get("restart_server")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        // Apply options first (without double-restarting if we also need reload_models_or_restart).
+                        let mut opt_args = args.as_object().cloned().unwrap_or_default();
+                        opt_args.insert("restart_server".into(), json!(false));
+                        let _st = crate::qwen4::set_options(&self.cfg, &Value::Object(opt_args))?;
+                        let mut server_reloaded = false;
+                        let mut reload_err: Option<String> = None;
+                        if want_restart || model_needs_reload {
+                            let expected = switched_model
+                                .clone()
+                                .unwrap_or_else(crate::qwen4::active_model_id);
+                            let r = if want_restart {
+                                crate::qwen4::set_options(
+                                    &self.cfg,
+                                    &json!({"restart_server": true}),
+                                )
+                            } else {
+                                crate::qwen4::reload_models_or_restart(&self.cfg, &expected)
+                            };
+                            match r {
+                                Ok(_) => server_reloaded = true,
+                                Err(e) => reload_err = Some(e),
+                            }
+                        }
+                        let mut reloaded_tab: Option<String> = None;
+                        if let Some(rt) = s("reload_tab").filter(|x| !x.trim().is_empty()) {
+                            if let Ok((sl, ti)) = self.resolve_sibling_tab(&rt) {
+                                let is_qwen = self.panes[sl]
+                                    .account
+                                    .and_then(|ai| self.cfg.accounts.get(ai))
+                                    .is_some_and(|a| a.harness() == crate::harness::Harness::Qwen);
+                                if is_qwen {
+                                    let uid = self.panes[sl].tabs[ti].uid;
+                                    self.detect_sessions();
+                                    let kind = self.panes[sl].tabs[ti].relaunch_kind();
+                                    self.panes[sl].tabs[ti].kill();
+                                    self.launch_tab(sl, ti, kind);
+                                    reloaded_tab = Some(tab_id(uid));
+                                }
+                            }
+                        }
+                        let st = crate::qwen4::status_json(&self.cfg);
+                        let active_m = crate::qwen4::active_model_id();
+                        return Ok(ok(json!({
+                            "model": active_m,
+                            "switched_model": switched_model,
+                            "server_reloaded": server_reloaded,
+                            "server_reload_error": reload_err,
+                            "reloaded_tab": reloaded_tab,
+                            "status": st,
+                            "say": format!(
+                                "Updated local model settings for {active_m}{}",
+                                if server_reloaded { " and reloaded oMLX." } else { "." }
+                            ),
+                        })));
+                    }
+                    "open_test_tab" => {
+                        let qh = s("harness")
+                            .map(|h| crate::qwen4::QwenHarness::of(&h))
+                            .unwrap_or_else(|| crate::qwen4::load_prefs().harness);
+                        if let Some(mid) = s("model_id").filter(|m| !m.trim().is_empty()) {
+                            let _ = crate::local_models::select_active_model(&mid)?;
+                        }
+                        let (acct, _) = self.ensure_qwen4_account(qh)?;
+                        let tab_name = s("name")
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or_else(|| "Qwen Lab".to_string());
+                        let dir = if let Some(f) = s("folder").filter(|x| !x.trim().is_empty()) {
+                            let p = crate::config::expand_tilde(&f);
+                            if !p.is_dir() {
+                                std::fs::create_dir_all(&p)
+                                    .map_err(|e| format!("creating {}: {e}", p.display()))?;
+                            }
+                            p
+                        } else {
+                            self.assistant_folder(acct, Some(&tab_name))
+                                .map_err(|e| format!("{e:#}"))?
+                        };
+                        let slot = self.pane_for_account(acct);
+                        if self.panes[slot].account != Some(acct) {
+                            return Err("local Qwen4 account has no pane".into());
+                        }
+                        self.panes[slot].hidden = false;
+                        self.open_tab(slot, crate::picker::PickAction::NewIn(dir.clone()));
+                        let ti = self.panes[slot].active;
+                        self.panes[slot].tabs[ti].custom_name =
+                            Some(tab_name.chars().take(40).collect());
+                        let uid = self.panes[slot].tabs[ti].uid;
+                        let mut delivery_id = None;
+                        if let Some(p) = s("prompt").filter(|x| !x.trim().is_empty()) {
+                            delivery_id = Some(self.deliver_request(uid, &p));
+                        }
+                        let active_m = crate::qwen4::active_model_id();
+                        return Ok(ok(json!({
+                            "tab": tab_id(uid),
+                            "name": tab_name,
+                            "folder": crate::config::tilde(&dir),
+                            "harness": qh.id(),
+                            "model": active_m,
+                            "delivery_id": delivery_id,
+                            "say": format!("Opened visible Qwen4 test tab '{tab_name}' ({}) on {active_m}.", tab_id(uid)),
+                        })));
+                    }
+                    "benchmark" => {
+                        let res = crate::qwen4::run_benchmark(&self.cfg, args)?;
+                        return Ok(ok(res));
+                    }
+                    "history" => {
+                        let limit =
+                            args.get("limit").and_then(Value::as_u64).unwrap_or(15) as usize;
+                        return Ok(ok(crate::qwen4::load_benchmark_history(limit)));
+                    }
+                    "web_search" => {
+                        let q = s("query").ok_or("query is required for web_search")?;
+                        let max_results =
+                            args.get("max_results").and_then(Value::as_u64).unwrap_or(6) as usize;
+                        let res = crate::qwen4::local_web_search(&q, max_results)?;
+                        return Ok(ok(res));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown local_model_lab action \"{other}\" (expected status, configure, open_test_tab, benchmark, history, or web_search)"
+                        ));
+                    }
+                }
             }
             "local_models_status" => {
                 return Ok(ok(crate::local_models::status_json()));
@@ -7723,7 +7940,9 @@ pub const READ_ONLY: &[&str] = &[
 ];
 
 pub fn reply_wait(tool: &str) -> Duration {
-    if tool == "enable_remote_control"
+    if tool == "local_model_lab" {
+        Duration::from_secs(180)
+    } else if tool == "enable_remote_control"
         || tool == "sync_plan"
         || tool == "qwen4_start"
         || tool == "qwen4_set_options"
