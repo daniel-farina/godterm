@@ -39,7 +39,17 @@ let M = null, hinted = false, queuedSaid = false, cleared = 0, clearSaid = 0;
 on('conn', (s) => { if (s === 'live') queuedSaid = false; });
 on('input-lost', () => toast('Not connected for a while: some keys were not sent', 'warn'));
 
-export const fitOn = () => !isDesk() && store.get('fitscreen', isTouch());
+const isIosEmbed = () => {
+  try {
+    if (sessionStorage.getItem('gt.embed') === 'ios' || document.body?.classList.contains('embed-ios')) return true;
+  } catch {}
+  return !isDesk() && /iPhone|iPad|iPod/.test(navigator.userAgent) && !/Safari\//.test(navigator.userAgent);
+};
+
+// Avoid auto-resizing desktop PTYs from embedded iOS WKWebView: changing cols triggers SIGWINCH
+// in Claude Code / Antigravity CLI, which clears the screen and replays the entire conversation.
+// Users can still explicitly tap Size (`this.take`) to reflow the PTY if desired.
+export const fitOn = () => !isDesk() && !isIosEmbed() && store.get('fitscreen', isTouch());
 
 export const deskFit = () => isDesk() && store.get('deskfit', true);
 const autoOn = () => fitOn() || deskFit();
@@ -2206,7 +2216,7 @@ export const panes = {
       }
       const sub = Object.keys(resume).length ? { t: 'subscribe', tabs: add, resume } : { t: 'subscribe', tabs: add };
       if (gzOk()) sub.gz = true;
-      const mobileHist = (sessionStorage.getItem('gt.embed') === 'ios' || window.innerWidth <= 900) ? 250 : 0;
+      const mobileHist = isIosEmbed() ? 80 : (window.innerWidth <= 900 ? 150 : 0);
       if (mobileHist) sub.history = mobileHist;
       send(sub);
       add.forEach((u) => this.waiting.add(u));
@@ -2217,7 +2227,7 @@ export const panes = {
   again(u) {
     send({ t: 'unsubscribe', tabs: [u] });
     const sub = gzOk() ? { t: 'subscribe', tabs: [u], gz: true } : { t: 'subscribe', tabs: [u] };
-    const mobileHist = (sessionStorage.getItem('gt.embed') === 'ios' || window.innerWidth <= 900) ? 250 : 0;
+    const mobileHist = isIosEmbed() ? 80 : (window.innerWidth <= 900 ? 150 : 0);
     if (mobileHist) sub.history = mobileHist;
     send(sub);
     this.waiting.add(u);
