@@ -584,6 +584,14 @@ const SPEECH_SRC: &str = include_str!("../helpers/godterm-speech/main.swift");
 const SPEECH_PLIST: &str = include_str!("../helpers/godterm-speech/Info.plist");
 
 pub fn build_speech_helper() -> Result<PathBuf> {
+    if let Ok(exe) = real_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("godterm-speech");
+            if bundled.is_file() {
+                return Ok(bundled);
+            }
+        }
+    }
     let out = crate::voice::user_apple_helper_path();
     let dir = out.parent().context("no bin dir")?.to_path_buf();
     std::fs::create_dir_all(&dir)?;
@@ -592,10 +600,30 @@ pub fn build_speech_helper() -> Result<PathBuf> {
     if out.is_file() && std::fs::read_to_string(&src).is_ok_and(|s| s == SPEECH_SRC) {
         return Ok(out);
     }
+    let major = Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+        })
+        .unwrap_or(0);
+    if major < 26 {
+        anyhow::bail!("requires macOS 26+");
+    }
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "arm64"
+    };
     std::fs::write(&src, SPEECH_SRC)?;
     std::fs::write(&plist, SPEECH_PLIST)?;
     let st = Command::new("xcrun")
-        .args(["swiftc", "-O", "-target", "arm64-apple-macos26.0"])
+        .args(["swiftc", "-O", "-target", &format!("{arch}-apple-macos26.0")])
         .arg(&src)
         .arg("-o")
         .arg(&out)
@@ -610,6 +638,7 @@ pub fn build_speech_helper() -> Result<PathBuf> {
         ])
         .arg(&plist)
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .context("running xcrun swiftc (install the Xcode command line tools)")?;
     if !st.success() {

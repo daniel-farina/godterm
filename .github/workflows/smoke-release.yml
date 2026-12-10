@@ -1,0 +1,203 @@
+name: Smoke Test Release
+
+# End-to-end installation & GUI verification of a published release tag across
+# Windows, macOS, and Linux. Run on every release tag before or right after publishing.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify (e.g. v0.5.10)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows-install-and-gui
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify Windows setup.exe, portable zip, app-mode, and Web GUI
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          GODTERM_NO_TELEMETRY: "1"
+          DO_NOT_TRACK: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:TAG -replace '^v',''
+          $base = "https://github.com/${{ github.repository }}/releases/download/$($env:TAG)"
+          $tmp = Join-Path $env:RUNNER_TEMP "gt-smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          $setup = Join-Path $tmp "GodTerm-$ver-windows-x64-setup.exe"
+          $zip = Join-Path $tmp "godterm-$ver-x86_64-pc-windows-msvc.zip"
+          $sums = Join-Path $tmp "SHA256SUMS"
+          Invoke-WebRequest -Uri "$base/GodTerm-$ver-windows-x64-setup.exe" -OutFile $setup
+          Invoke-WebRequest -Uri "$base/godterm-$ver-x86_64-pc-windows-msvc.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sums
+
+          foreach ($f in @($setup, $zip)) {
+            $name = Split-Path $f -Leaf
+            $expected = (Get-Content $sums | Where-Object { $_ -match "\s+\*?$([regex]::Escape($name))$" } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+            $actual = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            if ($actual -ne $expected.ToLowerInvariant()) { throw "SHA256 mismatch for $name" }
+            Write-Host "SHA256 OK: $name"
+          }
+
+          Write-Host "==> Silent Inno Setup install"
+          $p = Start-Process -Wait -PassThru $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/TASKS=addtopath'
+          if ($p.ExitCode -ne 0) { throw "setup.exe failed with exit $($p.ExitCode)" }
+
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\GodTerm\godterm.exe'
+          if (-not (Test-Path $exe)) { throw "godterm.exe missing at $exe" }
+          $vout = & $exe --version
+          Write-Host "Installed: $vout"
+          if ($vout -notmatch [regex]::Escape($ver)) { throw "version mismatch: $vout" }
+
+          $mode = (& $exe app-mode).Trim()
+          Write-Host "Default app-mode: $mode"
+          if ($mode -ne "gui") { throw "expected app-mode=gui, got $mode" }
+
+          Write-Host "==> Launch headless Web GUI backend & verify HTTP + JS"
+          $gtHome = Join-Path $tmp "home"
+          New-Item -ItemType Directory -Force -Path $gtHome | Out-Null
+          $env:GODTERM_HOME = $gtHome
+          $env:GODTERM_NO_AUDIO = "1"
+          $env:GODTERM_NO_MIC = "1"
+          $env:GODTERM_NO_OPEN = "1"
+          $srv = Start-Process -PassThru -WindowStyle Hidden -FilePath $exe -ArgumentList '--headless','--web'
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:7878/" -MaximumRedirection 0 -ErrorAction SilentlyContinue
+                $ready = $true; break
+              } catch {
+                if ($_.Exception.Response) { $ready = $true; break }
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $ready) { throw "Web GUI did not bind 127.0.0.1:7878" }
+
+            $url = (& $exe gui-url).Trim()
+            $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+            $page = Invoke-WebRequest -UseBasicParsing -Uri $url -WebSession $session
+            Write-Host "GET / -> HTTP $($page.StatusCode) ($($page.Content.Length) bytes)"
+            if ($page.StatusCode -ne 200 -or $page.Content -notmatch '<title>GodTerm</title>') {
+              throw "Unexpected GUI HTML response"
+            }
+            $jsMatch = [regex]::Match($page.Content, 'js/[a-zA-Z0-9._-]+\.js')
+            if (-not $jsMatch.Success) { throw "No JS entry found in index HTML" }
+            $js = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:7878/$($jsMatch.Value)" -WebSession $session
+            Write-Host "GET /$($jsMatch.Value) -> HTTP $($js.StatusCode) ($($js.Content.Length) bytes)"
+            if ($js.StatusCode -ne 200) { throw "JS asset failed" }
+          } finally {
+            if (-not $srv.HasExited) { Stop-Process -Id $srv.Id -Force }
+          }
+
+          Write-Host "==> Verify portable zip binary"
+          $zipDir = Join-Path $tmp "zip-out"
+          Expand-Archive -Path $zip -DestinationPath $zipDir -Force
+          $zipExe = Get-ChildItem -Path $zipDir -Recurse -Filter godterm.exe | Select-Object -First 1
+          $zv = & $zipExe.FullName --version
+          Write-Host "Portable zip: $zv"
+          if ($zv -notmatch [regex]::Escape($ver)) { throw "portable zip version mismatch: $zv" }
+
+          Write-Host "==> Silent uninstall"
+          $unins = Join-Path $env:LOCALAPPDATA 'Programs\GodTerm\unins000.exe'
+          $up = Start-Process -Wait -PassThru $unins -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+          if ($up.ExitCode -ne 0) { throw "uninstall failed: $($up.ExitCode)" }
+          if (Test-Path $exe) { throw "godterm.exe left behind after uninstall" }
+          Write-Host "WINDOWS_SMOKE_OK"
+
+  macos:
+    name: macos-install-sign-and-gui
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify macOS CLI install, Developer ID preservation, DMG notarization & GUI
+        env:
+          TAG: ${{ inputs.tag }}
+          GODTERM_NO_TELEMETRY: "1"
+          DO_NOT_TRACK: "1"
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+
+          echo "==> 1. CLI install via godterm.com/install.sh"
+          GODTERM_VERSION="$ver" curl -fsSL https://godterm.com/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          godterm --version | grep -F "$ver"
+          test "$(godterm app-mode)" = "gui"
+          codesign --verify --strict "$HOME/.local/bin/godterm"
+          codesign -dvv "$HOME/.local/bin/godterm" 2>&1 | grep -F "Authority=Developer ID Application:"
+          spctl -a -vvv -t open --context context:primary-signature "$HOME/.local/bin/godterm" 2>&1 | grep -F "Notarized Developer ID"
+
+          echo "==> 2. Run godterm install & verify Developer ID signature preserved"
+          echo "n" | godterm install
+          codesign --verify --strict "$HOME/.local/bin/godterm"
+          codesign -dvv "$HOME/.local/bin/godterm" 2>&1 | grep -F "Authority=Developer ID Application:"
+
+          echo "==> 3. Verify DMG universal app notarization, stapling & WebKit GUI"
+          DMG="/tmp/GodTerm-$ver-macos-universal.dmg"
+          curl -fsSL -o "$DMG" "$base/GodTerm-$ver-macos-universal.dmg"
+          spctl -a -vvv -t open --context context:primary-signature "$DMG" 2>&1 | grep -F "Notarized Developer ID"
+          xcrun stapler validate "$DMG"
+          MNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -noautoopen -mountpoint "$MNT" "$DMG" >/dev/null
+          spctl -a -vvv "$MNT/GodTerm.app" 2>&1 | grep -F "Notarized Developer ID"
+          xcrun stapler validate "$MNT/GodTerm.app"
+          codesign --verify --deep --strict "$MNT/GodTerm.app"
+          lipo -archs "$MNT/GodTerm.app/Contents/MacOS/GodTerm" | grep -E "x86_64.*arm64|arm64.*x86_64"
+          otool -L "$MNT/GodTerm.app/Contents/MacOS/GodTerm" | grep -F "WebKit.framework"
+          hdiutil detach -quiet "$MNT"
+
+          echo "==> 4. Verify headless Web GUI HTTP + JS"
+          GODTERM_NO_AUDIO=1 GODTERM_NO_MIC=1 GODTERM_NO_OPEN=1 nohup godterm --headless --web >/tmp/gt_mac.log 2>&1 </dev/null &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do curl -fsS -o /dev/null http://127.0.0.1:7878/ 2>/dev/null && break; sleep 0.2; done
+          URL="$(godterm gui-url)"
+          curl -fsSL -c /tmp/c.txt -o /tmp/idx.html "$URL"
+          grep -F "<title>GodTerm</title>" /tmp/idx.html
+          JS="$(grep -oE 'js/[a-zA-Z0-9._-]+\.js' /tmp/idx.html | head -1)"
+          curl -fsSL -b /tmp/c.txt -o /dev/null "http://127.0.0.1:7878/$JS"
+          echo "MACOS_SMOKE_OK"
+
+  linux:
+    name: linux-deb-tar-appimage-and-gui
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Linux .deb, .tar.gz, .AppImage, TUI & Web GUI
+        env:
+          TAG: ${{ inputs.tag }}
+          GODTERM_NO_TELEMETRY: "1"
+          DO_NOT_TRACK: "1"
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          curl -fsSL -o /tmp/godterm.deb "$base/godterm_${ver}_amd64.deb"
+          curl -fsSL -o /tmp/godterm.tar.gz "$base/godterm-${ver}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o /tmp/GodTerm.AppImage "$base/GodTerm-${ver}-x86_64.AppImage"
+
+          sudo bash scripts/release/smoke_linux.sh deb /tmp/godterm.deb
+          sudo bash scripts/release/smoke_linux.sh tar /tmp/godterm.tar.gz
+          sudo bash scripts/release/smoke_linux.sh appimage /tmp/GodTerm.AppImage
+
+          test "$(godterm app-mode)" = "gui"
+          GODTERM_NO_AUDIO=1 GODTERM_NO_MIC=1 GODTERM_NO_OPEN=1 nohup godterm --headless --web >/tmp/gt_lin.log 2>&1 </dev/null &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do curl -fsS -o /dev/null http://127.0.0.1:7878/ 2>/dev/null && break; sleep 0.2; done
+          URL="$(godterm gui-url)"
+          curl -fsSL -c /tmp/c.txt -o /tmp/idx.html "$URL"
+          grep -F "<title>GodTerm</title>" /tmp/idx.html
+          JS="$(grep -oE 'js/[a-zA-Z0-9._-]+\.js' /tmp/idx.html | head -1)"
+          curl -fsSL -b /tmp/c.txt -o /dev/null "http://127.0.0.1:7878/$JS"
+          echo "LINUX_SMOKE_OK"

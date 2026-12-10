@@ -24,7 +24,7 @@ $BIN --version | grep -q "^godterm " && ok "--version" || bad "--version"
 
 H="$(mktemp -d)/home"
 mkdir -p "$H/work" "$H/tabs" "$H/accounts/one" "$H/accounts/two"
-printf '#!/bin/sh\necho "fake claude in $(basename "$PWD") args:$*"\necho "? for shortcuts"\nexec cat\n' > "$H/fake-claude"
+printf '#!/bin/sh\necho "fake claude in $(basename "$PWD")"\necho "? for shortcuts"\nexec cat\n' > "$H/fake-claude"
 chmod 755 "$H/fake-claude"
 creds='{"claudeAiOauth":{"accessToken":"fake","refreshToken":"fake","expiresAt":4102444800000,"subscriptionType":"max"}}'
 echo "$creds" > "$H/accounts/one/.credentials.json"; echo "$creds" > "$H/accounts/two/.credentials.json"
