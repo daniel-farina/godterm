@@ -2,7 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <!-- The launcher drives iTerm or Terminal through osascript. -->
+  <!-- Voice capture in the embedded WKWebView GUI. -->
+  <key>com.apple.security.device.audio-input</key><true/>
+  <!-- Optional TUI fallback drives iTerm or Terminal through osascript. -->
   <key>com.apple.security.automation.apple-events</key><true/>
 </dict>
 </plist>

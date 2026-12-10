@@ -320,8 +320,40 @@ fn app_signature_valid(app: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn is_developer_id_signed_output(codesign_dvv: &str) -> bool {
+    codesign_dvv
+        .lines()
+        .any(|line| line.trim().starts_with("Authority=Developer ID Application:"))
+}
+
+fn has_valid_developer_id_signature(bin: &Path) -> bool {
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !verified {
+        return false;
+    }
+    Command::new("/usr/bin/codesign")
+        .args(["-dvv"])
+        .arg(bin)
+        .output()
+        .ok()
+        .is_some_and(|o| {
+            o.status.success()
+                && is_developer_id_signed_output(&String::from_utf8_lossy(&o.stderr))
+        })
+}
+
 fn sign_binary_stable(bin: &Path, identity: &str) {
     if identity == "-" || !bin.is_file() {
+        return;
+    }
+    // Never overwrite a valid notarized Developer ID release binary with a local cert.
+    if has_valid_developer_id_signature(bin) {
         return;
     }
     let _ = Command::new("/usr/bin/codesign")
@@ -727,5 +759,17 @@ mod tests {
             Some("DF23E745E6884B7C1B5014219CEA03C5681B4D87")
         );
         assert_eq!(parse_codesign_identity("0 valid identities found"), None);
+    }
+
+    #[test]
+    fn detects_developer_id_codesign_authority() {
+        let dev_id = "Executable=/usr/local/bin/godterm\nIdentifier=dev.godterm.cli\nAuthority=Developer ID Application: Daniel Farina (ST6RKUS2KP)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\n";
+        assert!(is_developer_id_signed_output(dev_id));
+
+        let local_dev = "Executable=/usr/local/bin/godterm\nIdentifier=dev.godterm.cli\nAuthority=Apple Development: Some User (ABC123)\n";
+        assert!(!is_developer_id_signed_output(local_dev));
+
+        let adhoc = "Executable=/usr/local/bin/godterm\nIdentifier=godterm-55554944\nSignature=adhoc\n";
+        assert!(!is_developer_id_signed_output(adhoc));
     }
 }

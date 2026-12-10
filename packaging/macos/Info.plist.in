@@ -19,5 +19,13 @@
   <key>NSSpeechRecognitionUsageDescription</key><string>GodTerm turns what you say into commands for your sessions, using on-device recognition on this Mac.</string>
   <key>NSAppleEventsUsageDescription</key><string>GodTerm opens and places an iTerm or Terminal window to run godterm.</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.godterm.url</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>godterm</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>

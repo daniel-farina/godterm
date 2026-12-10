@@ -346,13 +346,19 @@ int main(int argc, char **argv) {
         snprintf(launcher, sizeof(launcher), "%s/Resources/launcher.sh", real_exe);
 
         if (argc > 1 && strcmp(argv[1], "--request-chrome-access") == 0) {
-            FILE *f = fopen(bin_file, "r");
-            if (!f) return 1;
             char bin[PATH_MAX];
-            if (!fgets(bin, sizeof(bin), f)) { fclose(f); return 1; }
-            fclose(f);
-            size_t len = strlen(bin);
-            while (len > 0 && (bin[len - 1] == '\n' || bin[len - 1] == '\r')) bin[--len] = '\0';
+            bin[0] = '\0';
+            FILE *f = fopen(bin_file, "r");
+            if (f) {
+                if (fgets(bin, sizeof(bin), f)) {
+                    size_t len = strlen(bin);
+                    while (len > 0 && (bin[len - 1] == '\n' || bin[len - 1] == '\r')) bin[--len] = '\0';
+                }
+                fclose(f);
+            }
+            if (bin[0] == '\0') {
+                snprintf(bin, sizeof(bin), "%s/MacOS/godterm-cli", real_exe);
+            }
 
             pid_t pid = fork();
             if (pid == 0) {

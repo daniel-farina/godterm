@@ -45,13 +45,14 @@ if [[ -f "$SPEECH_SRC" ]]; then
   lipo -create -output "$OUT/bin/godterm-speech-universal" "$OUT/bin/godterm-speech-arm64" "$OUT/bin/godterm-speech-x86_64"
 fi
 
-log "clang launcher"
+log "clang native GUI launcher (src/mac_app.m)"
 for v in "${VARIANTS[@]}"; do
   case "$v" in
     universal) archs=(-arch arm64 -arch x86_64) ;;
     *) archs=(-arch "$v") ;;
   esac
-  xcrun clang -O2 -Wall "${archs[@]}" -mmacosx-version-min="$MIN_MACOS" "$PKG/launcher.c" -o "$OUT/bin/launcher-$v"
+  xcrun clang -O2 -Wall -x objective-c -fobjc-arc -framework Cocoa -framework WebKit \
+    "${archs[@]}" -mmacosx-version-min="$MIN_MACOS" "$ROOT/src/mac_app.m" -o "$OUT/bin/launcher-$v"
 done
 
 sign() { # sign <path> <identifier> [entitlements]
@@ -72,8 +73,9 @@ for v in "${VARIANTS[@]}"; do
   cp "$OUT/bin/godterm-$v" "$C/MacOS/godterm-cli"
   [[ -n "$HAVE_SPEECH" ]] && cp "$OUT/bin/godterm-speech-$v" "$C/MacOS/godterm-speech"
   cp "$ROOT/assets/godterm.icns" "$C/Resources/godterm.icns"
-  cp "$PKG/launch.sh" "$PKG/run.sh" "$C/Resources/"
-  chmod 755 "$C/Resources/launch.sh" "$C/Resources/run.sh"
+  cp "$PKG/launch.sh" "$C/Resources/launcher.sh"
+  cp "$PKG/run.sh" "$C/Resources/run.sh"
+  chmod 755 "$C/Resources/launcher.sh" "$C/Resources/run.sh"
   sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD_NUMBER/g" \
       -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" -e "s/@MIN_MACOS@/$MIN_MACOS/g" \
       "$PKG/Info.plist.in" > "$C/Info.plist"
@@ -152,7 +154,7 @@ for v in "${VARIANTS[@]}"; do
   codesign --force --timestamp --sign "$SIGN_IDENTITY" ${keychain_args[@]+"${keychain_args[@]}"} --identifier "$BUNDLE_ID.dmg" "$DMG"
 
   CLIZIP="$DIST/godterm-$VERSION-macos-$v.zip"
-  (cd "$OUT/$v" && ditto -c -k --keepParent "godterm-$VERSION-macos-$v" "$CLIZIP")
+  (cd "$OUT/$v" && COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "godterm-$VERSION-macos-$v" "$CLIZIP")
 done
 
 if [[ -z "${SKIP_NOTARIZE:-}" ]]; then

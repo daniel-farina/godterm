@@ -339,7 +339,7 @@ pub struct WebCfg {
 impl Default for WebCfg {
     fn default() -> Self {
         WebCfg {
-            enabled: false,
+            enabled: true,
             port: 7878,
             app_mode: String::new(),
             hosts: vec![],
